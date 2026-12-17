@@ -1391,7 +1391,7 @@ fn read_siren_level(m: &Mod, veh: Guid, comp_state_byte: Option<u8>) -> Option<S
     None
 }
 
-fn read_ped_pressing_horn(m: &Mod, ped: Guid) -> bool {
+pub(crate) fn read_ped_pressing_horn(m: &Mod, ped: Guid) -> bool {
     m.native_exists(IS_PED_PRESSING_HORN)
         && m.call(IS_PED_PRESSING_HORN, &Args::new().guid(ped))
             .is_some_and(|r| r.bool())
