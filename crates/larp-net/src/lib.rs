@@ -5797,10 +5797,10 @@ mod tests {
         wait_for(&owner, |v| v.law_owner == Some(io));
 
         let veh_unit = LawUnit {
-            level: 3,
-            flags: law_flags::DISPATCHED,
-            source: 0,
-            seat: -1,
+            wanted_tier: 3,
+            target: Some(io),
+            flags: law_flags::VEHICLE,
+            source: None,
         };
         // Two cruisers: #1 hijacked by the pursuit owner, #2 occupied by a follower when wanted turns off.
         owner.share_law(ObjectKind::Vehicle, 0xC09_1001, [0.0, 0.0, 0.0], 0.0, LAW_TAG | 1, veh_unit);

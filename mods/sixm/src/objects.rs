@@ -1489,8 +1489,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     && lights.is_none_or(|v| {
                         v.siren == 0 && (v.flags & larp_net::light_flags::SIREN) == 0
                     })
-                    && m.native_exists(n::IS_VEHICLE_SIREN_ON)
-                    && m.call(n::IS_VEHICLE_SIREN_ON, &Args::new().guid(veh))
+                    && m.native_exists(larp_mod_api::natives::IS_VEHICLE_SIREN_ON)
+                    && m.call(
+                        larp_mod_api::natives::IS_VEHICLE_SIREN_ON,
+                        &larp_mod_api::Args::new().guid(veh),
+                    )
                         .is_some_and(|r| r.bool())
                 {
                     let mut v = lights.unwrap_or_default();

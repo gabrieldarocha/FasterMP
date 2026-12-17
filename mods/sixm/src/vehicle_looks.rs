@@ -299,13 +299,14 @@ fn wants_preset(want: &VehicleLooks, have: &VehicleLooks) -> bool {
 ///
 /// - Rejects [`KNOWN_BODYLESS_PRESETS`] unconditionally.
 /// - Preserves [`wants_preset`] for script-spawned versions and late-joiner `spawn_preset` looks.
-/// - When `allow_same_kit_preset` is set (remote law vehicles), also swaps the preset
-///   across kits or within the same kit so pursuit cruisers match their owner's livery
-///   and variant even without a script `spawn_preset`.
+/// - When `allow_law_kit_preset` is set (server-verified remote law vehicles), also allows a
+///   cross-kit preset swap (`!kit_matches(want.kit, have.kit)`) so dual-kit pursuit cruisers
+///   can switch from their civilian default kit into their police kit before fitting catalog-vetted
+///   parts. Same-kit copies never swap presets — catalog-vetted parts handle liveries and lightbars.
 fn select_preset(
     want: &VehicleLooks,
     have: &VehicleLooks,
-    allow_same_kit_preset: bool,
+    allow_law_kit_preset: bool,
 ) -> Option<u32> {
     if KNOWN_BODYLESS_PRESETS.contains(&want.preset) {
         return None;
@@ -313,7 +314,10 @@ fn select_preset(
     if wants_preset(want, have) {
         return Some(want.preset);
     }
-    if allow_same_kit_preset
+    if allow_law_kit_preset
+        && want.kit != 0
+        && want.kit != u32::MAX
+        && !kit_matches(want.kit, have.kit)
         && want.preset != 0
         && want.preset != u32::MAX
         && want.preset != have.preset
@@ -565,7 +569,7 @@ pub(crate) fn apply_detailed(
     want: &VehicleLooks,
     awaiting: &[u32],
     siren_on: bool,
-    allow_same_kit_preset: bool,
+    allow_law_kit_preset: bool,
     preset_dispatched: Option<u32>,
 ) -> VehicleLooksApplyOutcome {
     if !car.is_some() || model == 0 {
@@ -653,7 +657,7 @@ pub(crate) fn apply_detailed(
         have,
         awaiting,
         siren_on,
-        allow_same_kit_preset,
+        allow_law_kit_preset,
         preset_dispatched,
         crate::paint_factory::catalog_slot,
         paint_ok,
@@ -678,7 +682,7 @@ fn fit_copy(
     have: VehicleLooks,
     awaiting: &[u32],
     siren_on: bool,
-    allow_same_kit_preset: bool,
+    allow_law_kit_preset: bool,
     preset_dispatched: Option<u32>,
     slot_of: impl Fn(u32) -> Option<u32>,
     paint_ok: impl Fn(u32) -> bool,
@@ -686,7 +690,7 @@ fn fit_copy(
     let (mut have, mut siren_on) = (have, siren_on);
     let mut tried_siren_reassert = false;
     let mut siren_reasserted = false;
-    if let Some(target_preset) = select_preset(want, &have, allow_same_kit_preset) {
+    if let Some(target_preset) = select_preset(want, &have, allow_law_kit_preset) {
         siren_on |= copy.siren_on();
         let already_sent = preset_dispatched == Some(target_preset);
         let sent = already_sent || copy.apply_preset(target_preset);
@@ -1226,7 +1230,7 @@ pub struct RemoteVehicleLooksState {
     logged_slow: bool,
     awaiting: Vec<u32>,
     siren_on: bool,
-    allow_same_kit_preset: bool,
+    allow_law_kit_preset: bool,
     fast_retry: bool,
     preset_dispatched: Option<u32>,
 }
@@ -1524,7 +1528,7 @@ impl RemoteVehicleLooksState {
         model: u64,
         now: Instant,
     ) -> RemoteLooksStepResult {
-        let allow_same_kit_preset = self.allow_same_kit_preset;
+        let allow_law_kit_preset = self.allow_law_kit_preset;
         let preset_dispatched = self.preset_dispatched;
         let step = self.pass(object_id, now, |want, awaiting, siren_on| {
             apply_detailed(
@@ -1534,7 +1538,7 @@ impl RemoteVehicleLooksState {
                 want,
                 awaiting,
                 siren_on,
-                allow_same_kit_preset,
+                allow_law_kit_preset,
                 preset_dispatched,
             )
         });
@@ -1707,7 +1711,7 @@ pub(crate) fn drive_remote(
     priority: bool,
     is_law: bool,
 ) -> RemoteLooksStepResult {
-    state.allow_same_kit_preset = is_law;
+    state.allow_law_kit_preset = is_law;
     state.fast_retry = is_law;
     state.sync_entity(car);
     state.accept(owner_id, looks);
@@ -2893,7 +2897,7 @@ mod tests {
         copy: &mut FakeCopy,
         at: Instant,
     ) -> RemoteLooksStepResult {
-        let allow_same_kit_preset = remote.allow_same_kit_preset;
+        let allow_law_kit_preset = remote.allow_law_kit_preset;
         let preset_dispatched = remote.preset_dispatched;
         remote.pass(7, at, |want, awaiting, siren_on| {
             let have = copy.read().expect("readable");
@@ -2903,7 +2907,7 @@ mod tests {
                 have,
                 awaiting,
                 siren_on,
-                allow_same_kit_preset,
+                allow_law_kit_preset,
                 preset_dispatched,
                 catalog,
                 paint,
@@ -3287,7 +3291,8 @@ mod tests {
             Some(POL_PRESET_A)
         );
 
-        // Same-kit preset swap: non-law leaves preset alone, law swaps preset.
+        // Same-kit preset swap is NEVER dispatched (even for law copies): once the kit
+        // matches, catalog-vetted parts handle liveries, lightbars, and paint directly.
         let same_kit_want = VehicleLooks {
             version: 1,
             model: MODEL,
@@ -3299,9 +3304,8 @@ mod tests {
         );
         assert_eq!(
             select_preset(&same_kit_want, &have(POL_KIT, POL_PRESET_A), true),
-            Some(POL_PRESET_B)
+            None
         );
-        // Already matching preset returns None even when allow_same_kit_preset is true.
         assert_eq!(
             select_preset(&same_kit_want, &have(POL_KIT, POL_PRESET_B), true),
             None
@@ -3498,7 +3502,7 @@ mod tests {
             )
         };
         let mut remote = RemoteVehicleLooksState {
-            allow_same_kit_preset: true,
+            allow_law_kit_preset: true,
             fast_retry: true,
             ..RemoteVehicleLooksState::default()
         };
@@ -3554,8 +3558,8 @@ mod tests {
         assert_eq!(copy.presets_applied, vec![POL_PRESET]);
         assert_eq!(copy.added, vec![0xB5, 0xC2]);
 
-        // Same-kit law preset swap (v2): waits for preset to land without premature part fitting
-        // or re-dispatch, then fits parts once landed.
+        // Same-kit law update (v2) with a different preset hash leaves the preset
+        // alone and applies the vetted livery & lightbar parts directly in one pass.
         let want_v2 = VehicleLooks {
             version: 2,
             model: MODEL,
@@ -3573,37 +3577,14 @@ mod tests {
             let have = copy.read().unwrap();
             fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
         });
-        assert!(!s1.counted_applied);
-        assert_eq!(copy.presets_applied, vec![POL_PRESET, POL_PRESET_2]);
-        assert_eq!(remote.preset_dispatched, Some(POL_PRESET_2));
-        assert_eq!(
-            copy.added,
-            vec![0xB5, 0xC2],
-            "must wait for same-kit preset before fitting parts"
-        );
-        // Still streaming on next poll: must not re-dispatch POL_PRESET_2.
-        let t4 = t3 + VEHICLE_LOOKS_NOT_READY_RETRY;
-        let dispatched = remote.preset_dispatched;
-        let s_wait = remote.pass(42, t4, |w, aw, s| {
-            let have = copy.read().unwrap();
-            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
-        });
-        assert!(!s_wait.counted_applied);
-        assert_eq!(copy.presets_applied, vec![POL_PRESET, POL_PRESET_2]);
-        assert!(!remote.is_law_settled());
-
-        // Complete async swap and verify parts fit.
-        let (_, swapped_preset) = copy.pending_kit.take().unwrap();
-        copy.looks.preset = swapped_preset;
-        let dispatched = remote.preset_dispatched;
-        let s2 = remote.pass(42, t4 + VEHICLE_LOOKS_NOT_READY_RETRY, |w, aw, s| {
-            let have = copy.read().unwrap();
-            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
-        });
-        assert!(s2.counted_applied);
+        assert!(s1.counted_applied);
         assert!(remote.is_law_settled());
         assert_eq!(remote.preset_dispatched, None);
-        assert_eq!(copy.presets_applied, vec![POL_PRESET, POL_PRESET_2]);
+        assert_eq!(
+            copy.presets_applied,
+            vec![POL_PRESET],
+            "same-kit law updates must not dispatch a new preset"
+        );
         assert_eq!(copy.added, vec![0xB5, 0xC2, 0xB6, 0xC3]);
     }
 
@@ -3635,7 +3616,7 @@ mod tests {
         copy.queue_parts = true;
 
         let mut remote = RemoteVehicleLooksState {
-            allow_same_kit_preset: true,
+            allow_law_kit_preset: true,
             fast_retry: true,
             ..RemoteVehicleLooksState::default()
         };
