@@ -1330,13 +1330,15 @@ fn wanted_calls(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), St
     vm.function("wanted", "clear", move |_, ()| {
         Ok(crate::combat::wanted_clear(&mm))
     })?;
-    let owner = vm.name().to_owned();
+    let (owner, mm, sh) = (vm.name().to_owned(), m.clone(), shared.clone());
     vm.function("wanted", "set_max", move |_, level: Option<i64>| {
         let cap = match level {
             Some(n) => Some(wanted_level_arg("wanted.set_max", n).map_err(mlua::Error::runtime)?),
             None => None,
         };
         crate::combat::set_wanted_cap(&owner, cap);
+        let view = sh.borrow().view.clone();
+        crate::combat::sync_wanted_cap(&mm, view.as_ref());
         Ok(())
     })
 }

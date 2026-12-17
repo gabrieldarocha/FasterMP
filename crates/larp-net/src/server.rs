@@ -1933,10 +1933,13 @@ impl Handle {
         hub(&self.hub).console
     }
 
-    /// Sets player `id`'s wanted level (`0` clears it). Returns `false` if the
-    /// player is not online, did not negotiate [`crate::world::WANTED`],
-    /// `level > 0` while wanted is disabled in their zone, or the per-player
-    /// script rate limit is exceeded.
+    /// Requests that player `id`'s game set its wanted level (`0` clears it).
+    /// Returns `false` if the player is not online, did not negotiate
+    /// [`crate::world::WANTED`], `level > 0` while wanted is disabled in their
+    /// zone, or the per-player script rate limit is exceeded. The server's
+    /// cached [`Self::wanted_level`] updates when the client confirms the new
+    /// level, so a race lock or stricter client `wanted.set_max` never drifts
+    /// server state.
     pub fn set_wanted(&self, id: u32, level: u8) -> bool {
         if level == 0 {
             return self.clear_wanted(id);
@@ -1962,16 +1965,12 @@ impl Handle {
         if !p.script_wanted_allowance.take() {
             return false;
         }
-        if p.tx.send(ServerMsg::WantedSet { level: clamped }).is_err() {
-            return false;
-        }
-        p.wanted_level = clamped;
-        true
+        p.tx.send(ServerMsg::WantedSet { level: clamped }).is_ok()
     }
 
-    /// Clears player `id`'s wanted level. Returns `false` if the player is not
-    /// online, did not negotiate [`crate::world::WANTED`], or the per-player
-    /// script rate limit is exceeded.
+    /// Requests that player `id`'s game clear its wanted level. Returns `false`
+    /// if the player is not online, did not negotiate [`crate::world::WANTED`],
+    /// or the per-player script rate limit is exceeded.
     pub fn clear_wanted(&self, id: u32) -> bool {
         let mut h = hub(&self.hub);
         let Some(p) = h.peers.get_mut(&id) else {
@@ -1983,11 +1982,7 @@ impl Handle {
         if !p.script_wanted_allowance.take() {
             return false;
         }
-        if p.tx.send(ServerMsg::WantedClear).is_err() {
-            return false;
-        }
-        p.wanted_level = 0;
-        true
+        p.tx.send(ServerMsg::WantedClear).is_ok()
     }
 
     /// Player `id`'s last known wanted level, or `None` if not online.
@@ -4090,14 +4085,16 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             {
                                 continue;
                             }
+                            let previous = p.wanted_level;
                             p.busted_at = Some(now);
                             p.wanted_level = 0;
                             p.wanted = None;
                             let info = p.info.clone();
-                            h.scripts.clone().map(|s| (s, info, wanted))
+                            h.scripts.clone().map(|s| (s, info, wanted, previous))
                         };
-                        if let Some((s, info, wanted)) = notify {
+                        if let Some((s, info, wanted, previous)) = notify {
                             s.busted(&info, pos, wanted);
+                            s.wanted_changed(&info, 0, previous);
                         }
                     }
                     ClientMsg::PedKilled { model, weapon, pos, is_law } => {
@@ -4438,12 +4435,20 @@ fn empty_world_requires_a_mutual_offer() {
 }
 
 /// The optional features this server takes up with a game that offered
-/// `offered`. Without wanted levels it leaves out SHARED_WANTED: the game
-/// then keeps the police away, as on a server from before them. Without compact
-/// voice it leaves out COMPACT_VOICE: wideband games get each voice frame whole.
+/// `offered`. For legacy games without `WANTED` (Build 193), without wanted
+/// levels it leaves out `SHARED_WANTED`: the game then keeps the police away,
+/// as on a server from before them. Games that negotiate `WANTED` follow
+/// `World::wanted` dynamically, so `SHARED_WANTED` stays negotiated and works
+/// whenever wanted is enabled later or after moving out of a quiet start zone.
+/// Without compact voice it leaves out `COMPACT_VOICE`: wideband games get each
+/// voice frame whole.
 fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Option<u32> {
     let bits = crate::world::accepted(offered)?;
-    let bits = if wanted { bits } else { bits & !crate::world::SHARED_WANTED };
+    let bits = if wanted || bits & crate::world::WANTED != 0 {
+        bits
+    } else {
+        bits & !crate::world::SHARED_WANTED
+    };
     let bits = if compact_voice { bits } else { bits & !crate::world::COMPACT_VOICE };
     (bits != 0).then_some(bits)
 }
@@ -4504,9 +4509,26 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
         RADIO_VOICE, SHARED_WANTED, SHOVE, STREAM_FILES, WANTED, offer,
     };
     let all = offer();
+    let legacy = all.map(|b| b & !WANTED);
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | WANTED));
+    // Clients offering WANTED follow World::wanted dynamically, so SHARED_WANTED stays negotiated.
+    assert_eq!(welcome_bits(all, false, true), all);
+    // Legacy Build 193 clients without WANTED still have SHARED_WANTED stripped when wanted is off.
+    assert_eq!(
+        welcome_bits(legacy, false, true),
+        Some(
+            SHOVE
+                | COMPACT_POSE
+                | COMPACT_STATE
+                | CAR_LOOKS
+                | LARGE_LOOKS
+                | COMPACT_VOICE
+                | RADIO_VOICE
+                | EMPTY_WORLD
+                | STREAM_FILES
+        )
+    );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);
@@ -4515,11 +4537,16 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
 
 #[test]
 fn a_server_without_compact_voice_leaves_it_out() {
-    use crate::world::{COMPACT_VOICE, SHARED_WANTED, offer};
+    use crate::world::{COMPACT_VOICE, SHARED_WANTED, WANTED, offer};
     let all = offer();
+    let legacy = all.map(|b| b & !WANTED);
     assert_ne!(welcome_bits(all, true, true).unwrap() & COMPACT_VOICE, 0);
     assert_eq!(welcome_bits(all, true, false), all.map(|b| b & !COMPACT_VOICE), "only that bit");
-    assert_eq!(welcome_bits(all, false, false), all.map(|b| b & !COMPACT_VOICE & !SHARED_WANTED));
+    assert_eq!(welcome_bits(all, false, false), all.map(|b| b & !COMPACT_VOICE));
+    assert_eq!(
+        welcome_bits(legacy, false, false),
+        legacy.map(|b| b & !COMPACT_VOICE & !SHARED_WANTED)
+    );
     assert_eq!(welcome_bits(Some(COMPACT_VOICE), true, false), None, "nothing left: as an old server");
     assert!(ServerOptions::default().compact_voice, "on by default");
 }

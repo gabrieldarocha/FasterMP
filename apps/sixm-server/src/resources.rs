@@ -1905,7 +1905,7 @@ register_command("check_player", function(_, args)
 
     assert(wanted.get(id) == 0, "initial wanted level")
     assert(wanted.set(id, 4) == true, "set wanted level")
-    assert(wanted.get(id) == 4, "read back wanted level")
+    assert(wanted.get(id) == 0, "waits for client report without optimistic drift")
     assert(wanted.clear(id) == true, "clear wanted level")
     assert(wanted.get(id) == 0, "cleared wanted level")
 
@@ -1965,6 +1965,18 @@ end)
 
         let out = resources.console(&format!("check_player {id}"));
         assert_eq!(out, "", "logs: {:?}", logs.lock().unwrap());
+        // Once the client reports the new wanted level, wanted.get reflects it.
+        client.wanted_changed(4);
+        let until = Instant::now() + Duration::from_secs(5);
+        while handle.wanted_level(id) != Some(4) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.wanted_level(id), Some(4));
+        client.wanted_changed(0);
+        let until = Instant::now() + Duration::from_secs(5);
+        while handle.wanted_level(id) != Some(0) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(handle.wanted_level(id), Some(0));
         assert!(resources.settle(Duration::from_secs(2)));
         drop((client, resources, server));
@@ -2093,7 +2105,7 @@ end)
         };
         let parsed: Json = serde_json::from_str(&dump_line).unwrap();
         let events = parsed.as_array().expect("events array");
-        assert_eq!(events.len(), 4);
+        assert_eq!(events.len(), 5);
 
         assert_eq!(events[0]["kind"], "wanted_changed");
         assert_eq!(events[0]["id"].as_f64(), Some(f64::from(player.id)));
@@ -2111,24 +2123,29 @@ end)
         assert_eq!(events[1]["z"].as_f64(), Some(30.0));
         assert_eq!(events[1]["wanted"].as_f64(), Some(3.0));
 
-        assert_eq!(events[2]["kind"], "ped_killed");
+        assert_eq!(events[2]["kind"], "wanted_changed");
         assert_eq!(events[2]["id"].as_f64(), Some(f64::from(player.id)));
-        assert_eq!(events[2]["name"], "alice");
-        assert_eq!(events[2]["zone"].as_f64(), Some(4.0));
-        assert_eq!(events[2]["model"], "0011223344556677");
-        assert_eq!(events[2]["weapon"].as_f64(), Some(f64::from(0x4567u32)));
-        assert_eq!(events[2]["x"].as_f64(), Some(1.5));
-        assert_eq!(events[2]["y"].as_f64(), Some(-2.5));
-        assert_eq!(events[2]["z"].as_f64(), Some(3.25));
-        assert_eq!(events[2]["is_law"], true);
+        assert_eq!(events[2]["level"].as_f64(), Some(0.0));
+        assert_eq!(events[2]["previous"].as_f64(), Some(3.0));
 
         assert_eq!(events[3]["kind"], "ped_killed");
-        assert_eq!(events[3]["model"], "000000000000abcd");
-        assert_eq!(events[3]["weapon"].as_f64(), Some(0.0));
-        assert_eq!(events[3]["x"].as_f64(), Some(0.0));
-        assert_eq!(events[3]["y"].as_f64(), Some(0.0));
-        assert_eq!(events[3]["z"].as_f64(), Some(0.0));
-        assert_eq!(events[3]["is_law"], false);
+        assert_eq!(events[3]["id"].as_f64(), Some(f64::from(player.id)));
+        assert_eq!(events[3]["name"], "alice");
+        assert_eq!(events[3]["zone"].as_f64(), Some(4.0));
+        assert_eq!(events[3]["model"], "0011223344556677");
+        assert_eq!(events[3]["weapon"].as_f64(), Some(f64::from(0x4567u32)));
+        assert_eq!(events[3]["x"].as_f64(), Some(1.5));
+        assert_eq!(events[3]["y"].as_f64(), Some(-2.5));
+        assert_eq!(events[3]["z"].as_f64(), Some(3.25));
+        assert_eq!(events[3]["is_law"], true);
+
+        assert_eq!(events[4]["kind"], "ped_killed");
+        assert_eq!(events[4]["model"], "000000000000abcd");
+        assert_eq!(events[4]["weapon"].as_f64(), Some(0.0));
+        assert_eq!(events[4]["x"].as_f64(), Some(0.0));
+        assert_eq!(events[4]["y"].as_f64(), Some(0.0));
+        assert_eq!(events[4]["z"].as_f64(), Some(0.0));
+        assert_eq!(events[4]["is_law"], false);
 
         assert!(resources.settle(Duration::from_secs(2)));
         drop((client, resources, server));
