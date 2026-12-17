@@ -715,13 +715,15 @@ fn restore_clear_hold_flags(m: &Mod, ped: Guid) {
 }
 
 fn release_clear_hold(m: &Mod) {
-    if let Some(hold) = combat().wanted.clear_hold.take() {
+    let hold = combat().wanted.clear_hold.take();
+    if let Some(hold) = hold {
         restore_clear_hold_flags(m, hold.ped);
     }
 }
 
 fn tick_clear_hold(m: &Mod, now: Instant, ped: Option<Guid>, resetting: bool) {
-    if let Some(old_ped) = combat().wanted.poll_clear_hold(now, ped, resetting) {
+    let old_ped = combat().wanted.poll_clear_hold(now, ped, resetting);
+    if let Some(old_ped) = old_ped {
         restore_clear_hold_flags(m, old_ped);
     }
 }
@@ -758,7 +760,8 @@ fn begin_clear_hold(m: &Mod, ped: Guid, now: Instant, resetting: bool) -> bool {
 
 fn apply_target_wanted(m: &Mod, ped: Guid, target: u8, now: Instant, resetting: bool) -> bool {
     let current = world::wanted_level(m, ped).unwrap_or(0);
-    match combat().wanted.plan_write(now, current, target) {
+    let write = combat().wanted.plan_write(now, current, target);
+    match write {
         WantedWrite::None => true,
         WantedWrite::ClearHold => begin_clear_hold(m, ped, now, resetting),
         WantedWrite::ClearAndDefer(_) => {
@@ -1877,7 +1880,8 @@ impl LocalWeather {
 }
 
 fn save_wanted_before(m: &Mod) {
-    if combat().wanted_before.is_none() {
+    let needs_save = combat().wanted_before.is_none();
+    if needs_save {
         // A 0 read here can only be a respawn's brief reset
         // ([`crate::wanted`]): the game's own cap is then the usual 5.
         let before = script::player::get_max_wanted_level(m)
@@ -1987,18 +1991,22 @@ fn apply_wanted(
     let Some(player) = player_for_hold else {
         return;
     };
-    let (pending_clear, pending_set) = {
+    let (pending_clear, pending_set, pending_lower) = {
         let mut c = combat();
-        (
-            std::mem::take(&mut c.wanted.pending_clear),
-            c.wanted.pending_set.take(),
-        )
+        let clear = std::mem::take(&mut c.wanted.pending_clear);
+        let set = c.wanted.pending_set.take();
+        let lower = if !clear && set.is_none() {
+            c.wanted.poll_pending_lower(now, target_max)
+        } else {
+            None
+        };
+        (clear, set, lower)
     };
     if pending_clear {
         begin_clear_hold(m, player, now, resetting);
     } else if let Some(lvl) = pending_set {
         apply_target_wanted(m, player, lvl.min(target_max), now, resetting);
-    } else if let Some(lower_lvl) = combat().wanted.poll_pending_lower(now, target_max) {
+    } else if let Some(lower_lvl) = pending_lower {
         release_clear_hold(m);
         world::raise_wanted(m, player, lower_lvl);
     }
@@ -2006,11 +2014,10 @@ fn apply_wanted(
     // Check arrest BEFORE emitting WantedChanged(0) so same-tick star clearing
     // on arrest preserves pre-arrest stars for Busted and keeps event parity.
     let arresting = world::being_arrested(m, player);
-    if let Some(outcome) =
-        combat()
-            .wanted
-            .plan_arrest(now, current_level, target_max, arresting)
-    {
+    let arrest_outcome = combat()
+        .wanted
+        .plan_arrest(now, current_level, target_max, arresting);
+    if let Some(outcome) = arrest_outcome {
         world::reset_arrest_state(m, player);
         if outcome.busted_wanted.is_some() {
             begin_clear_hold(m, player, now, resetting);
@@ -2046,9 +2053,8 @@ fn apply_wanted(
         apply_target_wanted(m, player, clamped, now, resetting);
         current_level = world::wanted_level(m, player);
     }
-    if !combat().wanted.lowering_in_flight()
-        && let Some(level) = current_level
-    {
+    let lowering = combat().wanted.lowering_in_flight();
+    if !lowering && let Some(level) = current_level {
         let changed = combat().wanted.observe_level(level);
         if let Some((prev, now_level)) = changed {
             if let Some(client) = client {
@@ -2757,5 +2763,174 @@ mod wanted_tests {
             None
         );
         assert!(tracker.clear_hold.is_none());
+    }
+
+    #[test]
+    fn wanted_helpers_never_hold_combat_mutex_across_reentrant_calls() {
+        use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION, n};
+        use std::cell::Cell;
+        use std::ffi::{c_char, c_void};
+
+        thread_local! {
+            static FAKE_WANTED: Cell<u64> = const { Cell::new(0) };
+            static FAKE_ARRESTING: Cell<u64> = const { Cell::new(0) };
+        }
+
+        extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> bool {
+            unsafe { std::ptr::write_bytes(out, 0, 4) };
+            match hash {
+                n::PLAYER_PED_ID => {
+                    unsafe {
+                        out.write(99);
+                        out.add(1).write(1);
+                    }
+                    true
+                }
+                n::DOES_ENTITY_EXIST => {
+                    unsafe { out.write(1) };
+                    true
+                }
+                n::GET_PLAYER_WANTED_LEVEL => {
+                    unsafe { out.write(FAKE_WANTED.get()) };
+                    true
+                }
+                n::CLEAR_PLAYER_WANTED_LEVEL => {
+                    FAKE_WANTED.set(0);
+                    true
+                }
+                n::_RAISE_PLAYER_WANTED_LEVEL => {
+                    if count >= 3 && !args.is_null() {
+                        let lvl = unsafe { *args.add(2) };
+                        FAKE_WANTED.set(lvl);
+                    }
+                    true
+                }
+                n::IS_PLAYER_BEING_ARRESTED => {
+                    unsafe { out.write(FAKE_ARRESTING.get()) };
+                    true
+                }
+                n::GET_MAX_WANTED_LEVEL => {
+                    unsafe { out.write(6) };
+                    true
+                }
+                n::RESET_PLAYER_ARREST_STATE
+                | n::SET_POLICE_IGNORE_PLAYER
+                | n::SET_DISABLE_PLAYER_WANTED_LEVEL
+                | n::SET_MAX_WANTED_LEVEL
+                | n::GET_ENTITY_COORDS => true,
+                _ => false,
+            }
+        }
+
+        macro_rules! unused {
+            ($name:ident($($arg:ident: $ty:ty),*) -> $result:ty) => {
+                extern "C" fn $name($($arg: $ty),*) -> $result {
+                    unreachable!("unexpected host callback")
+                }
+            };
+        }
+        unused!(log(_module: *const c_char, _text: *const c_char) -> ());
+        unused!(register(_tick: TickFn, _user: *mut c_void) -> ());
+        unused!(key(_key: u32) -> bool);
+        unused!(native(_hash: u64) -> bool);
+        unused!(ticks() -> u64);
+        unused!(command(_name: *const c_char, _command: CommandFn, _user: *mut c_void) -> ());
+        unused!(reply(_text: *const c_char) -> ());
+        unused!(panel(_surface: u32, _columns: u16, _rows: *const RawRow, _count: u32) -> bool);
+        unused!(hide(_surface: u32) -> ());
+        unused!(notify(_text: *const c_char, _ms: u32) -> ());
+        unused!(toggle(_on: bool) -> ());
+        unused!(pad(_out: *mut RawPad) -> bool);
+        unused!(data() -> *const c_char);
+        unused!(seconds() -> f64);
+        unused!(script(_filter: ScriptStartFn, _user: *mut c_void) -> ());
+        unused!(typed(_out: *mut u32, _max: u32) -> u32);
+        static API: Api = Api {
+            size: std::mem::size_of::<Api>() as u32,
+            version: VERSION,
+            log,
+            on_tick: register,
+            invoke,
+            key_pressed: key,
+            key_down: key,
+            native_exists: native,
+            tick_count: ticks,
+            on_command: command,
+            reply,
+            show_panel: panel,
+            hide_panel: hide,
+            notify,
+            capture_input: toggle,
+            pad,
+            pad_pressed: key,
+            data_dir: data,
+            on_unload: register,
+            seconds,
+            on_script_start: script,
+            bare_content: toggle,
+            want_text: toggle,
+            typed,
+        };
+
+        let m = Mod::new(&API, "wanted-mutex-test").unwrap();
+        let ped = Guid { low: 99, high: 1 };
+        let t0 = Instant::now();
+        {
+            let mut c = combat();
+            c.wanted = WantedTracker::new();
+            c.wanted_before = None;
+        }
+        FAKE_WANTED.set(0);
+        FAKE_ARRESTING.set(0);
+
+        // 1. Raise from 0 -> 2 (previously deadlocked in `match combat().wanted.plan_write`).
+        assert!(apply_target_wanted(&m, ped, 2, t0, false));
+        assert_eq!(FAKE_WANTED.get(), 2);
+
+        // 2. Decrease 2 -> 1 (ClearAndDefer + release_clear_hold).
+        assert!(apply_target_wanted(&m, ped, 1, t0, false));
+        assert_eq!(FAKE_WANTED.get(), 0);
+        assert!(combat().wanted.lowering_in_flight());
+
+        // 3. Clear to 0 (ClearHold + begin_clear_hold), then raise with active hold.
+        assert!(apply_target_wanted(&m, ped, 0, t0, false));
+        assert!(combat().wanted.clear_hold.is_some());
+        assert!(apply_target_wanted(&m, ped, 3, t0, false));
+        assert!(combat().wanted.clear_hold.is_none());
+        assert_eq!(FAKE_WANTED.get(), 3);
+
+        // 4. `apply_wanted`: normal observe_level (`!lowering && let Some(level)`).
+        let w = World {
+            wanted: Some(true),
+            max_wanted: Some(6),
+            ..World::default()
+        };
+        apply_wanted(&m, None, larp_net::world::WANTED, w, false, false, false);
+        assert_eq!(combat().wanted.last_level, 3);
+
+        // 5. `apply_wanted`: due deferred lower (`poll_pending_lower` -> `release_clear_hold`).
+        combat().wanted.pending_lower = Some((1, Instant::now() - Duration::from_secs(1)));
+        apply_wanted(&m, None, larp_net::world::WANTED, w, false, false, false);
+        assert_eq!(FAKE_WANTED.get(), 1);
+        assert_eq!(combat().wanted.last_level, 1);
+
+        // 6. `apply_wanted`: arrest (`plan_arrest` -> `begin_clear_hold`).
+        FAKE_WANTED.set(3);
+        apply_wanted(&m, None, larp_net::world::WANTED, w, false, false, false);
+        assert_eq!(combat().wanted.last_level, 3);
+        FAKE_ARRESTING.set(1);
+        apply_wanted(&m, None, larp_net::world::WANTED, w, false, false, false);
+        assert_eq!(FAKE_WANTED.get(), 0);
+        assert_eq!(combat().wanted.last_level, 0);
+        assert!(combat().wanted.clear_hold.is_some());
+
+        // 7. `tick_clear_hold`: expiry path (`poll_clear_hold` -> `restore_clear_hold_flags`).
+        tick_clear_hold(&m, Instant::now() + WANTED_CLEAR_HOLD + Duration::from_secs(1), Some(ped), false);
+        assert!(combat().wanted.clear_hold.is_none());
+
+        // Clean up global COMBAT state for any subsequent tests.
+        let mut c = combat();
+        c.wanted = WantedTracker::new();
+        c.wanted_before = None;
     }
 }

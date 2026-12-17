@@ -428,6 +428,7 @@ struct Peer {
     alive: bool,
     map_seq: u64,
     wanted_level: u8,
+    pending_wanted_level: Option<u8>,
     wanted_limit: Allowance,
     ped_killed_limit: Allowance,
     script_wanted_allowance: Allowance,
@@ -829,6 +830,7 @@ impl Hub {
                 });
                 if !on {
                     p.wanted_level = 0;
+                    p.pending_wanted_level = None;
                     p.wanted = None;
                     if p.mod_bits & crate::world::WANTED != 0 {
                         let _ = p.tx.send(ServerMsg::WantedClear);
@@ -837,6 +839,49 @@ impl Hub {
             }
         }
         gone
+    }
+
+    /// Applies any latest throttled `WantedChanged` level once a peer's
+    /// allowance refills, returning script notifications to dispatch outside
+    /// the hub lock.
+    fn flush_pending_wanted(&mut self) -> Vec<(Arc<dyn Scripts>, PlayerInfo, u8, u8)> {
+        if !self.peers.values().any(|p| p.pending_wanted_level.is_some()) {
+            return Vec::new();
+        }
+        let world_now = self.world_now();
+        let pending_ids: Vec<(u32, u32)> = self
+            .peers
+            .iter()
+            .filter_map(|(&id, p)| p.pending_wanted_level.map(|_| (id, p.zone)))
+            .collect();
+        let mut out = Vec::new();
+        for (id, zone) in pending_ids {
+            let max_wanted = self.world_for_zone(zone, world_now).effective_max_wanted();
+            let Some(p) = self.peers.get_mut(&id) else {
+                continue;
+            };
+            let Some(pending) = p.pending_wanted_level else {
+                continue;
+            };
+            let clamped = pending.min(max_wanted);
+            if clamped == p.wanted_level {
+                p.pending_wanted_level = None;
+                continue;
+            }
+            if !p.wanted_limit.take() {
+                continue;
+            }
+            let previous = p.wanted_level;
+            p.pending_wanted_level = None;
+            p.wanted_level = clamped;
+            if clamped == 0 {
+                p.wanted = None;
+            }
+            if let Some(s) = self.scripts.clone() {
+                out.push((s, p.info.clone(), clamped, previous));
+            }
+        }
+        out
     }
 
     fn spawn_object(&mut self, id: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, auto_place: bool) -> (String, Option<ServerMsg>) {
@@ -1034,10 +1079,17 @@ impl Hub {
             if !new_world.effective_wanted() || max_wanted == 0 {
                 let had_wanted = p.wanted_level > 0;
                 p.wanted_level = 0;
+                p.pending_wanted_level = None;
                 clear_wanted = mod_bits & crate::world::WANTED != 0
                     && (had_wanted || old_world.effective_max_wanted() > 0);
-            } else if p.wanted_level > max_wanted {
-                p.wanted_level = max_wanted;
+            } else {
+                if p.wanted_level > max_wanted {
+                    p.wanted_level = max_wanted;
+                }
+                if let Some(pending) = p.pending_wanted_level {
+                    let clamped = pending.min(max_wanted);
+                    p.pending_wanted_level = (clamped != p.wanted_level).then_some(clamped);
+                }
             }
         }
         if new_world != old_world {
@@ -1948,14 +2000,21 @@ impl Handle {
             let prev_level = p.wanted_level;
             if !next_eff.effective_wanted() || max == 0 {
                 p.wanted_level = 0;
+                p.pending_wanted_level = None;
                 p.wanted = None;
                 if mod_bits & crate::world::WANTED != 0
                     && (prev_level > 0 || prev_eff.effective_max_wanted() > 0)
                 {
                     let _ = p.tx.send(ServerMsg::WantedClear);
                 }
-            } else if p.wanted_level > max {
-                p.wanted_level = max;
+            } else {
+                if p.wanted_level > max {
+                    p.wanted_level = max;
+                }
+                if let Some(pending) = p.pending_wanted_level {
+                    let clamped = pending.min(max);
+                    p.pending_wanted_level = (clamped != p.wanted_level).then_some(clamped);
+                }
             }
         }
         world
@@ -2169,12 +2228,19 @@ impl Handle {
             });
             if disabled || max == 0 {
                 p.wanted_level = 0;
+                p.pending_wanted_level = None;
                 p.wanted = None;
                 if p.mod_bits & crate::world::WANTED != 0 {
                     let _ = p.tx.send(ServerMsg::WantedClear);
                 }
-            } else if p.wanted_level > max {
-                p.wanted_level = max;
+            } else {
+                if p.wanted_level > max {
+                    p.wanted_level = max;
+                }
+                if let Some(pending) = p.pending_wanted_level {
+                    let clamped = pending.min(max);
+                    p.pending_wanted_level = (clamped != p.wanted_level).then_some(clamped);
+                }
             }
         }
     }
@@ -2473,7 +2539,7 @@ async fn keep(shared: Shared, log: Log) {
     loop {
         tick.tick().await;
         // Populations.
-        let told = {
+        let (told, wanted_flushed) = {
             let mut h = hub(&shared);
             // One bounded zone-wide batch per second, even after a late
             // keeper tick. An object appears once and carries its latest set.
@@ -2488,6 +2554,7 @@ async fn keep(shared: Shared, log: Log) {
                 }
             }
             h.sync_things();
+            let wanted_flushed = h.flush_pending_wanted();
             let now = Instant::now();
             for p in h.peers.values_mut() { p.sync_radio(now); }
             h.tell_station();
@@ -2543,8 +2610,11 @@ async fn keep(shared: Shared, log: Log) {
                     }
                 }
             }
-            told
+            (told, wanted_flushed)
         };
+        for (s, info, level, previous) in wanted_flushed {
+            s.wanted_changed(&info, level, previous);
+        }
         for (id, other) in told {
             log(format!("#{id} shows #{other}'s population"));
         }
@@ -3827,6 +3897,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             alive: false,
             map_seq: 0,
             wanted_level: 0,
+            pending_wanted_level: None,
             wanted_limit: Allowance::new(Some(WANTED_LIMIT)),
             ped_killed_limit: Allowance::new(Some(PED_KILLED_LIMIT)),
             script_wanted_allowance: Allowance::new(Some(SCRIPT_WANTED_LIMIT)),
@@ -4288,10 +4359,15 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             let Some(p) = h.peers.get_mut(&id) else {
                                 continue;
                             };
-                            if clamped == p.wanted_level || !p.wanted_limit.take() {
+                            if clamped == p.wanted_level {
+                                p.pending_wanted_level = None;
+                                None
+                            } else if !p.wanted_limit.take() {
+                                p.pending_wanted_level = Some(clamped);
                                 None
                             } else {
                                 let previous = p.wanted_level;
+                                p.pending_wanted_level = None;
                                 p.wanted_level = clamped;
                                 if clamped == 0 {
                                     p.wanted = None;
@@ -4347,6 +4423,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             let previous = p.wanted_level;
                             p.busted_at = Some(now);
                             p.wanted_level = 0;
+                            p.pending_wanted_level = None;
                             p.wanted = None;
                             let info = p.info.clone();
                             h.scripts.clone().map(|s| (s, info, wanted, previous))

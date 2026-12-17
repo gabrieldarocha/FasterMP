@@ -3845,6 +3845,44 @@ mod tests {
     }
 
     #[test]
+    fn throttled_wanted_zero_after_rejected_busted_flushes_on_refill() {
+        let (_rt, server, addr) = serve();
+        let rec = std::sync::Arc::new(WantedRecorder::default());
+        server.set_scripts(rec.clone());
+        let handle = server.handle();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let id = id_of(&a);
+
+        // Exhaust the 10-message wanted_limit burst, ending on 2 stars.
+        for i in 0..10 {
+            a.wanted_changed(if i % 2 == 0 { 1 } else { 2 });
+        }
+        // Immediately follow with a rejected Busted (no position reported yet)
+        // plus a throttled differing transition (3 then 0): the latest level (0)
+        // stays pending and flushes once the allowance refills.
+        a.busted([100.0, 200.0, 300.0], 2);
+        a.wanted_changed(3);
+        a.wanted_changed(0);
+
+        until(|| {
+            handle.wanted_level(id) == Some(0)
+                && rec
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e == &format!("wanted {id} 0<-2"))
+        });
+        let seen = rec.0.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|e| e.starts_with(&format!("busted {id}"))),
+            "rejected bust must not fire script callback: {seen:?}"
+        );
+        drop((a, server));
+    }
+
+    #[test]
     fn zone_wanted_overrides_and_world_updates_sync_and_clear() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let options = server::ServerOptions {
