@@ -4558,7 +4558,10 @@ fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
     })?;
     // The game's key lock on the car we are in, read from any seat.
     let mm = m.clone();
-    vm.function("car", "key_locked", move |_, ()| Ok(crate::car_keys::locked(&mm)))
+    vm.function("car", "key_locked", move |_, ()| Ok(crate::car_keys::locked(&mm)))?;
+    // Whether the local driver is pressing the horn (keyboard or controller).
+    let mm = m.clone();
+    vm.function("car", "horn", move |_, ()| Ok(crate::car_lights::horn(&mm)))
 }
 
 fn indicator_name(mode: crate::vehicle_lights::IndicatorMode) -> &'static str {
@@ -6583,6 +6586,23 @@ mod input_tests {
         assert!(!ask_lights(&m, "car-race-test", pattern));
         assert!(!ask_engine(&m, "car-race-test", Some(false)));
         assert!(!holding("car-race-test"));
+    }
+
+    #[test]
+    fn car_horn_is_exposed_and_false_without_driving() {
+        let _serial = crate::car_lights::serial_for_test();
+        crate::car_lights::drive_for_test(false);
+        let m = larp_mod_api::Mod::new(&bare_host::API, "car-horn-test").unwrap();
+        let vm = Vm::new("car-horn-test", Limits::CLIENT, |_| {}).unwrap();
+        super::car_api(&vm, &m).unwrap();
+        vm.load(
+            "horn",
+            r#"
+            assert(type(car.horn) == "function")
+            assert(car.horn() == false)
+            "#,
+        )
+        .unwrap();
     }
 
     /// `voice.radio_held` is a client function for any resource, not only

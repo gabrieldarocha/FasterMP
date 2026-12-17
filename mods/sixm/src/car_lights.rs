@@ -36,6 +36,9 @@ pub const MIN_GAP_MS: f64 = 100.0;
 const DRIVING_TTL: Duration = Duration::from_millis(100);
 /// The same for a read of the car's lights (`car.lights()`).
 const READ_TTL: Duration = Duration::from_millis(200);
+/// Short cache for `car.horn()` so per-frame script reads stay cheap without
+/// missing brief taps inside the game's 250 ms horn window.
+const HORN_TTL: Duration = Duration::from_millis(50);
 
 /// What `car.lights(opts)` asks for. A part left out is not the resource's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -413,6 +416,8 @@ struct State {
     seen: Option<(Instant, Option<Seat>)>,
     /// The last read of `car.lights()`.
     read: Option<(Instant, Option<Reading>)>,
+    /// The last read of `car.horn()` for a given driver ped.
+    horn: Option<(Instant, Guid, bool)>,
     epoch: Option<Instant>,
 }
 
@@ -543,7 +548,9 @@ pub(crate) fn drive_for_test(driving: bool) {
         ped: Guid { low: 100, high: 1 },
         veh: Guid { low: 7, high: 1 },
     };
-    state().seen = Some((Instant::now(), driving.then_some(seat)));
+    let mut s = state();
+    s.seen = Some((Instant::now(), driving.then_some(seat)));
+    s.horn = None;
 }
 
 /// Whether `owner` holds anything now.
@@ -584,6 +591,38 @@ pub fn read(m: &Mod) -> Option<Reading> {
         driving_now(m, &mut s, now).map(|seat| crate::vehicle_lights::read_own(m, seat.veh));
     s.read = Some((now, reading));
     reading
+}
+
+fn read_horn_cached(
+    cache: &mut Option<(Instant, Guid, bool)>,
+    now: Instant,
+    seat: Option<Seat>,
+    probe: impl FnOnce(Guid) -> bool,
+) -> bool {
+    let Some(seat) = seat else {
+        *cache = None;
+        return false;
+    };
+    if let Some((at, ped, on)) = *cache
+        && ped == seat.ped
+        && now.saturating_duration_since(at) < HORN_TTL
+    {
+        return on;
+    }
+    let on = probe(seat.ped);
+    *cache = Some((now, seat.ped, on));
+    on
+}
+
+/// `car.horn()`: true while our player is at the wheel of a vehicle and
+/// pressing the horn (keyboard or controller), false otherwise.
+pub fn horn(m: &Mod) -> bool {
+    let now = Instant::now();
+    let mut s = state();
+    let seat = driving_now(m, &mut s, now);
+    read_horn_cached(&mut s.horn, now, seat, |ped| {
+        crate::vehicle_lights::read_ped_pressing_horn(m, ped)
+    })
 }
 
 /// Every frame. Free when nothing is held.
@@ -1011,5 +1050,63 @@ mod tests {
         }
         assert_eq!(holds.wanted().lights, want);
         assert_eq!(holds.wanted().engine, Some(false));
+    }
+
+    #[test]
+    fn car_horn_caches_within_ttl_and_clears_when_not_driving() {
+        let mut cache = None;
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        // Not driving: never probes, always false.
+        assert!(!read_horn_cached(&mut cache, t0, None, |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 0);
+
+        // Driving: probes once, then reuses cached value within HORN_TTL.
+        let s1 = seat(1);
+        assert!(read_horn_cached(&mut cache, t0, Some(s1), |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 1);
+        assert!(read_horn_cached(
+            &mut cache,
+            t0 + Duration::from_millis(20),
+            Some(s1),
+            |_| {
+                calls += 1;
+                false
+            }
+        ));
+        assert_eq!(calls, 1, "reuses cached horn within HORN_TTL");
+
+        // After HORN_TTL, probes again and picks up release.
+        assert!(!read_horn_cached(&mut cache, t0 + HORN_TTL, Some(s1), |_| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 2);
+
+        // Switching character ped invalidates the cache immediately.
+        let s2 = Seat {
+            ped: g(200),
+            veh: g(1),
+        };
+        assert!(read_horn_cached(&mut cache, t0 + HORN_TTL, Some(s2), |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 3);
+
+        // Stepping out clears cache and returns false immediately.
+        assert!(!read_horn_cached(&mut cache, t0 + HORN_TTL, None, |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 3);
+        assert!(cache.is_none());
     }
 }
