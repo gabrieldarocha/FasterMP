@@ -260,6 +260,7 @@ fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Opti
 static MOVED: std::sync::Mutex<Vec<(Guid, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
 fn moved(entity: Guid) {
+    note_write(entity);
     let now = std::time::Instant::now();
     let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
     moved.retain(|(g, at)| *g != entity && now.saturating_duration_since(*at) < std::time::Duration::from_secs(1));
@@ -838,8 +839,67 @@ pub fn velocity_read(m: &Mod, entity: Guid) -> Option<Vector3> {
     m.call(n::GET_ENTITY_VELOCITY, &Args::new().guid(entity).int(0)).map(|r| r.vector()).filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
 }
 
+thread_local! {
+    /// The one thing whose writes are counted ([`watch`]): `car_tune`'s grip
+    /// trim follows the car the player drives. Every other write (the puppets
+    /// move every remote car and person each frame) costs one compare.
+    static WATCHED: std::cell::Cell<Option<Guid>> = const { std::cell::Cell::new(None) };
+    /// How many times SixM moved the watched thing or set its velocity; it only
+    /// ever goes up, also across a change of what is watched.
+    static WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count SixM's writes to `entity` from now on, and to nothing else (none:
+/// count nothing). Writes are counted on the thread that makes them, the
+/// game's tick, where the trim reads them too.
+pub fn watch(entity: Option<Guid>) {
+    WATCHED.set(entity);
+}
+
+fn note_write(entity: Guid) {
+    if WATCHED.get() == Some(entity) {
+        WRITES.set(WRITES.get() + 1);
+    }
+}
+
+/// A stamp of SixM's writes to `entity`, the thing [`watch`]ed (0 for anything
+/// else): one that differs from the one read before says SixM moved it or set
+/// its velocity since (`car_tune`'s grip trim drops its reading of a car then,
+/// since the velocity jumped by SixM's hand).
+pub fn write_stamp(entity: Guid) -> u64 {
+    if WATCHED.get() == Some(entity) { WRITES.get() } else { 0 }
+}
+
+#[test]
+fn only_the_watched_thing_has_its_writes_counted() {
+    let (a, b) = (Guid { low: 1, high: 7 }, Guid { low: 2, high: 7 });
+    watch(None);
+    note_write(a);
+    assert_eq!(write_stamp(a), 0, "nothing watched");
+    watch(Some(a));
+    let first = write_stamp(a);
+    note_write(b);
+    assert_eq!(write_stamp(a), first, "another thing's write");
+    assert_eq!(write_stamp(b), 0);
+    note_write(a);
+    assert_ne!(write_stamp(a), first, "its own write");
+    // However many other things are written, the watched one keeps its stamp.
+    let now = write_stamp(a);
+    for low in 0..1000 {
+        note_write(Guid { low: 100 + low, high: 7 });
+    }
+    assert_eq!(write_stamp(a), now);
+    // Watching another starts no lower: an old stamp never comes back.
+    watch(Some(b));
+    note_write(b);
+    assert!(write_stamp(b) > now);
+    watch(None);
+    assert_eq!(write_stamp(b), 0);
+}
+
 /// True means the native dispatch ran, not that the physics body moved.
 pub fn set_velocity(m: &Mod, entity: Guid, v: Vector3) -> bool {
+    note_write(entity);
     m.call(n::SET_ENTITY_VELOCITY, &Args::new().guid(entity).vector(v)).is_some()
 }
 

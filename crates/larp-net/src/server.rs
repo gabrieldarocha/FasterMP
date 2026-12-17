@@ -129,6 +129,9 @@ pub struct ServerOptions {
     pub console: crate::proto::ConsoleAccess,
     /// Server-side god mode detection mode (default: off; opt-in `log` or `kick`).
     pub anticheat: AnticheatMode,
+    /// `[discord] app`: the server's own Discord application, sent in the
+    /// welcome. None: players' Discord shows SixM's stock words.
+    pub discord: Option<u64>,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -246,7 +249,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: AnticheatMode::Off }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: AnticheatMode::Off, discord: None }
     }
 }
 
@@ -770,6 +773,8 @@ impl ObjectRelay {
 struct Hub {
     /// [`ServerOptions::console`].
     console: crate::proto::ConsoleAccess,
+    /// [`ServerOptions::discord`].
+    discord: Option<u64>,
     /// Cars a server script made (`spawn_car`): no player may drop one,
     /// whoever drives it now.
     script_cars: std::collections::HashSet<u32>,
@@ -2571,6 +2576,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         resources: BTreeMap::new(),
         held: options.held,
         console: options.console,
+        discord: options.discord,
         script_cars: Default::default(),
         wanted: wanted_enabled,
         idle: options.idle,
@@ -4172,6 +4178,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             id: next_id, players: others, world: world_for_peer(zone_world, bits.unwrap_or(0)),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
+            discord: h.discord,
         };
         let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
         // A Fluxer name is the account's, not a character name to claim.
@@ -5405,7 +5412,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
         console: Some(crate::proto::console::ALL),
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
         world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
-        same_build: None,
+        same_build: None, discord: None,
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
     let all: Vec<_> = (0..4992u32).map(|i| NetObject { auto_place: false,
@@ -5648,7 +5655,7 @@ mod car_looks_tests {
         assert!(!upload.parts_complete);
         let mut hello = ServerMsg::Welcome { console: None, id: 3, players: vec![], world: World::default(),
             objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
-            mod_v1: None, vehicle_looks: Some(true), same_build: None };
+            mod_v1: None, vehicle_looks: Some(true), same_build: None, discord: None };
         project_looks(&mut hello, old);
         let ServerMsg::Welcome { objects, .. } = hello else { panic!() };
         assert_eq!(objects[0].looks.as_ref(), Some(&upload));

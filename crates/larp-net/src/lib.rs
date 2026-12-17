@@ -224,6 +224,20 @@ mod tests {
         }
     }
 
+    /// A server with its own Discord application names it in the welcome;
+    /// one without says nothing of it.
+    #[test]
+    fn a_servers_discord_app_is_in_the_welcome() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for discord in [Some(1374503052933075015), None] {
+            let bind = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+            let opts = server::ServerOptions { bind, discord, ..Default::default() };
+            let s = rt.block_on(server::start(opts, |_| {})).unwrap();
+            let c = Client::connect(&s.addr.to_string(), "test", Identity::generate().unwrap()).unwrap();
+            assert_eq!(wait_for(&c, |v| v.id.is_some()).discord, discord);
+        }
+    }
+
     /// Two clients join one server, see each other, ping each other and
     /// pass a state along.
     #[test]
@@ -4163,6 +4177,7 @@ mod tests {
                 things: None,
                 same_build: None,
                 console: None,
+                discord: None,
             };
             proto::write_msg(&mut send, &welcome).await.unwrap();
             let next = proto::read_msg::<proto::ClientMsg>(&mut recv)

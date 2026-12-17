@@ -234,6 +234,8 @@ struct Shared {
     map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
     /// The ground markers each resource asked for (`marker.set`).
     markers: crate::world_markers::Wanted,
+    /// The lights each resource keeps (`light.set`).
+    lights: crate::script_lights::Lights,
     /// The organizers the race resource asked for (`race.organizers`).
     race_organizers: Vec<crate::race_organizers::Want>,
     /// The words of the game's interaction on each organizer
@@ -389,6 +391,7 @@ impl Shared {
         crate::labels::release(owner);
 
         self.markers.release(owner);
+        self.lights.release(owner);
         crate::combat::release_hold(owner);
         crate::combat::release_wanted_cap(owner);
         crate::outfit::script_release(owner);
@@ -1012,6 +1015,154 @@ fn ground_markers(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Res
     })
 }
 
+/// A light's id as a script gave it: a string, or a whole number.
+fn light_id<R>(
+    id: &Value,
+    then: impl FnOnce(crate::labels::IdRef) -> mlua::Result<R>,
+) -> mlua::Result<R> {
+    use crate::labels::{IdRef, MAX_ID_BYTES};
+    let bad = || {
+        mlua::Error::runtime(format!(
+            "light: an id is a string of 1 to {MAX_ID_BYTES} bytes or a whole number"
+        ))
+    };
+    match id {
+        Value::String(s) => {
+            let text = s.to_str()?;
+            if text.is_empty() || text.len() > MAX_ID_BYTES {
+                return Err(bad());
+            }
+            then(IdRef::Text(&text))
+        }
+        Value::Integer(n) => then(IdRef::Number(i64::from(*n))),
+        Value::Number(n) => then(IdRef::Number(
+            crate::world_markers::whole(*n).ok_or_else(bad)?,
+        )),
+        _ => Err(bad()),
+    }
+}
+
+/// A number from a script's table: absent is `none` (None when there is no
+/// default, so the caller says it is missing), anything else but a number is
+/// refused.
+fn light_number(t: &Table, key: &str, what: &str, none: Option<f32>) -> mlua::Result<f32> {
+    match t.get::<Value>(key)? {
+        Value::Integer(n) => Ok(n as f32),
+        Value::Number(n) => Ok(n as f32),
+        Value::Nil => {
+            none.ok_or_else(|| mlua::Error::runtime(format!("light.set: {what} is missing")))
+        }
+        _ => Err(mlua::Error::runtime(format!(
+            "light.set: {what} is a number"
+        ))),
+    }
+}
+
+/// What a `light.set` table asks for. A place is `{x, y, z}`; a point on a car
+/// is `{car, offset = {x, y, z}}` and a bone of it `{car, bone}`; either way
+/// `colour = {r, g, b}` (0 to 255) is needed, `range` and `intensity` not.
+fn light_spot(t: &Table) -> mlua::Result<crate::script_lights::Spot> {
+    use crate::script_lights::{Anchor, DEFAULT_INTENSITY, DEFAULT_RANGE, Spot};
+    let err = |why: &str| mlua::Error::runtime(format!("light.set: {why}"));
+    let xyz = |t: &Table, what: &str| -> mlua::Result<[f32; 3]> {
+        let part = |k: &str| light_number(t, k, &format!("{what}{k}"), None);
+        Ok([part("x")?, part("y")?, part("z")?])
+    };
+    let (car, offset, bone) = (
+        t.get::<Value>("car")?,
+        t.get::<Value>("offset")?,
+        t.get::<Value>("bone")?,
+    );
+    let anchor = if matches!(car, Value::Nil) {
+        if !matches!(offset, Value::Nil) || !matches!(bone, Value::Nil) {
+            return Err(err("offset and bone need a car"));
+        }
+        Anchor::Place(xyz(t, "")?)
+    } else {
+        let car = match car {
+            Value::Integer(n) => u32::try_from(n).ok(),
+            Value::Number(n) => crate::world_markers::whole(n).and_then(|n| u32::try_from(n).ok()),
+            _ => None,
+        }
+        .ok_or_else(|| err("car is a shared car's id"))?;
+        if ["x", "y", "z"]
+            .iter()
+            .any(|k| !matches!(t.get::<Value>(*k), Ok(Value::Nil)))
+        {
+            return Err(err(
+                "a light is at a place (x, y, z) or on a car (car with offset or bone), not both",
+            ));
+        }
+        match (offset, bone) {
+            (Value::Table(o), Value::Nil) => Anchor::Offset {
+                car,
+                at: xyz(&o, "offset ")?,
+            },
+            (Value::Nil, Value::String(name)) => {
+                let name = name.to_str().map_err(|_| err("bone is a name"))?;
+                Anchor::Bone {
+                    car,
+                    bone: crate::script_markers::joaat(&name) as i32,
+                }
+            }
+            (Value::Nil, Value::Nil) => {
+                return Err(err("a light on a car needs an offset or a bone"));
+            }
+            (Value::Nil, _) => return Err(err("bone is a name")),
+            (_, Value::Nil) => return Err(err("offset is {x, y, z}")),
+            _ => return Err(err("a light on a car has an offset or a bone, not both")),
+        }
+    };
+    let colour = match (t.get::<Value>("colour")?, t.get::<Value>("color")?) {
+        (Value::Table(c), _) | (Value::Nil, Value::Table(c)) => c,
+        (Value::Nil, Value::Nil) => return Err(err("colour is missing: {r, g, b}, each 0 to 255")),
+        _ => return Err(err("colour is {r, g, b}, each 0 to 255")),
+    };
+    let mut rgb = [0u8; 3];
+    for (i, part) in rgb.iter_mut().enumerate() {
+        *part = colour_part(&colour, i + 1)?
+            .ok_or_else(|| err("colour is {r, g, b}, each 0 to 255"))?;
+    }
+    let range = light_number(t, "range", "range", Some(DEFAULT_RANGE))?;
+    let intensity = light_number(t, "intensity", "intensity", Some(DEFAULT_INTENSITY))?;
+    Spot::new(anchor, rgb, range, intensity).map_err(mlua::Error::runtime)
+}
+
+/// One colour component: a whole number from 0 to 255.
+fn colour_part(c: &Table, i: usize) -> mlua::Result<Option<u8>> {
+    let n = match c.get::<Value>(i)? {
+        Value::Integer(n) => n as f64,
+        Value::Number(n) => n,
+        _ => return Ok(None),
+    };
+    Ok((n.fract() == 0.0 && (0.0..=255.0).contains(&n)).then_some(n as u8))
+}
+
+/// `light.set(id, spot)` and `light.clear(id)`: a light this resource keeps at
+/// a point on a car or at a place, drawn every frame by this player's game
+/// only (see [`crate::script_lights`]). Setting an id again with the same values
+/// does nothing, so a script may call it every frame. `set` is true when the
+/// light is kept, false when this build cannot draw lights (nothing is kept),
+/// and raises for a bad argument or past 128 for this resource or 256 in all.
+/// A light on a car that is not here, or has no such bone, is not drawn until
+/// it is. All go when the resource stops or fails to start.
+fn light_calls(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
+    let (set, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("light", "set", move |_, (id, t): (Value, Table)| {
+        let spot = light_spot(&t)?;
+        light_id(&id, |id| {
+            if !supported {
+                return Ok(false);
+            }
+            let kept = set.borrow_mut().lights.set(&owner, id, spot);
+            kept.map(|()| true).map_err(mlua::Error::runtime)
+        })
+    })?;
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("light", "clear", move |_, id: Value| {
+        light_id(&id, |id| Ok(shared.borrow_mut().lights.clear(&owner, id)))
+    })
+}
 /// `screen.fade`'s numbers: how dark (0 clear to 1 black) and how long.
 fn fade_args(to: f64, ms: f64) -> Result<(f32, f64), String> {
     use crate::ui::fade::MAX_MS;
@@ -2221,6 +2372,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             rt.race_organizers.see(rt.placed_peds.others());
 
             rt.markers.step(m, &s.markers);
+            crate::script_lights::step(m, s.view.as_deref(), &s.lights);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
             let running = |owner: &str| rt.running.contains_key(owner);
             rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, running);
@@ -2374,6 +2526,7 @@ pub fn stop_all(m: &Mod) {
         crate::labels::release_all();
 
         rt.shared.borrow_mut().markers.release_all();
+        rt.shared.borrow_mut().lights.release_all();
         rt.markers.clear(m);
         rt.race_organizers.clear(m);
         rt.placed_peds.clear(m);
@@ -2814,6 +2967,8 @@ impl Runtime {
         for e in end_scripts(&r.vm, name) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
         }
+        // Its Discord words go with it (after its last handlers ran).
+        crate::discord::forget(name);
         // A move it asked for that has not started goes with it.
         crate::tp::drop_asked(name);
         let mut s = self.shared.borrow_mut();
@@ -2840,6 +2995,8 @@ impl Runtime {
 
         // And its ground markers: the next tick takes them down.
         s.markers.release(name);
+        // And its lights: none is drawn from the next frame.
+        s.lights.release(name);
         // So does its hold on the respawn and any wanted cap it held.
         crate::combat::release_hold(name);
         crate::combat::release_wanted_cap(name);
@@ -3321,6 +3478,40 @@ impl Runtime {
             let bits = crate::net::view().and_then(|v| v.console).unwrap_or(larp_net::proto::console::ALL);
             sixm_script::to_lua(lua, &larp_net::proto::ConsoleAccess::table(bits))
         })?;
+        // What the player's Discord shows while here, when the server has its
+        // own Discord application (`[discord] app`): words, or nil for ours.
+        // The view the tick handed over: never NET, which the tick holds.
+        let shared = self.shared.clone();
+        let owner = name.clone();
+        vm.function("discord", "presence", move |_, words: Value| {
+            // Read field by field, within the limits, before anything is
+            // converted: a script can't make the game's thread walk a big table.
+            let words = match words {
+                Value::Nil => None,
+                Value::Table(t) => {
+                    let mut fields = serde_json::Map::new();
+                    for pair in t.pairs::<Value, Value>() {
+                        let (k, v) = pair?;
+                        if fields.len() == crate::discord::FIELDS {
+                            return Err(mlua::Error::runtime(format!(
+                                "discord.presence: at most {} fields", crate::discord::FIELDS
+                            )));
+                        }
+                        let (Value::String(k), Value::String(v)) = (k, v) else {
+                            return Err(mlua::Error::runtime("discord.presence: names and words are text"));
+                        };
+                        if k.as_bytes().len() > 16 || v.as_bytes().len() > crate::discord::FIELD_BYTES {
+                            return Err(mlua::Error::runtime("discord.presence: a field is too long"));
+                        }
+                        fields.insert(k.to_str()?.to_string(), Json::String(v.to_str()?.to_string()));
+                    }
+                    Some(crate::discord::words(&fields).map_err(mlua::Error::runtime)?)
+                }
+                _ => return Err(mlua::Error::runtime("discord.presence: a table of words, or nil")),
+            };
+            let app = shared.borrow().view.as_ref().and_then(|v| v.discord);
+            Ok(crate::discord::presence(app, &owner, words))
+        })?;
         #[cfg(windows)]
         if name == larp_net::server::VOICE_RESOURCE {
             vm.function("voice", "wideband", move |_, ()| {
@@ -3663,6 +3854,7 @@ impl Runtime {
         label_calls(vm)?;
 
         ground_markers(vm, &self.shared, crate::script_markers::supported(m))?;
+        light_calls(vm, &self.shared, crate::script_lights::supported(m))?;
         health_calls(vm, m)?;
         outfit_calls(vm, m)?;
         ped_calls(vm, m)?;
@@ -4218,19 +4410,22 @@ fn car_door_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
     })
 }
 
-/// `car.tune({power?, top?})` and `car.tuned()`: the power and the top speed
-/// of the car you drive (see `car_tune`). The tune is kept while the resource
-/// runs and goes with it, so a resource that stops or fails to start leaves
-/// no car tuned (`Rt::stop`, `drop_claims`). `car.tune` answers true, and why
-/// as a second value when the vehicle driven now is not one power and top
-/// speed go on (the tune is kept for the next road car or motorbike).
+/// `car.tune({power?, top?, grip?})` and `car.tuned()`: the power, the top
+/// speed and the grip of the car you drive (see `car_tune`; `grip` corrects the
+/// car's path every frame and is not tyre grip). The tune is kept while the
+/// resource runs and goes with it, so a resource that stops or fails to start
+/// leaves no car tuned (`Rt::stop`, `drop_claims`). `car.tune` answers true,
+/// and why as a second value when part of it does not go on the vehicle driven
+/// now: a `grip` (other than 1.0) out of a road car is dropped and the rest set,
+/// and power and top speed out of a road car or motorbike are kept for the next.
 fn car_tune_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), String> {
     let owner = vm.name().to_owned();
     let (shared, m) = (shared.clone(), m.clone());
     vm.function("car", "tune", move |_, v: Value| {
         let tune = crate::car_tune::parse(&v).map_err(mlua::Error::runtime)?;
+        let (tune, why) = crate::car_tune::check(&m, shared.borrow().view.as_deref(), tune);
         crate::car_tune::set(&owner, tune);
-        Ok((true, crate::car_tune::refusal(&m, shared.borrow().view.as_deref(), tune)))
+        Ok((true, why))
     })?;
     vm.function("car", "tuned", |lua, ()| {
         let t = crate::car_tune::wanted();
@@ -4240,6 +4435,7 @@ fn car_tune_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<
         let out = lua.create_table()?;
         out.set("power", t.power)?;
         out.set("top", t.top)?;
+        out.set("grip", t.grip)?;
         Ok(Some(out))
     })
 }
@@ -6739,6 +6935,269 @@ mod input_tests {
     }
 
     #[test]
+    fn stopping_a_resource_or_a_failed_start_lets_go_of_its_lights() {
+        use super::{Running, Runtime};
+        use crate::labels::IdRef;
+        use crate::script_lights::{Anchor, Spot};
+        let m = larp_mod_api::Mod::new(&bare_host::API, "stop-lights-test").unwrap();
+        let mut rt = Runtime::default();
+        let spot = Spot::new(Anchor::Place([1.0, 2.0, 3.0]), [0, 0, 255], 10.0, 5.0).unwrap();
+        for name in ["light-stop-bar", "light-stop-lamp", "light-stop-failed"] {
+            let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+            rt.running.insert(
+                name.into(),
+                Running {
+                    vm: vm.into(),
+                    hash: "same".into(),
+                },
+            );
+            rt.shared
+                .borrow_mut()
+                .lights
+                .set(name, IdRef::Text("a"), spot)
+                .unwrap();
+        }
+        rt.stop(&m, "light-stop-bar");
+        assert_eq!(rt.shared.borrow().lights.count("light-stop-bar"), 0);
+        // A start that failed leaves nothing either.
+        rt.shared
+            .borrow_mut()
+            .release_failed_start("light-stop-failed");
+        let s = rt.shared.borrow();
+        assert_eq!(s.lights.count("light-stop-failed"), 0);
+        // Another resource's light stays.
+        assert_eq!((s.lights.count("light-stop-lamp"), s.lights.len()), (1, 1));
+    }
+
+    fn light_vm(name: &str, shared: &Rc<RefCell<Shared>>, supported: bool) -> Vm {
+        let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+        super::light_calls(&vm, shared, supported).unwrap();
+        vm
+    }
+
+    #[test]
+    fn light_set_takes_a_place_a_point_on_a_car_or_a_bone() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = light_vm("bar", &shared, true);
+        vm.load(
+            "kinds",
+            r#"
+            assert(light.set("place", {x=1, y=2, z=3, colour={255, 0, 0}}) == true)
+            assert(light.set("front-left", {car=7, offset={x=-0.8, y=2, z=0.5}, colour={0, 0, 255}, range=12, intensity=8}))
+            assert(light.set("bar", {car=7, bone="chassis", color={0, 0, 255.0}}))
+            assert(light.set(1, {car=7.0, offset={x=0, y=0, z=1}, colour={1, 2, 3}}))
+            assert(light.set(1.0, {car=7, offset={x=0, y=0, z=1}, colour={1, 2, 3}}))
+            "#,
+        )
+        .unwrap();
+        // 1 and 1.0 are one id.
+        assert_eq!(shared.borrow().lights.count("bar"), 4);
+        vm.load(
+            "clear",
+            r#"
+            assert(light.clear("place") == true)
+            assert(light.clear("place") == false)
+            assert(light.clear(1) == true)
+            assert(light.clear("nothing") == false)
+            "#,
+        )
+        .unwrap();
+        assert_eq!(shared.borrow().lights.count("bar"), 2);
+    }
+
+    #[test]
+    fn light_set_names_what_is_wrong_and_keeps_nothing() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = light_vm("bar", &shared, true);
+        let red = "colour={255, 0, 0}";
+        for (code, why) in [
+            (
+                "light.set(true, {x=1, y=2, z=3, COLOUR})",
+                "an id is a string of 1 to 64 bytes or a whole number",
+            ),
+            ("light.set(1.5, {x=1, y=2, z=3, COLOUR})", "an id is"),
+            ("light.set('', {x=1, y=2, z=3, COLOUR})", "an id is"),
+            (
+                "light.set(string.rep('x', 65), {x=1, y=2, z=3, COLOUR})",
+                "an id is",
+            ),
+            ("light.set(1, {y=2, z=3, COLOUR})", "x is missing"),
+            ("light.set(1, {x=1, y=2, z='a', COLOUR})", "z is a number"),
+            (
+                "light.set(1, {x=1/0, y=2, z=3, COLOUR})",
+                "x, y and z are finite numbers below 100000",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=100000, COLOUR})",
+                "x, y and z are finite numbers below 100000",
+            ),
+            ("light.set(1, {x=1, y=2, z=3})", "colour is missing"),
+            (
+                "light.set(1, {x=1, y=2, z=3, colour={255, 0}})",
+                "colour is {r, g, b}, each 0 to 255",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, colour={256, 0, 0}})",
+                "each 0 to 255",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, colour={-1, 0, 0}})",
+                "each 0 to 255",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, colour={1.5, 0, 0}})",
+                "each 0 to 255",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, colour='red'})",
+                "colour is {r, g, b}",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, COLOUR, range=0})",
+                "range is a number of metres above 0 and at most 50",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, COLOUR, range=50.5})",
+                "at most 50",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, COLOUR, range='far'})",
+                "range is a number",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, COLOUR, intensity=0})",
+                "intensity is a number above 0 and at most 20",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, COLOUR, intensity=21})",
+                "at most 20",
+            ),
+            ("light.set(1, {car=7, COLOUR})", "needs an offset or a bone"),
+            (
+                "light.set(1, {car='a', offset={x=0, y=0, z=0}, COLOUR})",
+                "car is a shared car's id",
+            ),
+            (
+                "light.set(1, {car=-1, offset={x=0, y=0, z=0}, COLOUR})",
+                "car is a shared car's id",
+            ),
+            (
+                "light.set(1, {car=7, offset={x=0, y=0}, COLOUR})",
+                "offset z is missing",
+            ),
+            (
+                "light.set(1, {car=7, offset={x=100, y=0, z=0}, COLOUR})",
+                "the offset's x, y and z are finite numbers below 100",
+            ),
+            (
+                "light.set(1, {car=7, offset=1, COLOUR})",
+                "offset is {x, y, z}",
+            ),
+            ("light.set(1, {car=7, bone=5, COLOUR})", "bone is a name"),
+            (
+                "light.set(1, {car=7, offset={x=0, y=0, z=0}, bone='door', COLOUR})",
+                "not both",
+            ),
+            (
+                "light.set(1, {car=7, x=1, y=2, z=3, bone='door', COLOUR})",
+                "at a place (x, y, z) or on a car",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, bone='door', COLOUR})",
+                "offset and bone need a car",
+            ),
+            (
+                "light.set(1, {x=1, y=2, z=3, offset={x=0, y=0, z=0}, COLOUR})",
+                "offset and bone need a car",
+            ),
+            ("light.clear({})", "an id is"),
+        ] {
+            let code = code.replace("COLOUR", red);
+            let e = fails(&vm, &code);
+            assert!(e.contains(why), "{code}: {e}");
+            assert!(e.contains("light"), "{code}: {e}");
+        }
+        assert!(vm.load("t", "light.set(1)").is_err());
+        assert_eq!(shared.borrow().lights.len(), 0);
+    }
+
+    #[test]
+    fn light_set_with_the_same_values_costs_nothing_and_a_new_value_replaces() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = light_vm("bar", &shared, true);
+        vm.load(
+            "ask",
+            r#"
+            function ask(i)
+                return light.set("front", {car=7, offset={x=-0.8, y=2, z=0.5}, colour={0, 0, 255}, range=12})
+            end
+            assert(ask(0))
+            "#,
+        )
+        .unwrap();
+        let before = shared.borrow().lights.len();
+        // The Lua call itself allocates a little (reading a table); what sixm keeps does not grow.
+        for _ in 0..2000 {
+            vm.load("again", "assert(ask())").unwrap();
+        }
+        assert_eq!(
+            (
+                before,
+                shared.borrow().lights.len(),
+                shared.borrow().lights.count("bar")
+            ),
+            (1, 1, 1)
+        );
+        vm.load("change", r#"assert(light.set("front", {car=7, offset={x=0.8, y=2, z=0.5}, colour={0, 0, 255}, range=12}))"#)
+            .unwrap();
+        assert_eq!(shared.borrow().lights.len(), 1);
+    }
+
+    #[test]
+    fn light_set_stops_at_128_for_a_resource_and_256_in_all() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (bar, lamp, third) = (
+            light_vm("bar", &shared, true),
+            light_vm("lamp", &shared, true),
+            light_vm("third", &shared, true),
+        );
+        let fill = "for i = 1, 128 do assert(light.set(i, {x=i, y=0, z=0, colour={1, 2, 3}})) end";
+        bar.load("fill", fill).unwrap();
+        let e = fails(&bar, "light.set(129, {x=0, y=0, z=0, colour={1, 2, 3}})");
+        assert!(e.contains("at most 128 lights per resource"), "{e}");
+        // A kept id still changes.
+        bar.load(
+            "again",
+            "assert(light.set(1, {x=9, y=0, z=0, colour={1, 2, 3}}))",
+        )
+        .unwrap();
+        lamp.load("fill", fill).unwrap();
+        let e = fails(&third, "light.set(1, {x=0, y=0, z=0, colour={1, 2, 3}})");
+        assert!(e.contains("at most 256 lights in all"), "{e}");
+        assert_eq!(shared.borrow().lights.len(), 256);
+        // Room opens when one goes.
+        bar.load(
+            "room",
+            "assert(light.clear(5)); assert(light.set('new', {x=0, y=0, z=0, colour={1, 2, 3}}))",
+        )
+        .unwrap();
+        assert_eq!(shared.borrow().lights.count("bar"), 128);
+    }
+
+    #[test]
+    fn light_set_without_the_game_call_keeps_nothing() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = light_vm("bar", &shared, false);
+        vm.load(
+            "t",
+            r#"assert(light.set("a", {x=1, y=2, z=3, colour={1, 2, 3}}) == false)"#,
+        )
+        .unwrap();
+        assert_eq!(shared.borrow().lights.len(), 0);
+        // A bad call is still refused.
+        assert!(vm.load("t", "light.set('a', {x=1})").is_err());
+    }
+    #[test]
     fn stopping_a_resource_lets_go_of_its_car_tune() {
         // The tune list is one for the whole client: the names are this
         // test's own.
@@ -6748,7 +7207,7 @@ mod input_tests {
         for name in ["tune-stop-taxi", "tune-stop-bus"] {
             let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
             rt.running.insert(name.into(), Running { vm: vm.into(), hash: "same".into() });
-            crate::car_tune::set(name, crate::car_tune::Tune { power: Some(2.0), top: None });
+            crate::car_tune::set(name, crate::car_tune::Tune { power: Some(2.0), top: None, grip: None });
         }
         rt.stop(&m, "tune-stop-taxi");
         assert_eq!(crate::car_tune::wanted().power, Some(2.0), "the other one's stays");

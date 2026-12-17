@@ -1799,6 +1799,14 @@ pub(crate) fn tick_resources(m: &Mod) {
     resources::tick(m, client, client.map(frame_view), loopback);
 }
 
+/// The server's own Discord application, if it has one.
+pub fn discord() -> Option<u64> {
+    net()
+        .client
+        .as_ref()
+        .and_then(|c| c.with_view(|v| v.discord))
+}
+
 /// The shared world as this frame read it (see [`frame_view`]).
 pub fn view() -> Option<Arc<larp_net::View>> {
     net().client.as_ref().map(frame_view)

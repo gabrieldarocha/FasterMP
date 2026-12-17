@@ -656,6 +656,7 @@ fn general_model(m: &Mod) -> serde_json::Value {
         "autojoin": net::autojoin_on(m),
         "pings": browse::pings_on(m),
         "discord": crate::discord::preferences(),
+        "discordServers": crate::discord::server_preferences(),
         "updates": crate::update::enabled(m),
         "build": crate::update::BUILD,
         "updateNote": crate::update::said(),
@@ -684,6 +685,7 @@ fn general_setting(m: &Mod, action: crate::ui::settings::Action) -> Result<Strin
             .to_owned()
         }),
         Action::Discord(on) => crate::discord::save(m, on),
+        Action::DiscordServers(on) => crate::discord::save_servers(m, on),
         Action::Updates(on) => crate::update::set_enabled(m, on),
         Action::CheckUpdates => Ok(crate::update::check_now(m)),
         Action::Nameplates(on) => crate::nameplates::set_shown(m, on),
@@ -970,6 +972,7 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                 "close-key"=>{if with(|s| s.page_key_closes(Instant::now())) {crate::keys::wheel_stop();} Ok(json!({"ok":true}))},
                 "autojoin"=>flag("on").and_then(|on| saved(general_setting(m, Action::Autojoin(on)))),
                 "discord"=>flag("on").and_then(|on| saved(general_setting(m, Action::Discord(on)))),
+                "discord-servers"=>flag("on").and_then(|on| saved(general_setting(m, Action::DiscordServers(on)))),
                 "updates"=>flag("on").and_then(|on| saved(general_setting(m, Action::Updates(on)))),
                 "nameplates"=>flag("on").and_then(|on| saved(general_setting(m, Action::Nameplates(on)))),
                 "pings"=>flag("on").and_then(|on| saved(browse::set_pings(m, on))),
@@ -1663,6 +1666,7 @@ fn settings_tick(m: &Mod) {
         general: General {
             name: if unset_name(&name) { "" } else { &name },
             discord: crate::discord::preferences(),
+            discord_servers: crate::discord::server_preferences(),
             autojoin: net::autojoin_on(m),
             updates: crate::update::enabled(m),
             build: crate::update::BUILD,
@@ -1693,7 +1697,7 @@ fn settings_tick(m: &Mod) {
             Action::Microphone(chosen) => crate::microphones::choose(m, chosen)
                 .map(|()| "Microphone saved: it's used the next time you talk.".to_owned()),
             // What is said is what was saved, read back.
-            a @ (Action::Autojoin(_) | Action::Discord(_) | Action::Updates(_) | Action::CheckUpdates
+            a @ (Action::Autojoin(_) | Action::Discord(_) | Action::DiscordServers(_) | Action::Updates(_) | Action::CheckUpdates
                 | Action::Nameplates(_) | Action::NameplateRange(_)) => general_setting(m, a),
             Action::ChatIds(on) => crate::chat_ids::set_shown(m, on),
             // The mode chosen here is the one the game starts in, too.

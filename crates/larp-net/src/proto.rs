@@ -1073,6 +1073,11 @@ pub enum ServerMsg {
         /// ([`crate::same_build`]). A game stays on it while it plays here.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         same_build: Option<u32>,
+        /// The server's own Discord application (`[discord] app` in its
+        /// server.toml): its scripts may then set what the player's Discord
+        /// shows ([`crate::client::View::discord`]). None: the stock words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discord: Option<u64>,
     },
     StreetDenied { request:u32 },
     Refused { reason: String },
@@ -3004,7 +3009,7 @@ mod vehicle_paint_tests {
             objects: vec![o.clone()],
             resources: Vec::new(),
             street_session: None,
-            vehicle_looks: Some(true), mod_v1: Some(1), things: None, same_build: None,
+            vehicle_looks: Some(true), mod_v1: Some(1), things: None, same_build: None, discord: None,
         };
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -3034,6 +3039,7 @@ mod vehicle_paint_tests {
             mod_v1: None,
             things: None,
             same_build,
+            discord: None,
         };
         let plain = serde_json::to_string(&welcome(None)).unwrap();
         assert!(!plain.contains("same_build"), "{plain}");
