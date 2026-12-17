@@ -1468,8 +1468,12 @@ impl Host {
                     let heading: Option<f32> = t.raw_get("heading")?;
                     place = Some((pos, heading.unwrap_or(0.)));
                 }
-                // One of the model's presets: its police version, say.
+                // One of the model's presets: its police version, say. Only a
+                // held car carries looks, so without `handoff` it is refused.
                 if let Some(hex) = t.raw_get::<Option<String>>("version")? {
+                    if !handoff {
+                        return Err(mlua::Error::runtime("spawn_car: version needs handoff=true"));
+                    }
                     version = u32::from_str_radix(&hex, 16).ok();
                 }
             }

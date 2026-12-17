@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'release-out')
 TARGET = os.path.join(os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target'), 'release')
 NOTES = os.path.join(ROOT, '.github', 'release-notes.md')
-REPO = os.environ.get('GITHUB_REPOSITORY', 'traidy2222/sixm')
+REPO = os.environ.get('GITHUB_REPOSITORY', 'traidy2222/FasterMP')
 FILES = ['sixm.dll', 'sixm_host.dll', 'sixm-server.exe', 'sixm-mod-p11.zip', 'sixm-server-p11.zip',
          'sixm-voice-resource.zip', 'SixM-Windows-Launcher.zip', 'update.json', 'update.sig']
 # What the host is built from: unchanged since the release that first shipped it means that release's file is reused.

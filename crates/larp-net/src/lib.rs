@@ -2095,6 +2095,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         a.vehicle_looks(car.id, v1.clone());
         let seen_v1 = wait_for(&b, |v| v.objects.get(&car.id).is_some_and(|o| o.looks.is_some()));
@@ -2125,6 +2126,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         a.vehicle_looks(parked_id, parked_looks.clone());
         wait_for(&b, |v| v.objects.get(&parked_id).and_then(|o| o.looks.as_ref()) == Some(&parked_looks.canonicalized()));
@@ -2141,6 +2143,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         a.vehicle_looks(npc_id, traffic_looks.clone());
         wait_for(&b, |v| v.objects.get(&npc_id).and_then(|o| o.looks.as_ref()) == Some(&traffic_looks.canonicalized()));
@@ -2159,6 +2162,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         a.vehicle_looks(street_id, street_looks.clone());
         wait_for(&a, |v| v.objects.get(&street_id).and_then(|o| o.looks.as_ref()) == Some(&street_looks.canonicalized()));

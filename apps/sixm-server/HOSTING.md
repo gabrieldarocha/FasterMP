@@ -1,6 +1,6 @@
 # Hosting a sixm server
 
-Reference: [server.toml](https://github.com/traidy2222/sixm/blob/main/docs/hosting/server-toml.md) · [Console and admins](https://github.com/traidy2222/sixm/blob/main/docs/hosting/admin.md) · [Updating](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md)
+Reference: [server.toml](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/server-toml.md) · [Console and admins](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/admin.md) · [Updating](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/updates.md)
 
 A sixm server is one program, `sixm-server.exe`. It needs no game, no GPU
 and no account: a spare PC or a small Windows VPS will do. Players join it
@@ -9,7 +9,7 @@ from their game with sixm.
 ## 1. Start it
 
 Download `sixm-server-p<N>.zip` from the
-[releases](https://github.com/traidy2222/sixm/releases/latest), unzip it into
+[releases](https://github.com/traidy2222/FasterMP/releases/latest), unzip it into
 a folder of its own and double-click `start.bat`. The first start asks two
 things:
 
@@ -174,7 +174,7 @@ or advertise a friends invite.
 - **Still no connection:** check the firewall for the profile and UDP port
   you intend to serve.
 - **Only some friends can't:** check their exact refusal against the
-  [player troubleshooting guide](https://github.com/traidy2222/sixm/blob/main/docs/players/troubleshooting.md).
+  [player troubleshooting guide](https://github.com/traidy2222/FasterMP/blob/main/docs/players/troubleshooting.md).
 
 On a rented server (a VPS) there is no router to ask: set `open_port = false`
 and let UDP 30120 through its firewall.
@@ -243,7 +243,7 @@ The console itself can always run everything.
 | `objects`, `remove <id>` | the shared cars and objects |
 | `resources` | the resources and whether they run |
 | `start <name>`, `stop <name>`, `restart <name>`, `refresh` | run them; `restart` after editing one sends players the new version at once; `refresh` looks for new folders |
-| `restart`, `restart now`, `restart cancel` | restart the whole server after telling everyone (30 s, or `restart 5m`), on the latest release if it is newer ([how](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md#restart-from-the-console)) |
+| `restart`, `restart now`, `restart cancel` | restart the whole server after telling everyone (30 s, or `restart 5m`), on the latest release if it is newer ([how](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/updates.md#restart-from-the-console)) |
 | anything else | a resource's command, as the console: `say hello` (the chat's) |
 
 ### Optional local dashboard
@@ -287,7 +287,7 @@ To turn one off for good, set `autostart = false` in its `resource.toml`.
 Deleting its folder works too, but `sixm-server init` (which Docker runs at
 each start) puts a missing default one back.
 
-See the [script reference](https://github.com/traidy2222/sixm/blob/main/docs/modding/reference.md) for exposed APIs
+See the [script reference](https://github.com/traidy2222/FasterMP/blob/main/docs/modding/reference.md) for exposed APIs
 and resource limits. Script sandboxing limits access; it is not a safety
 guarantee. Only join hosts and run resources you trust.
 
@@ -331,7 +331,7 @@ The mod tests fail if the numbers differ.
 latest release is a newer build, and keeps the previous program to fall back
 on. A newer build also updates the default resources, except files you
 changed: their new versions wait in `resources/.new/`. Follow
-[Updating a server](https://github.com/traidy2222/sixm/blob/main/docs/hosting/updates.md) for what it does, and for the stop,
+[Updating a server](https://github.com/traidy2222/FasterMP/blob/main/docs/hosting/updates.md) for what it does, and for the stop,
 backup, resource update and restart order when updating by hand.
 
 ## 9. On Linux, in Docker
@@ -341,7 +341,7 @@ container: for a rented server or a box that is always on. From the
 repository's root, on the machine that will run it:
 
 ```
-git clone https://github.com/traidy2222/sixm.git && cd sixm
+git clone https://github.com/traidy2222/FasterMP.git sixm && cd sixm
 mkdir -p apps/sixm-server/docker/data
 sudo chown 10001:10001 apps/sixm-server/docker/data   # the container's user
 docker compose -f apps/sixm-server/docker/compose.yml up -d --build
@@ -390,7 +390,7 @@ from this repository first (as part 9 does in Docker). On the machine:
 sudo apt-get update && sudo apt-get install -y build-essential git curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . ~/.cargo/env
-git clone https://github.com/traidy2222/sixm && cd sixm
+git clone https://github.com/traidy2222/FasterMP.git sixm && cd sixm
 cargo build --locked --release -p sixm-server
 ```
 

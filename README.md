@@ -8,13 +8,13 @@ SixM isn't tied to one runner. It loads into any runner with a mod loader: Larp 
 
 ## Download and play
 
-**Players: download [SixM-Windows-Launcher.zip](https://github.com/traidy2222/sixm/releases/latest/download/SixM-Windows-Launcher.zip).**
+**Players: download [SixM-Windows-Launcher.zip](https://github.com/traidy2222/FasterMP/releases/latest/download/SixM-Windows-Launcher.zip).**
 
 1. Close the game, extract the ZIP and double-click `launcher.bat`.
 2. The launcher finds your runner, puts SixM where that runner loads mods from, and starts the game.
 3. Press **F8** in the game and choose a server.
 
-**By hand instead:** download [sixm-mod-p11.zip](https://github.com/traidy2222/sixm/releases/latest/download/sixm-mod-p11.zip) and copy **both** `sixm.dll` and `sixm_host.dll` into your runner's mods folder (for Larp-based runners usually `bin/mods`). Keep only one copy of each. Which folder each runner uses is in the [launcher guide](apps/sixm-launcher/README.txt).
+**By hand instead:** download [sixm-mod-p11.zip](https://github.com/traidy2222/FasterMP/releases/latest/download/sixm-mod-p11.zip) and copy **both** `sixm.dll` and `sixm_host.dll` into your runner's mods folder (for Larp-based runners usually `bin/mods`). Keep only one copy of each. Which folder each runner uses is in the [launcher guide](apps/sixm-launcher/README.txt).
 
 `p11` is the network protocol: a game and a server must have the same one. After that SixM updates itself. New here? Read [getting started](docs/players/getting-started.md). Something doesn't work? See [troubleshooting](docs/players/troubleshooting.md).
 
@@ -23,7 +23,7 @@ SixM isn't tied to one runner. It loads into any runner with a mod loader: Larp 
 From build 194, a **jailbroken PS5** can join the same servers as PC players: walk, drive, chat with the PS5 keyboard, and use the server browser from a phone.
 
 1. You need a jailbroken PS5 with an ELF loader on port 9021, your own copy of the game at PPSA38500 01.002.001 exactly, and the community port's in-game payload (Leonida Duo). We don't ship that part.
-2. Download **[sixm-bridge-ps5.elf](https://github.com/traidy2222/sixm/releases/latest/download/sixm-bridge-ps5.elf)** and its `.sha256` from the latest release. It's built from the same code as that release, so it always matches the servers. You install it once: when a server moves to a newer build, the bridge updates itself.
+2. Download **[sixm-bridge-ps5.elf](https://github.com/traidy2222/FasterMP/releases/latest/download/sixm-bridge-ps5.elf)** and its `.sha256` from the latest release. It's built from the same code as that release, so it always matches the servers. You install it once: when a server moves to a newer build, the bridge updates itself.
 3. Follow the [PS5 bridge guide](apps/ps5-bridge/README.md#on-a-ps5): put the server and your name in `/data/sixm-bridge/args.txt`, load into the world, send Leonida Duo, then send the bridge.
 
 Not yet on PS5: hitting PC players, voice, and crouch. It's new, so test on your own server first and tell us what breaks on [Fluxer](https://fluxer.gg/5G405E0X).
@@ -34,7 +34,7 @@ Not yet on PS5: hitting PC players, voice, and crouch. It's new, so test on your
 |---|---|
 | play | [Getting started](docs/players/getting-started.md), [playing together](docs/players/playing.md), [all commands](docs/players/commands.md), [what is sent about you](docs/players/privacy.md) |
 | play on a PS5 | [PS5 bridge guide](apps/ps5-bridge/README.md) |
-| host a server | [Hosting guide](apps/sixm-server/HOSTING.md), with `sixm-server-p11.zip` from [Releases](https://github.com/traidy2222/sixm/releases/latest) |
+| host a server | [Hosting guide](apps/sixm-server/HOSTING.md), with `sixm-server-p11.zip` from [Releases](https://github.com/traidy2222/FasterMP/releases/latest) |
 | make mods | [Your first resource](docs/modding/README.md), [script reference](docs/modding/reference.md), [recipes](docs/modding/recipes.md), [porting a FiveM script](docs/modding/fivem.md) |
 | work on SixM | [Contributing](CONTRIBUTING.md), [architecture](docs/dev/architecture.md), [building](docs/dev/building.md), [code map](docs/dev/code-map.md) |
 

@@ -26,6 +26,6 @@ Startup loading has been tested on stock Larp 1.3.0 and Neo Test 5.
 In-game menus/native calls on those ports remain unverified. This host
 does not make arbitrary ports with different loaders compatible.
 
-Source and licence: https://github.com/traidy2222/sixm
+Source and licence: https://github.com/traidy2222/FasterMP
 Pinned host source: see host-source.json. GPL-3.0-or-later; LICENSE.txt.
 No runner executable or game files are included.

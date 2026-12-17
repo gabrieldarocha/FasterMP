@@ -97,7 +97,8 @@ const stage = {
       visible: !!visible, rect: rect || null, pinned: !!pinned, menu: !!menu, order: ++order};
     el.name = name; // the bridge reads its resource name from here
     el.title = name;
-    el.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+    // allow-forms: a form fires submit (the page's CSP keeps form-action 'none').
+    el.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
     el.setAttribute('allow', 'autoplay');
     el.referrerPolicy = 'no-referrer';
     frames.set(name, f);

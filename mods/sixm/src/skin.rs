@@ -154,6 +154,15 @@ fn retire(previous: Option<Skin>, player: Guid, hide: impl FnOnce(Guid), delete:
     }
 }
 
+/// `health` out of `was` as the same share of `most`, at least 1 (the
+/// player is alive); `health` as it is when `was` is unknown.
+fn carried(health: i32, was: Option<i32>, most: i32) -> i32 {
+    let share = was.filter(|&w| w > 0).map_or(i64::from(health), |w| {
+        i64::from(health) * i64::from(most) / i64::from(w)
+    });
+    share.clamp(1, i64::from(most)) as i32
+}
+
 fn own_style(m: &Mod, g: Guid) -> Option<i32> {
     if living(m, g) && ped::is_ped_human(m, g) == Some(true) { style(m, g) } else { None }
 }
@@ -374,19 +383,22 @@ pub fn tick(m: &Mod) {
                 let (own, wanted) = source(previous, player, |g| own_style(m, g));
                 m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(ped).bool(true).bool(true));
                 let health = world::health(m, player);
-                let most = m.call(n::GET_PED_MAX_HEALTH, &Args::new().guid(player)).map(|r| r.int()).filter(|&h| h > 0);
+                let was = world::max_health(m, player);
+                // Our own character's: a borrowed ped made before may hold less.
+                let most = world::max_health(m, own).filter(|&h| h > 0);
                 if !move_into(m, player, ped) {
                     if game::player_ped(m) == Some(player) { world::delete(m, ped, false); }
                     crate::ui::notify(&m, "the game did not switch", 4000);
                     return;
                 }
                 // A made ped holds very little (10): ours first, or the health
-                // is capped at its own.
+                // is capped at its own. The same natives as health.set's cap
+                // (with GET/SET_PED_MAX_HEALTH it stayed at about 10 in the game).
                 if let Some(most) = most {
-                    m.call(n::SET_PED_MAX_HEALTH, &Args::new().guid(ped).int(most));
+                    world::set_max_health(m, ped, most);
                 }
                 if let Some(h) = health {
-                    world::set_health(m, ped, h);
+                    world::set_health(m, ped, most.map_or(h, |most| carried(h, was, most)));
                 }
                 {
                     let mut s = state();
@@ -402,7 +414,12 @@ pub fn tick(m: &Mod) {
                 // Finish the swap even on native failure. A second rapid
                 // CHANGE_PLAYER_PED is unsafe; maintain retries in place.
                 apply_style(m, ped, wanted, true);
-                m.log(&format!("skin: now {:x} ({ped})", p.model));
+                m.log(&format!(
+                    "skin: now {:x} ({ped}), health {:?} of {:?}",
+                    p.model,
+                    world::health(m, ped),
+                    world::max_health(m, ped)
+                ));
                 return;
             }
         }
@@ -413,6 +430,16 @@ pub fn tick(m: &Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carried_health_keeps_its_share_of_the_new_maximum() {
+        assert_eq!(carried(170, Some(170), 170), 170);
+        assert_eq!(carried(7, Some(10), 170), 119);
+        assert_eq!(carried(85, None, 170), 85);
+        assert_eq!(carried(500, None, 170), 170);
+        assert_eq!(carried(1, Some(1000), 170), 1);
+        assert_eq!(carried(50, Some(0), 170), 50);
+    }
 
     #[test]
     fn same_model_respawn_can_receive_style_but_is_not_our_borrowed_ped() {
