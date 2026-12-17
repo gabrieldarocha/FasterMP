@@ -1625,21 +1625,16 @@ pub fn clear_wanted(m: &Mod, ped: Guid) -> bool {
     larp_mod_api::script::player::clear_player_wanted_level(m, ped).is_some()
 }
 
-/// Sets the local player's wanted level (`0` clears via [`clear_wanted`]).
+/// Raises the local player's wanted level to `level` (`1..=MAX_WANTED_LEVEL`)
+/// via Build 193's tested `LAW::_RAISE_PLAYER_WANTED_LEVEL` (`q q i -> void`).
 ///
-/// Uses Build 193's tested `LAW::_RAISE_PLAYER_WANTED_LEVEL` (`q q i -> void`),
-/// clearing first when lowering from a higher level.
-pub fn force_wanted(m: &Mod, ped: Guid, level: u8) -> bool {
-    if level == 0 {
-        return clear_wanted(m, ped);
-    }
+/// Lowering from a higher level must clear on a prior frame before raising,
+/// because calling `CLEAR_PLAYER_WANTED_LEVEL` and `_RAISE_PLAYER_WANTED_LEVEL`
+/// in the same tick lets the pending clear wipe the raise back to `0`.
+pub fn raise_wanted(m: &Mod, ped: Guid, level: u8) -> bool {
     let clamped = i32::from(level.min(larp_net::MAX_WANTED_LEVEL));
-    let current = wanted_level(m, ped).map_or(0, i32::from);
-    if current == clamped {
-        return true;
-    }
-    if current > clamped {
-        let _ = clear_wanted(m, ped);
+    if clamped <= 0 {
+        return false;
     }
     larp_mod_api::script::law::raise_player_wanted_level(m, ped, clamped).is_some()
 }

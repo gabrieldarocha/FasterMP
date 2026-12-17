@@ -244,6 +244,7 @@ pub fn disconnected(m: &Mod) {
     crate::money_hud::clear();
     crate::player_limits::clear(m);
     crate::door_probe::disconnected(m);
+    release_clear_hold(m);
     let (release_weather, prior) = {
         let mut c = combat();
         c.empty_icons.restore();
@@ -356,6 +357,35 @@ struct ArrestOutcome {
     post_bust_change: Option<(u8, u8)>,
 }
 
+/// Delay between `CLEAR_PLAYER_WANTED_LEVEL` and `_RAISE_PLAYER_WANTED_LEVEL`
+/// when lowering to a non-zero wanted level. Calling both on the same frame
+/// lets the title's pending clear wipe the raise back to `0`.
+const WANTED_LOWER_DELAY: Duration = Duration::from_millis(120);
+/// Brief pursuit-reset hold after an explicit clear to `0` (`wanted.clear()`,
+/// `WantedClear`, `wanted.set(0)`, or arrest) so nearby pursuing cops drop
+/// the target instead of immediately re-raising stars seconds later.
+const WANTED_CLEAR_HOLD: Duration = Duration::from_millis(1200);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingLower {
+    target: u8,
+    raise_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClearHold {
+    ped: Guid,
+    until: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WantedWrite {
+    None,
+    ClearHold,
+    ClearAndDefer(u8),
+    Raise(u8),
+}
+
 /// Tracks the local player's wanted level, applied ceiling, arrest edge, and
 /// pending server overrides when wanted levels are enabled.
 #[derive(Default)]
@@ -367,6 +397,8 @@ struct WantedTracker {
     resetting: bool,
     pending_set: Option<u8>,
     pending_clear: bool,
+    pending_lower: Option<PendingLower>,
+    clear_hold: Option<ClearHold>,
 }
 
 impl WantedTracker {
@@ -379,6 +411,8 @@ impl WantedTracker {
             resetting: false,
             pending_set: None,
             pending_clear: false,
+            pending_lower: None,
+            clear_hold: None,
         }
     }
 
@@ -393,6 +427,73 @@ impl WantedTracker {
     fn clear_pending(&mut self) {
         self.pending_set = None;
         self.pending_clear = false;
+        self.pending_lower = None;
+    }
+
+    fn lowering_in_flight(&self) -> bool {
+        self.pending_lower.is_some()
+    }
+
+    /// Plans how to transition the game's wanted level from `current` to
+    /// `target` without issuing a same-tick clear + raise.
+    fn plan_write(&mut self, now: Instant, current: u8, target: u8) -> WantedWrite {
+        let target = target.min(larp_net::MAX_WANTED_LEVEL);
+        if target == 0 {
+            self.pending_lower = None;
+            return WantedWrite::ClearHold;
+        }
+        if current == target {
+            self.pending_lower = None;
+            return WantedWrite::None;
+        }
+        if current > target {
+            self.pending_lower = Some(PendingLower {
+                target,
+                raise_at: now + WANTED_LOWER_DELAY,
+            });
+            return WantedWrite::ClearAndDefer(target);
+        }
+        self.pending_lower = None;
+        WantedWrite::Raise(target)
+    }
+
+    /// Advances a deferred two-step lower once its clear delay has elapsed,
+    /// clamping the target if `target_max` dropped further in the meantime.
+    fn poll_pending_lower(&mut self, now: Instant, target_max: u8) -> Option<u8> {
+        let mut lower = self.pending_lower?;
+        lower.target = lower.target.min(target_max.min(larp_net::MAX_WANTED_LEVEL));
+        if lower.target == 0 {
+            self.pending_lower = None;
+            return None;
+        }
+        if now >= lower.raise_at {
+            self.pending_lower = None;
+            Some(lower.target)
+        } else {
+            self.pending_lower = Some(lower);
+            None
+        }
+    }
+
+    /// Returns the ped whose temporary clear-hold flags must be restored, or
+    /// yields without restoring when [`crate::wanted::Sharing`] owns the
+    /// post-respawn reset window.
+    fn poll_clear_hold(
+        &mut self,
+        now: Instant,
+        current_ped: Option<Guid>,
+        resetting: bool,
+    ) -> Option<Guid> {
+        let hold = self.clear_hold?;
+        if resetting {
+            self.clear_hold = None;
+            return None;
+        }
+        if now >= hold.until || current_ped != Some(hold.ped) {
+            self.clear_hold = None;
+            return Some(hold.ped);
+        }
+        None
     }
 
     /// Discards pending overrides and arrest edge while wanted cannot run
@@ -606,6 +707,71 @@ pub fn wanted_get(m: &Mod) -> u8 {
         .unwrap_or(0)
 }
 
+fn restore_clear_hold_flags(m: &Mod, ped: Guid) {
+    if world::exists(m, ped) {
+        script::player::set_disable_player_wanted_level(m, ped, 0);
+        script::law::set_police_ignore_player(m, ped, false);
+    }
+}
+
+fn release_clear_hold(m: &Mod) {
+    if let Some(hold) = combat().wanted.clear_hold.take() {
+        restore_clear_hold_flags(m, hold.ped);
+    }
+}
+
+fn tick_clear_hold(m: &Mod, now: Instant, ped: Option<Guid>, resetting: bool) {
+    if let Some(old_ped) = combat().wanted.poll_clear_hold(now, ped, resetting) {
+        restore_clear_hold_flags(m, old_ped);
+    }
+}
+
+fn begin_clear_hold(m: &Mod, ped: Guid, now: Instant, resetting: bool) -> bool {
+    let old_ped = {
+        let mut c = combat();
+        c.wanted.pending_lower = None;
+        if resetting {
+            c.wanted.clear_hold = None;
+            None
+        } else {
+            let prev = c
+                .wanted
+                .clear_hold
+                .filter(|h| h.ped != ped)
+                .map(|h| h.ped);
+            c.wanted.clear_hold = Some(ClearHold {
+                ped,
+                until: now + WANTED_CLEAR_HOLD,
+            });
+            prev
+        }
+    };
+    if let Some(prev) = old_ped {
+        restore_clear_hold_flags(m, prev);
+    }
+    if !resetting {
+        script::law::set_police_ignore_player(m, ped, true);
+        script::player::set_disable_player_wanted_level(m, ped, 1);
+    }
+    world::clear_wanted(m, ped)
+}
+
+fn apply_target_wanted(m: &Mod, ped: Guid, target: u8, now: Instant, resetting: bool) -> bool {
+    let current = world::wanted_level(m, ped).unwrap_or(0);
+    match combat().wanted.plan_write(now, current, target) {
+        WantedWrite::None => true,
+        WantedWrite::ClearHold => begin_clear_hold(m, ped, now, resetting),
+        WantedWrite::ClearAndDefer(_) => {
+            release_clear_hold(m);
+            world::clear_wanted(m, ped)
+        }
+        WantedWrite::Raise(lvl) => {
+            release_clear_hold(m);
+            world::raise_wanted(m, ped, lvl)
+        }
+    }
+}
+
 /// `wanted.set(level)`: sets the local player's wanted level in free roam when
 /// wanted levels are enabled and no race lock is active, respecting `effective_max`.
 pub fn wanted_set(m: &Mod, view: Option<&View>, level: u8) -> bool {
@@ -617,11 +783,11 @@ pub fn wanted_set(m: &Mod, view: Option<&View>, level: u8) -> bool {
     };
     let free = crate::story::free(m);
     let racing = crate::race::current_lock().is_some();
-    let (cap, blocked) = {
+    let (cap, dead, resetting) = {
         let c = combat();
-        (c.wanted_caps.min(), c.dead.is_some() || c.wanted.resetting)
+        (c.wanted_caps.min(), c.dead.is_some(), c.wanted.resetting)
     };
-    if level > 0 && blocked {
+    if level > 0 && (dead || resetting) {
         return false;
     }
     let enabled = w.effective_wanted_with(v.mod_bits);
@@ -643,7 +809,7 @@ pub fn wanted_set(m: &Mod, view: Option<&View>, level: u8) -> bool {
         // `wanted.set_max(5); wanted.set(4)` takes effect immediately.
         apply_wanted_cap(m, enabled && !racing, w.max_wanted, cap, false);
     }
-    world::force_wanted(m, ped, target)
+    apply_target_wanted(m, ped, target, Instant::now(), resetting)
 }
 
 /// `wanted.clear()`: clears the local player's wanted level in free roam
@@ -655,7 +821,8 @@ pub fn wanted_clear(m: &Mod) -> bool {
     let Some(ped) = game::player_ped(m) else {
         return false;
     };
-    world::clear_wanted(m, ped)
+    let resetting = combat().wanted.resetting;
+    begin_clear_hold(m, ped, Instant::now(), resetting)
 }
 
 /// `wanted.set_max(level?)`: sets or clears `owner`'s wanted ceiling.
@@ -704,11 +871,7 @@ pub fn sync_wanted_cap(m: &Mod, view: Option<&View>) {
     if let Some(level) = world::wanted_level(m, ped)
         && level > target_max
     {
-        if target_max == 0 {
-            world::clear_wanted(m, ped);
-        } else {
-            world::force_wanted(m, ped, target_max);
-        }
+        apply_target_wanted(m, ped, target_max, Instant::now(), resetting);
     }
 }
 
@@ -1769,6 +1932,9 @@ fn apply_wanted(
     resetting: bool,
     dead: bool,
 ) {
+    let now = Instant::now();
+    let player_for_hold = game::player_ped(m);
+    tick_clear_hold(m, now, player_for_hold, resetting);
     let enabled = w.effective_wanted_with(mod_bits);
     let (cap, prev_max, last_level) = {
         let mut c = combat();
@@ -1796,8 +1962,8 @@ fn apply_wanted(
         let had_active = prev_max != Some(0) || last_level > 0;
         let dropped = combat().block_wanted(had_active);
         if had_active {
-            if !resetting && let Some(player) = game::player_ped(m) {
-                world::clear_wanted(m, player);
+            if !resetting && let Some(player) = player_for_hold {
+                begin_clear_hold(m, player, now, false);
             }
             if let Some((prev, now_level)) = dropped {
                 if let Some(client) = client {
@@ -1818,7 +1984,7 @@ fn apply_wanted(
         }
         return;
     }
-    let Some(player) = game::player_ped(m) else {
+    let Some(player) = player_for_hold else {
         return;
     };
     let (pending_clear, pending_set) = {
@@ -1829,9 +1995,12 @@ fn apply_wanted(
         )
     };
     if pending_clear {
-        world::clear_wanted(m, player);
+        begin_clear_hold(m, player, now, resetting);
     } else if let Some(lvl) = pending_set {
-        world::force_wanted(m, player, lvl.min(target_max));
+        apply_target_wanted(m, player, lvl.min(target_max), now, resetting);
+    } else if let Some(lower_lvl) = combat().wanted.poll_pending_lower(now, target_max) {
+        release_clear_hold(m);
+        world::raise_wanted(m, player, lower_lvl);
     }
     let mut current_level = world::wanted_level(m, player);
     // Check arrest BEFORE emitting WantedChanged(0) so same-tick star clearing
@@ -1840,10 +2009,14 @@ fn apply_wanted(
     if let Some(outcome) =
         combat()
             .wanted
-            .plan_arrest(Instant::now(), current_level, target_max, arresting)
+            .plan_arrest(now, current_level, target_max, arresting)
     {
         world::reset_arrest_state(m, player);
-        world::clear_wanted(m, player);
+        if outcome.busted_wanted.is_some() {
+            begin_clear_hold(m, player, now, resetting);
+        } else {
+            world::clear_wanted(m, player);
+        }
         if let Some((now_level, prev)) = outcome.pre_bust_change {
             if let Some(client) = client {
                 client.wanted_changed(now_level);
@@ -1870,10 +2043,12 @@ fn apply_wanted(
         return;
     }
     if let Some(clamped) = WantedTracker::clamp_target(current_level, target_max) {
-        world::force_wanted(m, player, clamped);
+        apply_target_wanted(m, player, clamped, now, resetting);
         current_level = world::wanted_level(m, player);
     }
-    if let Some(level) = current_level {
+    if !combat().wanted.lowering_in_flight()
+        && let Some(level) = current_level
+    {
         let changed = combat().wanted.observe_level(level);
         if let Some((prev, now_level)) = changed {
             if let Some(client) = client {
@@ -1977,6 +2152,7 @@ fn apply_world_inner(m: &Mod, client: Option<&Client>, view: &View, resetting: b
     }
     // The story has its own AI, police, clock and weather.
     if crate::story::active(m) {
+        release_clear_hold(m);
         let release = {
             let mut c = combat();
             c.applied = None;
@@ -2500,5 +2676,86 @@ mod wanted_tests {
         c.ped_kills.reset();
         assert_eq!(c.ped_kills.cursor, 0);
         assert!(c.ped_kills.mark_seen(corpse));
+    }
+
+    #[test]
+    fn lowering_wanted_splits_clear_and_raise_across_ticks() {
+        let mut tracker = WantedTracker::new();
+        let t0 = Instant::now();
+        assert_eq!(tracker.observe_level(5), Some((0, 5)));
+
+        // Raising from 0 -> 3 writes immediately; no-op 5 -> 5 does nothing.
+        assert_eq!(tracker.plan_write(t0, 0, 3), WantedWrite::Raise(3));
+        assert!(!tracker.lowering_in_flight());
+        assert_eq!(tracker.plan_write(t0, 5, 5), WantedWrite::None);
+
+        // Lowering 5 -> 2 clears first and defers the raise by WANTED_LOWER_DELAY.
+        assert_eq!(tracker.plan_write(t0, 5, 2), WantedWrite::ClearAndDefer(2));
+        assert!(tracker.lowering_in_flight());
+        assert_eq!(
+            tracker.poll_pending_lower(t0 + Duration::from_millis(60), 2),
+            None
+        );
+        // Further cap drop clamps the pending target before firing.
+        assert_eq!(
+            tracker.poll_pending_lower(t0 + Duration::from_millis(80), 1),
+            None
+        );
+        assert_eq!(
+            tracker.poll_pending_lower(t0 + WANTED_LOWER_DELAY, 1),
+            Some(1)
+        );
+        assert!(!tracker.lowering_in_flight());
+
+        // Clearing to 0 cancels any pending lower and requests a brief clear hold.
+        assert_eq!(tracker.plan_write(t0, 4, 2), WantedWrite::ClearAndDefer(2));
+        assert_eq!(tracker.plan_write(t0, 2, 0), WantedWrite::ClearHold);
+        assert!(!tracker.lowering_in_flight());
+
+        // Blocking wanted cancels pending lower as well.
+        assert_eq!(tracker.plan_write(t0, 4, 2), WantedWrite::ClearAndDefer(2));
+        assert_eq!(tracker.clear_blocked(true), Some((5, 0)));
+        assert!(!tracker.lowering_in_flight());
+    }
+
+    #[test]
+    fn clear_hold_restores_on_expiry_or_ped_swap_and_yields_to_respawn_reset() {
+        let mut tracker = WantedTracker::new();
+        let t0 = Instant::now();
+        let p1 = Guid { low: 10, high: 1 };
+        let p2 = Guid { low: 20, high: 1 };
+
+        tracker.clear_hold = Some(ClearHold {
+            ped: p1,
+            until: t0 + WANTED_CLEAR_HOLD,
+        });
+        assert_eq!(
+            tracker.poll_clear_hold(t0 + Duration::from_millis(500), Some(p1), false),
+            None
+        );
+        assert_eq!(
+            tracker.poll_clear_hold(t0 + WANTED_CLEAR_HOLD, Some(p1), false),
+            Some(p1)
+        );
+        assert!(tracker.clear_hold.is_none());
+
+        // Ped swap restores the previous ped immediately.
+        tracker.clear_hold = Some(ClearHold {
+            ped: p1,
+            until: t0 + WANTED_CLEAR_HOLD,
+        });
+        assert_eq!(tracker.poll_clear_hold(t0, Some(p2), false), Some(p1));
+        assert!(tracker.clear_hold.is_none());
+
+        // Post-respawn reset owns police_ignore / disable_wanted: yield without restoring.
+        tracker.clear_hold = Some(ClearHold {
+            ped: p1,
+            until: t0 + WANTED_CLEAR_HOLD,
+        });
+        assert_eq!(
+            tracker.poll_clear_hold(t0 + WANTED_CLEAR_HOLD, Some(p1), true),
+            None
+        );
+        assert!(tracker.clear_hold.is_none());
     }
 }
