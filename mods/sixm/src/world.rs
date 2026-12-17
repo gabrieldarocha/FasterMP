@@ -1183,9 +1183,51 @@ pub fn shooting(m: &Mod, ped: Guid) -> bool {
 pub(crate) const UNARMED: u64 = 0x5595_784f;
 const PISTOL: u64 = 0x362c_337e;
 
+/// The weapon groups whose shots are bullets, as `GET_WEAPONTYPE_GROUP`
+/// answers them (hashes of the groups' names): pistols, revolvers, SMGs,
+/// machine guns, rifles, shotguns and snipers. Melee, thrown, launchers, the
+/// stun gun and anything not known are not fired as a bullet.
+const GUN_GROUPS: [u32; 7] = [0x18d5_fa97, 0xbe5b_8969, 0xc6e9_a5c5, 0x451b_04bc, 0x39d5_c192, 0x3343_1399, 0xb7bb_d827];
+
+/// Whether a weapon of `group` fires bullets.
+pub(crate) fn fires_bullets(group: u32) -> bool {
+    GUN_GROUPS.contains(&group)
+}
+
+/// The most weapons whose group is kept (the game has about 170).
+const GROUPS_KEPT: usize = 256;
+
+/// Each weapon's group, asked once (the answer never changes).
+static GROUPS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
+
+/// Whether `weapon` fires bullets, by its group; false when the game gives none.
+fn is_gun(m: &Mod, weapon: u32) -> bool {
+    let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let groups = groups.get_or_insert_with(std::collections::HashMap::new);
+    let group = match groups.get(&weapon) {
+        Some(&g) => g,
+        None => {
+            let Some(r) = m.call(n::GET_WEAPONTYPE_GROUP, &Args::new().int(weapon as i32)) else { return false };
+            let g = r.int() as u32;
+            // 0 (no group: not a weapon, or one still loading) is asked again.
+            // Weapon ids come from other players: at most GROUPS_KEPT are kept.
+            if g != 0 && groups.len() < GROUPS_KEPT {
+                groups.insert(weapon, g);
+            }
+            g
+        }
+    };
+    fires_bullets(group)
+}
+
 /// A shot that is only seen and heard: from `ped`'s chest to `at`, with no
-/// damage (the shooter's game decides what it hit).
+/// damage (the shooter's game decides what it hit). Only guns' shots are
+/// shown: a melee, thrown, launcher or unknown weapon fired as a bullet is no
+/// shot of that weapon, and the PS5 port's games crashed within minutes on a
+/// busy server while every weapon was (none did with guns only).
 pub fn shoot(m: &Mod, ped: Guid, at: Vector3, weapon: u64) {
+    let weapon = if weapon == 0 || weapon == UNARMED { PISTOL } else { weapon };
+    if !is_gun(m, weapon as u32) { return }
     let Some(p) = game::coords(m, ped) else { return };
     let (dx, dy) = (at.x - p.x, at.y - p.y);
     let flat = dx.hypot(dy).max(0.001);
@@ -1194,6 +1236,36 @@ pub fn shoot(m: &Mod, ped: Guid, at: Vector3, weapon: u64) {
         n::SHOOT_SINGLE_BULLET_BETWEEN_COORDS,
         &Args::new().vector(from).vector(at).int(0).bool(true).int(if weapon == 0 || weapon == UNARMED { PISTOL } else { weapon } as i32).guid(ped).bool(true).float(-1.0).bool(false),
     );
+}
+
+#[cfg(test)]
+mod shot_weapon_tests {
+    use super::fires_bullets;
+
+    /// The 32 weapons players held on a busy server, with the groups the
+    /// game gave them (measured 2026-12-17), plus bare hands: 24 guns, 9 not.
+    const SEEN: [(u32, u32); 33] = [
+        (0x01b4_2dd9, 0x39d5_c192), (0x13a8_dc79, 0xb7bb_d827), (0x1fef_3cbd, 0x9928_27f7), (0x25ea_e03c, 0x5c4c_5883),
+        (0x298d_4e30, 0x39d5_c192), (0x29e4_8687, 0xd493_21d4), (0x29eb_8ae0, 0x18d5_fa97), (0x2e40_179c, 0x3343_1399),
+        (0x362c_337e, 0x18d5_fa97), (0x3a7f_4de1, 0x3343_1399), (0x3b20_9582, 0xc6e9_a5c5), (0x3db0_3763, 0xb7bb_d827),
+        (0x40c2_bfb8, 0xbe5b_8969), (0x5875_b5dc, 0x18d5_fa97), (0x58a6_daa2, 0x18d5_fa97), (0x5dd5_e66d, 0x39d5_c192),
+        (0x5ddf_8e20, 0x9928_27f7), (0x5ea6_e528, 0xc6e9_a5c5), (0x6370_1876, 0x18d5_fa97), (0x6390_0e61, 0xbe5b_8969),
+        (0x78f7_8bad, 0xc6e9_a5c5), (0x817f_229b, 0xc6e9_a5c5), (0xa120_af7b, 0xc715_f939), (0xa13b_cf8e, 0x39d5_c192),
+        (0xa856_495a, 0xd493_21d4), (0xb371_b958, 0x39d5_c192), (0xc24e_18bf, 0x5c4c_5883), (0xc4e9_d4ed, 0xb7bb_d827),
+        (0xcf33_9c0d, 0x39d5_c192), (0xedda_1bf8, 0xc6e9_a5c5), (0xf238_661c, 0x3343_1399), (0xf591_e1d5, 0x2926_8262),
+        (0x5595_784f, 0xa00f_c1e4),
+    ];
+
+    #[test]
+    fn only_guns_fire_bullets() {
+        let guns: Vec<u32> = SEEN.iter().filter(|(_, g)| fires_bullets(*g)).map(|(w, _)| *w).collect();
+        assert_eq!(guns.len(), 24);
+        // Bats, sticky bomb, grenade, launchers, stun gun, the unknown group, bare hands.
+        for w in [0x29e4_8687, 0xa856_495a, 0x25ea_e03c, 0xc24e_18bf, 0x1fef_3cbd, 0x5ddf_8e20, 0xf591_e1d5, 0xa120_af7b, 0x5595_784f] {
+            assert!(!guns.contains(&w), "{w:x}");
+        }
+        assert!(guns.contains(&super::PISTOL.try_into().unwrap()));
+    }
 }
 
 /// `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD` (title+0x44C5F80): the ped

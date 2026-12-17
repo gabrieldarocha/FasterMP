@@ -306,7 +306,7 @@ export const server = [
       {
         n: "world.get",
         r: "table",
-        d: "The current world: {hour, minute, minute_ms, weather, cycle, traffic, people}. weather is a name, none, or a 0x hash set in the server console; cycle is true while it changes by itself.",
+        d: "The current world: {hour, minute, minute_ms, weather, cycle, traffic, people, nameplates}. weather is a name, none, or a 0x hash set in the server console; cycle is true while it changes by itself.",
         e: `local w = world.get()\nprint(w.hour, w.minute, w.weather)`,
       },
       {
@@ -343,6 +343,13 @@ export const server = [
         r: "ok, reason",
         d: "The same for people on foot, from 0 to 1.",
         e: `world.set_people(0.8)`,
+      },
+      {
+        n: "world.set_nameplates",
+        a: "on",
+        r: "ok",
+        d: "Shows or hides other players' names, health and armour over their heads in every game that knows the setting. Older games still show them. Sent only when it changes.",
+        e: `world.set_nameplates(false)`,
       },
     ],
   },
@@ -2201,7 +2208,12 @@ export const compat = [
         d: "Only license is available.",
       },
       { n: "GetPlayerEndpoint", a: "id", r: "string", d: "Always empty." },
-      { n: "GetPlayerPing", a: "id", r: "number", d: "Always 0." },
+      {
+        n: "GetPlayerPing",
+        a: "id",
+        r: "number",
+        d: "The round trip to the player in whole milliseconds, from the connection's own running estimate. 0 for no such player. Safe to read every frame.",
+      },
       { n: "DropPlayer", a: "id, why?", r: "boolean", d: "Kicks the player." },
       {
         n: "IsPlayerAceAllowed",
@@ -2457,6 +2469,18 @@ export const compat = [
         a: "e",
         r: "number",
         d: "Health as a whole number.",
+      },
+      {
+        n: "GetEntityMaxHealth",
+        a: "e",
+        r: "number",
+        d: "Maximum health as a whole number. 0 for no entity.",
+      },
+      {
+        n: "GetPedMaxHealth",
+        a: "ped",
+        r: "number",
+        d: "Maximum health of a ped as a whole number. 0 when it is not a ped.",
       },
       { n: "IsEntityDead", a: "e", r: "boolean", d: "Whether it is dead." },
       {

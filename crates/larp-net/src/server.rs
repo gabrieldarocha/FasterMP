@@ -1982,6 +1982,14 @@ impl Handle {
         hub(&self.hub).peers.get(&id).map(|p| p.weapon).filter(|w| *w != 0)
     }
 
+    /// The round trip to player `id`, in whole milliseconds, as the
+    /// connection last measured it (the same figure as the `lines:` log).
+    /// None when there is no such player. It is read, not measured: nothing
+    /// is sent and nothing kept, so asking every frame costs a lookup.
+    pub fn ping(&self, id: u32) -> Option<u32> {
+        hub(&self.hub).peers.get(&id).map(|p| p.conn.rtt().as_secs_f64().mul_add(1000.0, 0.5) as u32)
+    }
+
     /// Player `id`'s key and checked Fluxer account, both of the one
     /// connection: `session`'s if given, and only while it is the one in.
     pub fn who(&self, id: u32, session: Option<u64>) -> Option<(String, Option<crate::fluxer::Account>)> {

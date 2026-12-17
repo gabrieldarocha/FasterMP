@@ -198,6 +198,8 @@ struct Shared {
     blocked: BTreeMap<String, std::collections::BTreeSet<u32>>,
     /// `screen.fade`: each resource's fade of the screen.
     fades: crate::ui::fade::Fades,
+    /// `screen.effect` and `screen.filter`: each resource's effects and filter.
+    fx: crate::screen_fx::Claims,
     text_order: Vec<String>,
     text_switched: bool,
     start_epoch: u64,
@@ -393,6 +395,7 @@ impl Shared {
         self.seat.forget(owner);
         self.fades.release(owner);
         self.ped_asks.forget(owner);
+        self.fx.release(owner);
     }
 
     /// Whether the race has the player's seat: a `race.seat` this frame, or
@@ -1048,6 +1051,85 @@ fn screen_fade(
     })
 }
 
+/// The hash `screen.effect` was given: a name, hashed the way the game does,
+/// or the hash as a number.
+fn effect_arg(v: &Value) -> Result<u32, String> {
+    let bad = || "screen.effect: the effect is a name or a hash".to_string();
+    match v {
+        Value::String(name) => Ok(crate::script_markers::joaat(&name.to_str().map_err(|_| bad())?)),
+        Value::Integer(n) => u32::try_from(*n).map_err(|_| bad()),
+        Value::Number(n) if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n) => Ok(*n as u32),
+        _ => Err(bad()),
+    }
+}
+
+/// `screen.filter`'s numbers: how strong (0 to 1, 1 when not given) and how
+/// long the change takes (0 to 10000 ms, at once when not given).
+fn filter_args(strength: Option<f64>, ms: Option<f64>) -> Result<(f32, u32), String> {
+    let strength = strength.unwrap_or(1.0);
+    if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+        return Err("screen.filter: `strength` is a number from 0 to 1".into());
+    }
+    let ms = ms.unwrap_or(0.0);
+    if !ms.is_finite() || !(0.0..=crate::screen_fx::MAX_MS).contains(&ms) {
+        return Err(format!("screen.filter: `ms` is a number from 0 to {}", crate::screen_fx::MAX_MS));
+    }
+    Ok((strength as f32, ms as u32))
+}
+
+/// `screen.effect(name)`, `screen.effect_stop(name?)` and
+/// `screen.filter(name?, {strength?, ms?})`: the game's screen effects and
+/// colour filters (see [`crate::screen_fx`]). `effect` and `filter` give true,
+/// or false and why: "no native" (this game build has no such calls),
+/// "unknown" (not a name seen working in the game) or "too many" (eight
+/// effects held already). Asking again for what is held changes nothing, so
+/// all are safe every frame. What a resource asked for ends when it stops,
+/// fails to start or the player leaves the server.
+fn screen_effects(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
+    use crate::screen_fx::{self, Refused};
+    let (s, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("screen", "effect", move |_, name: Value| {
+        let hash = effect_arg(&name).map_err(mlua::Error::runtime)?;
+        if !supported {
+            return Ok((false, Some("no native")));
+        }
+        let mut s = s.borrow_mut();
+        let epoch = s.start_epoch;
+        Ok(match s.fx.effect(&owner, hash, epoch) {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(Refused::why(why))),
+        })
+    })?;
+    let (s, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("screen", "effect_stop", move |_, name: Option<Value>| {
+        let hash = name.map(|n| effect_arg(&n)).transpose().map_err(mlua::Error::runtime)?;
+        s.borrow_mut().fx.effect_stop(&owner, hash);
+        Ok(())
+    })?;
+    let (s, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("screen", "filter", move |_, (name, opts): (Option<String>, Option<Table>)| {
+        let Some(name) = name else {
+            s.borrow_mut().fx.filter_release(&owner);
+            return Ok((true, None));
+        };
+        let (strength, ms) = match &opts {
+            Some(t) => filter_args(t.get("strength")?, t.get("ms")?),
+            None => filter_args(None, None),
+        }
+        .map_err(mlua::Error::runtime)?;
+        if !supported {
+            return Ok((false, Some("no native")));
+        }
+        let Ok(hash) = screen_fx::filter_hash(&name) else {
+            return Ok((false, Some(Refused::Unknown.why())));
+        };
+        let mut s = s.borrow_mut();
+        let epoch = s.start_epoch;
+        s.fx.filter(&owner, screen_fx::Shown { hash, strength, ms }, epoch);
+        Ok((true, None))
+    })
+}
+
 /// The most `health.set` takes before the ped's own maximum caps it.
 const HEALTH_LIMIT: f64 = 100_000.0;
 /// The farthest from the origin on any axis `health.revive` takes a point.
@@ -1481,6 +1563,13 @@ fn ped_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
             None => (false, Some("the game did not take it")),
         })
     })?;
+    // `ped.hide(on)`: our own player out of sight on this screen, held still,
+    // for a script that shows someone else in their place. Ends with the resource.
+    let owner = vm.name().to_owned();
+    vm.function("ped", "hide", move |_, on: bool| {
+        crate::ped_hide::ask(&owner, on);
+        Ok(())
+    })?;
     camera_calls(vm, m)?;
     let m = m.clone();
     vm.function(
@@ -1573,6 +1662,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_home::release(name);
     crate::game_text::release(name);
     crate::script_cam::release(name);
+    crate::ped_hide::release(name);
     errors
 }
 
@@ -1602,6 +1692,7 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::game_home::release(name);
     crate::game_text::release(name);
     crate::script_cam::release(name);
+    crate::ped_hide::release(name);
     crate::car_tune::release(name);
 }
 
@@ -1641,6 +1732,7 @@ fn run_started(shared: &RefCell<Shared>, vm: &Vm) -> Vec<String> {
             }
             s.route_text(None);
             s.fades.roll_back(owner, epoch);
+            s.fx.roll_back(owner, epoch);
         }
     })
 }
@@ -2081,6 +2173,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         // The screen's darkness from the fades still held; none once their
         // resources are gone, so it is clear on the tick after a stop.
         show_fades(&rt.shared, m.seconds(), crate::ui::set_fade);
+        rt.shared.borrow_mut().fx.apply(m);
         let selection = rt.shared.borrow_mut().menu.take();
         if let Some((owner, id)) = selection {
             if let Some(r) = rt.running.get(&owner) {
@@ -2289,6 +2382,11 @@ pub fn stop_all(m: &Mod) {
         crate::race::set_lock(None);
         rt.shared.borrow_mut().fades.clear();
         show_fades(&rt.shared, m.seconds(), crate::ui::set_fade);
+        {
+            let mut s = rt.shared.borrow_mut();
+            s.fx.clear();
+            s.fx.apply(m);
+        }
         rt.wanted.clear();
         rt.queue.clear();
         let _ = drain_local_wanted();
@@ -2309,6 +2407,7 @@ pub fn unload(m: &Mod) {
     with_rt(|rt| {
         rt.race_organizers.unload(m);
         rt.placed_peds.unload(m);
+        crate::ped_hide::unload(m);
     });
 }
 
@@ -2733,6 +2832,8 @@ impl Runtime {
         s.fades.release(name);
         // And its car tune: the next tick puts the car's own values back.
         crate::car_tune::release(name);
+        // As are its screen effects and filter.
+        s.fx.release(name);
         if name == crate::race::RESOURCE {
             s.race_marks.clear();
             s.race_organizers.clear();
@@ -3542,6 +3643,7 @@ impl Runtime {
 
         let clock = m.clone();
         screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade)?;
+        screen_effects(vm, &self.shared, crate::screen_fx::supported(m))?;
 
         // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
         // notice (banner, big, tip, toast or card). True when this build has
@@ -6254,6 +6356,177 @@ mod input_tests {
         rt.stop(&m, "fade-other");
         assert_eq!(dark(&rt.shared, 0.0), 0.0);
         assert!(rt.shared.borrow().fades.is_empty());
+    }
+
+    /// A resource's VM with `screen.effect` and `screen.filter`.
+    fn effects_vm(name: &str, shared: &Rc<RefCell<Shared>>, supported: bool) -> Vm {
+        let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+        super::screen_effects(&vm, shared, supported).unwrap();
+        vm
+    }
+
+    /// Two effects the game was seen to change the screen with, as a script writes them.
+    const FX_A: &str = "0x9FCA3277";
+    const FX_B: &str = "0xBE516F85";
+
+    #[test]
+    fn screen_effects_take_only_names_seen_working_and_say_why_not() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = effects_vm("scene", &shared, true);
+        vm.load("ok", &format!(
+            r#"
+            assert(screen.effect({FX_A}) == true)
+            assert(screen.effect({FX_A}) == true)
+            local ok, why = screen.effect(0xC3BA4E4A)
+            assert(ok == false and why == "unknown")
+            local ok, why = screen.effect("no such effect")
+            assert(ok == false and why == "unknown")
+            assert(screen.filter("MKU_drugtrip_intro", {{strength = 0.5, ms = 500}}) == true)
+            local ok, why = screen.filter("POSTFX_ScubaMask")
+            assert(ok == false and why == "unknown")
+            local ok, why = screen.filter("TonemappingCurve_Night_01")
+            assert(ok == false and why == "unknown")
+            "#
+        )).unwrap();
+        assert_eq!(shared.borrow().fx.held_by("scene"), 1);
+        assert!(shared.borrow().fx.wanted_filter().is_some_and(|f| f.ms == 500 && f.strength == 0.5));
+    }
+
+    #[test]
+    fn screen_effects_refuse_what_is_not_an_effect_or_a_number_in_range() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = effects_vm("scene", &shared, true);
+        for call in [
+            "screen.effect()", "screen.effect(nil)", "screen.effect({})", "screen.effect(true)", "screen.effect(-1)",
+            "screen.effect(1.5)", "screen.effect(2^40)", "screen.effect_stop({})",
+            "screen.filter('MKU_drugtrip_intro', {strength = 2})", "screen.filter('MKU_drugtrip_intro', {strength = -0.1})",
+            "screen.filter('MKU_drugtrip_intro', {strength = 0/0})", "screen.filter('MKU_drugtrip_intro', {ms = -1})",
+            "screen.filter('MKU_drugtrip_intro', {ms = 10001})", "screen.filter('MKU_drugtrip_intro', {ms = 1/0})",
+            "screen.filter({})",
+        ] {
+            vm.load("bad", &format!("assert(not pcall(function() return {call} end), [[{call}]])")).unwrap();
+        }
+        assert_eq!(shared.borrow().fx.held_by("scene"), 0);
+        assert_eq!(shared.borrow().fx.wanted_filter(), None);
+    }
+
+    #[test]
+    fn screen_effects_where_the_game_has_no_such_calls_say_so_and_keep_nothing() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = effects_vm("scene", &shared, false);
+        vm.load("a", &format!(
+            r#"
+            local ok, why = screen.effect({FX_A})
+            assert(ok == false and why == "no native")
+            local ok, why = screen.filter("MKU_drugtrip_intro")
+            assert(ok == false and why == "no native")
+            assert(screen.filter(nil) == true)
+            assert(not pcall(screen.effect, {{}}))
+            "#
+        )).unwrap();
+        assert!(shared.borrow().fx.is_idle());
+    }
+
+    #[test]
+    fn a_resource_holds_eight_effects_and_stop_all_stops_only_its_own() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (a, b) = (effects_vm("a", &shared, true), effects_vm("b", &shared, true));
+        a.load("many", r#"
+            local all = { 0x9FCA3277, 0xBE516F85, 0x83B67A50, 0x712C553C, 0x1B9F0455, 0x6BE3A4F1, 0x0A3A61A0, 0x06705A0C }
+            for _, h in ipairs(all) do assert(screen.effect(h) == true) end
+            local ok, why = screen.effect(0x8DAA5A90)
+            assert(ok == false and why == "too many")
+            screen.effect_stop(0x9FCA3277)
+            assert(screen.effect(0x8DAA5A90) == true)
+        "#).unwrap();
+        b.load("one", &format!("assert(screen.effect({FX_A}))")).unwrap();
+        assert_eq!(shared.borrow().fx.held_by("a"), 8);
+        a.load("stop", "screen.effect_stop()").unwrap();
+        assert_eq!(shared.borrow().fx.held_by("a"), 0);
+        assert_eq!(shared.borrow().fx.held_by("b"), 1, "b's own is not touched");
+    }
+
+    #[test]
+    fn the_newest_screen_filter_shows_and_the_older_one_comes_back() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (a, b) = (effects_vm("a", &shared, true), effects_vm("b", &shared, true));
+        a.load("a", "screen.filter('MKU_drugtrip_intro', {strength = 0.4})").unwrap();
+        b.load("b", "screen.filter('Drug_Mandy_Spangled')").unwrap();
+        let hash = |name| crate::screen_fx::filter_hash(name).unwrap();
+        assert_eq!(shared.borrow().fx.wanted_filter().unwrap().hash, hash("Drug_Mandy_Spangled"));
+        b.load("b", "assert(screen.filter(nil) == true)").unwrap();
+        let back = shared.borrow().fx.wanted_filter().unwrap();
+        assert_eq!((back.hash, back.strength), (hash("MKU_drugtrip_intro"), 0.4));
+        a.load("a", "screen.filter(nil) screen.filter(nil)").unwrap();
+        assert_eq!(shared.borrow().fx.wanted_filter(), None);
+    }
+
+    #[test]
+    fn a_script_may_ask_for_screen_effects_every_frame_for_hours() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let vm = effects_vm("scene", &shared, true);
+        vm.load("loop", &format!(
+            "function frame() screen.effect({FX_A}) screen.effect({FX_B}) screen.filter('MKU_drugtrip_intro', {{strength = 0.5}}) end"
+        )).unwrap();
+        let mut asked = 0;
+        for _ in 0..(60 * 60 * 3) {
+            vm.load("tick", "frame()").unwrap();
+            let mut s = shared.borrow_mut();
+            let ops = s.fx.plan();
+            asked += ops.len();
+            for op in ops {
+                s.fx.done(op);
+            }
+        }
+        // Two plays and one filter, once; nothing grew.
+        assert_eq!(asked, 3);
+        assert_eq!(shared.borrow().fx.held_by("scene"), 2);
+    }
+
+    #[test]
+    fn stopping_a_resource_ends_its_effects_and_filter_even_one_asked_while_stopping() {
+        let m = larp_mod_api::Mod::new(&bare_host::API, "stop-fx-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        for name in ["fx-scene", "fx-other"] {
+            let vm = effects_vm(name, &rt.shared, true);
+            vm.load("on", &format!(r#"on("resource_stopping", function() screen.effect({FX_B}) screen.filter("MKU_drugtrip_intro") end)"#)).unwrap();
+            if name == "fx-other" {
+                vm.load("held", &format!("screen.effect({FX_A})")).unwrap();
+            }
+            rt.running.insert(name.into(), Running { vm: vm.into(), hash: "same".into() });
+        }
+        rt.shared.borrow_mut().fx.effect("fx-scene", crate::screen_fx::EFFECTS[0], 0).unwrap();
+        rt.stop(&m, "fx-scene");
+        {
+            let s = rt.shared.borrow();
+            assert_eq!(s.fx.held_by("fx-scene"), 0);
+            assert_eq!(s.fx.wanted_filter(), None, "a filter asked while stopping goes too");
+            assert_eq!(s.fx.held_by("fx-other"), 1, "another resource's stays");
+        }
+        rt.stop(&m, "fx-other");
+        assert!(rt.shared.borrow().fx.wanted_effects().is_empty());
+    }
+
+    #[test]
+    fn a_failed_start_and_a_leaving_player_end_screen_effects() {
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (scene, other) = (effects_vm("scene", &shared, true), effects_vm("other", &shared, true));
+        other.load("o", &format!("screen.effect({FX_B})")).unwrap();
+        scene.load("first", &format!("screen.effect({FX_A}) screen.filter('MKU_drugtrip_intro')")).unwrap();
+        assert!(scene.load("second", "error('bad')").is_err());
+        super::drop_claims(&shared, "scene");
+        assert_eq!(shared.borrow().fx.held_by("scene"), 0);
+        assert_eq!(shared.borrow().fx.wanted_filter(), None);
+        assert_eq!(shared.borrow().fx.held_by("other"), 1);
+        // A start handler that fails takes back what it asked.
+        let vm = effects_vm("late", &shared, true);
+        vm.load("handlers", &format!(r#"on("resource_started", function() screen.effect({FX_A}) error("bad") end)"#)).unwrap();
+        assert_eq!(run_started(&shared, &vm).len(), 1);
+        assert_eq!(shared.borrow().fx.held_by("late"), 0);
+        // The player leaves: everything goes.
+        shared.borrow_mut().fx.clear();
+        assert!(shared.borrow().fx.wanted_effects().is_empty());
     }
 
     #[test]

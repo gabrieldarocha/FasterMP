@@ -221,6 +221,9 @@ pub struct World {
     pub traffic: Option<Density>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub people: Option<Density>,
+    /// Other players' names, health and armour over their heads: `Some(false)` hides them in every game that reads this (older games still show them). `None` leaves each player's own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nameplates: Option<bool>,
     /// Whether the game's wanted system and police AI may run (`None` on older
     /// servers: on when [`crate::world::SHARED_WANTED`] is negotiated, off otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +287,7 @@ impl Default for World {
             weather_segment: None,
             traffic: None,
             people: None,
+            nameplates: None,
             wanted: None,
             max_wanted: None,
         }
@@ -3209,6 +3213,30 @@ mod weather_compat {
         assert_eq!(mid.hour,9);
         assert_eq!(mid.weather_segment.unwrap().fraction(),0.5);
         assert_eq!(mid.advanced(std::time::Duration::from_secs(8)).weather_segment.unwrap().fraction(),1.0);
+    }
+
+    #[test]
+    fn names_over_heads_are_one_optional_field_both_ways() {
+        // A world from before the field reads as "not said".
+        let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":false}"#;
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.nameplates, None);
+        // Not said: not sent, so a server that never sets it changes no bytes.
+        assert!(serde_json::to_value(w).unwrap().get("nameplates").is_none());
+        // Said, it round-trips.
+        w.nameplates = Some(false);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["nameplates"], false);
+        assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        // An older game's `World` has no such field and skips it.
+        #[derive(Deserialize)]
+        struct Legacy { hour: u8, ambient: bool }
+        let l: Legacy = serde_json::from_value(v).unwrap();
+        assert_eq!((l.hour, l.ambient), (9, false));
+        // And through a whole Welcome, as a game that knows the field reads it.
+        let welcome = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true,"nameplates":false},"objects":[]}"#;
+        let ServerMsg::Welcome { world, .. } = serde_json::from_str(welcome).unwrap() else { panic!("not a welcome") };
+        assert_eq!(world.nameplates, Some(false));
     }
 }
 

@@ -124,7 +124,7 @@ apply, including permissions on commands sent through `execute`.
 | `rebinds` | none | Open bindings. |
 | `bind` | `[action key]` | List bindings or save a keyboard change. See [action IDs](playing.md). |
 | `ui` | `size [percent]` | Check or change the egui scale (50–250%). |
-| `nameplates` | `[perf]` | Say whether other players' names are shown and how far. `perf` says what they cost over the last 5 seconds: milliseconds a frame, and calls into the game. |
+| `nameplates` | `[perf]` | Say whether other players' names are shown (or hidden by the server) and how far. `perf` says what they cost over the last 5 seconds: milliseconds a frame, and calls into the game. |
 | `voice` | `[status/on/off/diag]`, `hotmic [on/off]`, or `mute id`, `unmute id` | Needs voice resource. Check devices, enable/disable, run a 30-second server diagnostic or mute/unmute a player locally. `hotmic` lets you talk without holding a key (without `on` or `off` it switches over): off by default and saved. Nearby players hear you when you speak, also while a menu is open; it pauses while the game isn't in front. The HOT MIC mark on screen changes to SENDING while your voice goes out. |
 | `serverradio` | `[on/off/status]` | Whether servers' own radio stations play for you (on by default). `off` is kept (as `server-radio-off.txt` in the mod's data folder) and stops the sound at once; your game then doesn't ask servers for it from the next join, and `/radio` can't tune. `SIXM_SERVER_RADIO=0` in the environment keeps it off too. |
 | `console` | `[open/close]` | Show status and recent lines, open or close F9. |

@@ -305,7 +305,11 @@ fn mode(m: &Mod) -> u8 {
                 Some(false) => FREE,
                 None => UNKNOWN,
             };
-            ACTIVE.store(now, Ordering::Relaxed);
+            // Not kept by tests: each has a folder of its own, and one that
+            // reads the mode meanwhile would leave its answer to another.
+            if cfg!(not(test)) {
+                ACTIVE.store(now, Ordering::Relaxed);
+            }
             now
         }
         now => now,

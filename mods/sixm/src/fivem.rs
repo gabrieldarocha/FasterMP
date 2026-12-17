@@ -507,6 +507,10 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
         three(g.entity(&e).and_then(|e| g.ask(n::GET_ENTITY_FORWARD_VECTOR, &Args::new().guid(e))).map(|r| r.vector()))
     });
     give!("GetEntityHealth", |g, e: Value| g.entity(&e).and_then(|e| g.of(n::GET_ENTITY_HEALTH, e)).map_or(0, |r| r.int()));
+    give!("GetEntityMaxHealth", |g, e: Value| {
+        g.entity(&e).and_then(|e| g.ask(n::GET_ENTITY_MAX_HEALTH, &Args::new().guid(e).int(0))).map_or(0, |r| r.int())
+    });
+    give!("GetPedMaxHealth", |g, e: Value| g.ped(&e).and_then(|e| g.of(n::GET_PED_MAX_HEALTH, e)).map_or(0, |r| r.int()));
     give!("IsEntityDead", |g, (e, _): (Value, Value)| g.entity(&e).is_some_and(|e| g.is(n::IS_ENTITY_DEAD, e)));
     give!("GetEntityModel", |g, e: Value| g.entity(&e).map_or(0.0, |e| g.model_of(e)));
     give!("GetOffsetFromEntityInWorldCoords", |g, (e, x, y, z): (Value, f32, f32, f32)| {

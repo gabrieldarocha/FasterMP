@@ -1,6 +1,6 @@
 //! Frame-local in-game nameplates. No host ABI changes or desktop overlay.
 use larp_mod_api::{Args, Guid, Mod, Vector3, game, natives as n, script};
-use larp_net::View;
+use larp_net::{View, World};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::ops::RangeInclusive;
@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 /// Other players' names are hidden (the settings): `no-nameplates.txt`.
 const OFF_FILE: &str = "no-nameplates.txt";
 static OFF: AtomicBool = AtomicBool::new(false);
+/// The server says no names (`World.nameplates`), as of the last [`pick`].
+static HIDDEN_BY_SERVER: AtomicBool = AtomicBool::new(false);
 
 /// How far away other players' names show, in metres (the settings):
 /// `nameplate-range.txt`. Chosen in steps of `RANGE_STEP` within `RANGES`.
@@ -107,6 +109,12 @@ pub fn set_range(m: &Mod, metres: u32) -> Result<String, String> {
 /// Whether other players' names are drawn.
 pub fn shown() -> bool {
     !OFF.load(Ordering::Relaxed)
+}
+
+/// Whether the server lets names show: only a server that says so hides them
+/// for everyone (older games never read that, and show them).
+pub(crate) fn allowed(world: Option<&World>) -> bool {
+    world.and_then(|w| w.nameplates) != Some(false)
 }
 
 /// Shows or hides other players' names, and keeps the choice.
@@ -518,8 +526,10 @@ pub(crate) fn pick(view: &View) {
     if view.id.is_none() {
         clear_tags();
     }
-    // Hidden, nobody is picked: names then cost nothing.
-    if !shown() {
+    // Hidden, by the player or by the server, nobody is picked: names then cost nothing.
+    let by_server = !allowed(view.world.as_ref().map(|(w, _)| w));
+    HIDDEN_BY_SERVER.store(by_server, Ordering::Relaxed);
+    if !shown() || by_server {
         return;
     }
     if view.id.is_some() {
@@ -983,8 +993,10 @@ fn fallback(m: &Mod, tags: &[(f32, u32, f32, f32, &str)], labels: &[LabelTag], r
 
 /// `nameplates` in F9.
 pub(crate) fn command(arg: Option<&str>) -> String {
+    let by_server = HIDDEN_BY_SERVER.load(Ordering::Relaxed);
     match arg {
-        Some("perf") => perf::report(shown(), range()),
+        Some("perf") => perf::report(shown() && !by_server, range()),
+        _ if by_server => "names are hidden by this server: `nameplates perf` says what they cost".to_owned(),
         _ => format!(
             "names are {}, within {} m (Settings > General > Interface): `nameplates perf` says what they cost",
             if shown() { "shown" } else { "hidden" },
@@ -1279,6 +1291,39 @@ mod tests {
         pick(&larp_net::View::default());
         OFF.store(false, Ordering::Relaxed);
         assert_eq!(tag_of(5, "Ann"), None, "cleared off a server, hidden");
+        // A server that hides names: nobody is picked, the tags still clear
+        // off a server, and F9 says whose choice it is. (One test calls `pick`,
+        // since it sets state every test shares.)
+        let mut view = larp_net::View {
+            world: Some((World { nameplates: Some(false), ..World::default() }, Instant::now())),
+            ..Default::default()
+        };
+        set_tags(&list);
+        pick(&view);
+        assert!(HIDDEN_BY_SERVER.load(Ordering::Relaxed));
+        assert_eq!(tag_of(5, "Ann"), None, "cleared off a server, hidden by it");
+        assert!(PICKED.lock().unwrap().0.is_empty());
+        assert!(command(None).contains("hidden by this server"));
+        // The server showing them, or never saying, leaves the player's own choice.
+        view.world = Some((World { nameplates: Some(true), ..World::default() }, Instant::now()));
+        pick(&view);
+        assert!(!HIDDEN_BY_SERVER.load(Ordering::Relaxed));
+        assert!(command(None).contains("names are shown"));
+        OFF.store(true, Ordering::Relaxed);
+        assert!(command(None).contains("names are hidden, within"), "the player's own setting still hides them");
+        pick(&view);
+        assert!(!HIDDEN_BY_SERVER.load(Ordering::Relaxed), "that is the player's, not the server's");
+        OFF.store(false, Ordering::Relaxed);
+        pick(&larp_net::View::default());
+        assert!(!HIDDEN_BY_SERVER.load(Ordering::Relaxed), "off a server nothing is hidden by it");
+    }
+
+    #[test]
+    fn only_a_server_that_says_so_hides_names_for_everyone() {
+        assert!(allowed(None), "no server: the player's setting");
+        assert!(allowed(Some(&World::default())), "an older server never says");
+        assert!(allowed(Some(&World { nameplates: Some(true), ..World::default() })));
+        assert!(!allowed(Some(&World { nameplates: Some(false), ..World::default() })));
     }
 
     #[test]

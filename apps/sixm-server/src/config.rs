@@ -217,6 +217,7 @@ pub struct Config {
     weather: Option<String>,
     ambient: Option<bool>,
     empty_world: Option<bool>,
+    nameplates: Option<bool>,
     empty_world_parts: Option<EmptyWorldParts>,
     wanted: Option<bool>,
     idle_heartbeat: Option<bool>,
@@ -240,6 +241,13 @@ pub struct Config {
     fluxer: FluxerConfig,
     #[serde(default)]
     admin_tag: AdminTagConfig,
+    /// `[convars]`: settings the server's scripts read with `GetConvar`. They
+    /// never leave the server.
+    #[serde(default)]
+    convars: std::collections::BTreeMap<String, ConvarValue>,
+    /// `[convars_players]`: settings a player's game may read too.
+    #[serde(default)]
+    convars_players: std::collections::BTreeMap<String, ConvarValue>,
     /// `[console]`: who may use the F9 console's tools (each family "all",
     /// "admin" or "off"; all by default).
     #[serde(default)]
@@ -255,6 +263,55 @@ struct AdminTagConfig {
     color: Option<String>,
     brackets: Option<bool>,
     bold: Option<bool>,
+}
+
+/// One `[convars]` value as written: text, or a number or true/false that is
+/// kept as its text, as a FiveM convar is.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ConvarValue {
+    Text(String),
+    Whole(i64),
+    Float(f64),
+    Flag(bool),
+}
+
+/// The most `[convars]` keys, the longest key and the longest value (bytes).
+pub const CONVARS_MOST: usize = 256;
+pub const CONVAR_NAME_MOST: usize = 64;
+pub const CONVAR_VALUE_MOST: usize = 1024;
+/// A name that starts like this stays on the server, as in FiveM, so
+/// `[convars_players]` refuses it.
+const PRIVATE_PREFIX: &str = "sv_";
+
+/// `[convars]` and `[convars_players]`, checked: the settings `GetConvar`
+/// reads. Only the second table is ever sent to a player's game.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Convars {
+    server: std::collections::BTreeMap<String, String>,
+    players: std::collections::BTreeMap<String, String>,
+}
+
+impl Convars {
+    /// Every setting, for the server's own scripts.
+    pub fn all(&self) -> std::collections::BTreeMap<String, String> {
+        let mut all = self.server.clone();
+        all.extend(self.players.clone());
+        all
+    }
+
+    /// Whether a name is one `[convars_players]` refuses: it starts with `sv_`
+    /// (any case).
+    pub fn is_private(name: &str) -> bool {
+        name.get(..PRIVATE_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(PRIVATE_PREFIX))
+    }
+
+    /// What a player's game may be given: only what the host put in
+    /// `[convars_players]`.
+    pub fn public(&self) -> std::collections::BTreeMap<String, String> {
+        self.players.clone()
+    }
 }
 
 /// The colours a tag can be given by name (`[admin_tag]` and `/tag colour`).
@@ -425,6 +482,62 @@ impl Config {
         Ok(tag)
     }
 
+    /// `[convars]` and `[convars_players]` checked: more than 256 keys in a
+    /// table, a name that is empty, over 64 characters or has anything but
+    /// letters, digits and `_ . : -`, or a value over 1 KiB stops the start;
+    /// so does an `sv_` name in `[convars_players]` and a name in both tables.
+    /// The messages name a setting, never its value.
+    pub fn convars(&self) -> Result<Convars, String> {
+        let server = Self::convar_table("[convars]", &self.convars)?;
+        let players = Self::convar_table("[convars_players]", &self.convars_players)?;
+        for name in players.keys() {
+            if Convars::is_private(name) {
+                return Err(format!(
+                    "[convars_players] \"{name}\": a name starting with sv_ stays on the server; put it in [convars]"
+                ));
+            }
+            if server.contains_key(name) {
+                return Err(format!(
+                    "\"{name}\" is in both [convars] and [convars_players]: keep it in one"
+                ));
+            }
+        }
+        Ok(Convars { server, players })
+    }
+
+    fn convar_table(
+        table: &str,
+        set: &std::collections::BTreeMap<String, ConvarValue>,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        if set.len() > CONVARS_MOST {
+            return Err(format!("{table}: at most {CONVARS_MOST} keys"));
+        }
+        let mut out = std::collections::BTreeMap::new();
+        for (name, value) in set {
+            if name.is_empty()
+                || name.len() > CONVAR_NAME_MOST
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+            {
+                return Err(format!(
+                    "{table} \"{name}\": 1 to {CONVAR_NAME_MOST} letters, digits and _ . : -"
+                ));
+            }
+            let text = match value {
+                ConvarValue::Text(t) => t.clone(),
+                ConvarValue::Whole(n) => n.to_string(),
+                ConvarValue::Float(f) => f.to_string(),
+                ConvarValue::Flag(b) => b.to_string(),
+            };
+            if text.len() > CONVAR_VALUE_MOST {
+                return Err(format!("{table} {name}: at most {CONVAR_VALUE_MOST} bytes"));
+            }
+            out.insert(name.clone(), text);
+        }
+        Ok(out)
+    }
+
     pub fn rules(&self, path: &Path) -> Result<larp_net::server::HostRules, String> {
         use std::io::Read;
         let mut words = String::new();
@@ -508,6 +621,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("no_ambient")
     {
         args.no_ambient = !a;
+    }
+    if let Some(v) = c.nameplates
+        && !flag("no_nameplates")
+    {
+        args.no_nameplates = !v;
     }
     if let Some(w) = c.wanted
         && !flag("no_wanted")
@@ -851,6 +969,119 @@ mod tests {
     }
 
     #[test]
+    fn convars_default_to_none_and_keep_each_value_as_text() {
+        let none: Config = toml::from_str("").unwrap();
+        assert_eq!(none.convars().unwrap(), Convars::default());
+        let set: Config = toml::from_str(
+            "[convars]\nsv_key = \"x\"\nmysql_connection_string = \"z\"\n[convars_players]\nname = \"Corner\"\ncap = 12\nrate = 1.5\nopen = true\n\"a.b:c-d\" = \"y\"\n",
+        )
+        .unwrap();
+        let all = set.convars().unwrap().all();
+        let got: Vec<(&str, &str)> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("a.b:c-d", "y"),
+                ("cap", "12"),
+                ("mysql_connection_string", "z"),
+                ("name", "Corner"),
+                ("open", "true"),
+                ("rate", "1.5"),
+                ("sv_key", "x")
+            ]
+        );
+        assert!(
+            toml::from_str::<Config>(TEMPLATE)
+                .unwrap()
+                .convars()
+                .is_ok()
+        );
+        for bad in ["x = [1]", "x = { y = 1 }", "x = 2024-01-01"] {
+            assert!(
+                toml::from_str::<Config>(&format!("[convars]\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_convars_players_may_reach_a_players_game() {
+        // A name with no sv_ prefix in [convars] is still the server's alone.
+        let set: Config = toml::from_str(
+            "[convars]\nmysql_connection_string = \"secret\"\nsv_a = \"1\"\nshop = \"2\"\n[convars_players]\nopen = true\nmy_sv_d = \"6\"\nsv = \"4\"\n",
+        )
+        .unwrap();
+        let convars = set.convars().unwrap();
+        assert_eq!(convars.all().len(), 6);
+        let public: Vec<String> = convars.public().into_keys().collect();
+        assert_eq!(public, ["my_sv_d", "open", "sv"]);
+        // No [convars_players] table: nothing is public, whatever [convars] holds.
+        let none: Config = toml::from_str("[convars]\nshop = \"x\"\n").unwrap();
+        assert!(none.convars().unwrap().public().is_empty());
+        // A short or non-ASCII name must not panic the prefix test.
+        assert!(!Convars::is_private("s") && !Convars::is_private("é"));
+        assert!(Convars::is_private("sv_é"));
+    }
+
+    #[test]
+    fn convars_players_refuses_an_sv_name_and_a_name_in_both_tables() {
+        let check = |toml: &str| toml::from_str::<Config>(toml).unwrap().convars();
+        for name in ["sv_a", "SV_B", "Sv_c"] {
+            let e = check(&format!("[convars_players]\n{name} = \"hidden-value\"\n")).unwrap_err();
+            assert!(e.contains(name) && e.contains("[convars]"), "{e}");
+            assert!(!e.contains("hidden-value"), "{e}");
+        }
+        let e = check("[convars]\nshop = \"first-value\"\n[convars_players]\nshop = \"second-value\"\n").unwrap_err();
+        assert!(e.contains("shop") && e.contains("both"), "{e}");
+        assert!(!e.contains("first-value") && !e.contains("second-value"), "{e}");
+        // The same name in another case is another name, as GetConvar reads it.
+        assert!(check("[convars]\nShop = \"a\"\n[convars_players]\nshop = \"b\"\n").is_ok());
+        // The name, value and count rules hold for the players' table too.
+        assert!(check("[convars_players]\n\"a b\" = \"x\"\n").unwrap_err().contains("[convars_players]"));
+        let value = "v".repeat(CONVAR_VALUE_MOST + 1);
+        assert!(check(&format!("[convars_players]\nk = \"{value}\"\n")).is_err());
+        let keys: String = (0..=CONVARS_MOST).map(|i| format!("k{i} = \"v\"\n")).collect();
+        assert!(check(&format!("[convars_players]\n{keys}")).unwrap_err().contains("256"));
+    }
+
+    #[test]
+    fn convars_over_a_limit_or_with_a_bad_name_stop_the_start() {
+        let check = |toml: &str| toml::from_str::<Config>(toml).unwrap().convars();
+        let name = "n".repeat(CONVAR_NAME_MOST);
+        assert!(check(&format!("[convars]\n{name} = \"ok\"\n")).is_ok());
+        let long = "n".repeat(CONVAR_NAME_MOST + 1);
+        assert!(
+            check(&format!("[convars]\n{long} = \"x\"\n"))
+                .unwrap_err()
+                .contains("[convars]")
+        );
+        for bad in ["\"\"", "\"a b\"", "\"a\\nb\"", "\"é\"", "\"a=b\""] {
+            assert!(
+                check(&format!("[convars]\n{bad} = \"x\"\n")).is_err(),
+                "{bad}"
+            );
+        }
+        let value = "v".repeat(CONVAR_VALUE_MOST);
+        assert!(check(&format!("[convars]\nk = \"{value}\"\n")).is_ok());
+        assert!(
+            check(&format!("[convars]\nk = \"{value}v\"\n"))
+                .unwrap_err()
+                .contains("1024")
+        );
+        let keys = |n: usize| {
+            (0..n)
+                .map(|i| format!("k{i} = \"v\"\n"))
+                .collect::<String>()
+        };
+        assert!(check(&format!("[convars]\n{}", keys(CONVARS_MOST))).is_ok());
+        assert!(
+            check(&format!("[convars]\n{}", keys(CONVARS_MOST + 1)))
+                .unwrap_err()
+                .contains("256")
+        );
+    }
+
+    #[test]
     fn population_limits_and_overrides() {
         let (defaults, _) = parse(&["sixm-server"]);
         assert_eq!((defaults.traffic.value(), defaults.people.value()), (0.6, 1.0));
@@ -980,6 +1211,22 @@ mod tests {
         assert_eq!((a.name.as_str(), a.tags.as_str()), ("x", "a,b"));
 
         assert!(toml::from_str::<Config>("bnid = \"x\"").is_err(), "a misspelt setting is an error, not ignored");
+    }
+
+    #[test]
+    fn names_over_heads_stay_unless_the_file_or_a_flag_says_off() {
+        let no_names = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.no_nameplates
+        };
+        let server = ["sixm-server"];
+        assert!(!no_names(&server, ""));
+        assert!(!no_names(&server, TEMPLATE), "the template leaves names on");
+        assert!(!no_names(&server, "nameplates = true"));
+        assert!(no_names(&server, "nameplates = false"));
+        assert!(no_names(&["sixm-server", "--no-nameplates"], "nameplates = true"), "the flag wins");
+        assert!(toml::from_str::<Config>("nameplates = 1").is_err());
     }
 
     #[test]

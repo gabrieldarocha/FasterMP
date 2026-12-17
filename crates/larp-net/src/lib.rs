@@ -782,6 +782,23 @@ mod tests {
         assert_eq!(handle.weapon(id), None, "gone with the player");
     }
 
+    /// A player's ping is the connection's own round trip in whole
+    /// milliseconds: there once they are in, not for a stranger, gone with
+    /// the player.
+    #[test]
+    fn the_ping_is_the_connections_round_trip() {
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        let c = Client::connect(&addr, "slow", Identity::generate().unwrap()).unwrap();
+        let id = id_of(&c);
+        let ping = handle.ping(id).expect("a connected player has one");
+        assert!(ping < 5000, "loopback: {ping}");
+        assert_eq!(handle.ping(id + 1000), None, "no such player");
+        c.close();
+        until(|| handle.player(id).is_none());
+        assert_eq!(handle.ping(id), None, "gone with the player");
+    }
+
     /// Voice channels carry a talker to their members in the zone whatever
     /// the distance, once each, and to no one else.
     #[test]

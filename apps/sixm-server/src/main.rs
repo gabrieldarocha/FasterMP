@@ -21,8 +21,8 @@
 //! `--minute-ms` real ms a game minute; 0 stops it), `--weather <name|hex>`
 //! (a weather type, hashed as the game hashes names) and `--no-ambient` (no
 //! game people or traffic). Lines typed into a running server change it:
-//! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`, `players`,
-//! `objects`, `remove <object id>`, `world`.
+//! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`,
+//! `nameplates on|off`, `players`, `objects`, `remove <object id>`, `world`.
 //!
 //! Resources make the server's game (chat and the rest): folders in
 //! `--resources` (default `resources/`), started with the server; their
@@ -133,6 +133,9 @@ struct Args {
     /// Start a Free Roam world for custom resources.
     #[arg(long, global = true)]
     empty_world: bool,
+    /// Hide other players' names, health and armour over their heads, in every game that can (older games still show them).
+    #[arg(long)]
+    no_nameplates: bool,
     /// `[empty_world_parts]` in server.toml: the parts of an empty world kept on.
     #[arg(skip = larp_net::proto::EmptyParts::ALL)]
     empty_world_parts: larp_net::proto::EmptyParts,
@@ -389,6 +392,7 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
         Ok(Some(c)) => {
             if let Err(e) = c.rules(file) { problems.push(e); }
             if let Err(e) = c.admin_tag() { problems.push(e); }
+            if let Err(e) = c.convars() { problems.push(e); }
             config::apply(args, given, c);
         }
         Ok(None) => problems.push("missing server settings".into()),
@@ -489,6 +493,7 @@ fn main() {
     restart::remember();
     let mut rules = HostRules::default();
     let mut admin_tag = config::AdminTag::default();
+    let mut convars = config::Convars::default();
     let mut console = larp_net::proto::ConsoleAccess::default();
     if args.command.is_none() {
         // The first start, opened by hand: ask, and write the settings.
@@ -508,6 +513,10 @@ fn main() {
                 };
                 admin_tag = match c.admin_tag() {
                     Ok(t) => t,
+                    Err(e) => return stop(e),
+                };
+                convars = match c.convars() {
+                    Ok(v) => v,
                     Err(e) => return stop(e),
                 };
                 console = c.console();
@@ -571,6 +580,8 @@ fn main() {
                 empty_parts: Some(args.empty_world_parts),
                 traffic: Some(args.traffic),
                 people: Some(args.people),
+                // Unset sends nothing: only a server that hides names says so.
+                nameplates: args.no_nameplates.then_some(false),
                 wanted: Some(!args.no_wanted),
                 max_wanted: Some(args.max_wanted),
                 ..World::default()
@@ -643,7 +654,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat, args.anticheat.unwrap_or_default().into()), character_names, rules, fluxer, console) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, convars, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat, args.anticheat.unwrap_or_default().into()), character_names, rules, fluxer, console) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -829,12 +840,13 @@ fn show(w: &World) -> String {
         "wanted off".to_owned()
     };
     format!(
-        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, {wanted}{mode}",
+        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, {wanted}{mode}",
         w.hour,
         w.minute,
         if w.ambient { "on" } else { "off" },
         w.traffic.map_or(1.0, |v| v.value()),
         w.people.map_or(1.0, |v| v.value()),
+        if w.nameplates == Some(false) { "off" } else { "on" },
     )
 }
 
@@ -972,6 +984,10 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             "on" | "off" => show(&server.set_world(|w| w.ambient = rest == "on")),
             _ => "ambient on|off".into(),
         },
+        "nameplates" => match rest {
+            "on" | "off" => show(&server.set_world(|w| w.nameplates = Some(rest == "on"))),
+            _ => "nameplates on|off".into(),
+        },
         "wanted" => match rest {
             "" => wanted_status(&server.world()),
             "on" => wanted_status(&server.set_world(|w| {
@@ -1027,7 +1043,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..6] | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..6] | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -1277,7 +1293,7 @@ fn serve(
     (site, mut to): (String, ToList),
     (who, public, open_port, introduce, config_path, config_explicit): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf, bool),
     cert: std::path::PathBuf,
-    (resource_dir, admins, admin_tag, online): (std::path::PathBuf, Admins, config::AdminTag, bool),
+    (resource_dir, admins, admin_tag, convars, online): (std::path::PathBuf, Admins, config::AdminTag, config::Convars, bool),
     rates: (u32, u32),
     own_peds: bool,
     held: bool,
@@ -1348,7 +1364,7 @@ fn serve(
             &server,
             resource_dir.clone(),
             admins.keys.clone(),
-            admin_tag.clone(),
+            (admin_tag.clone(), convars),
             online,
             |line| println!("{} {line}", stamp()),
         );

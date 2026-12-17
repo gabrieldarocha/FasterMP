@@ -47,6 +47,7 @@ ambient = true     # the game's people and traffic
 # SIXM_EMPTY_WORLD can override this setting for one process.
 # [empty_world_parts] below turns single parts of it off.
 empty_world = false
+nameplates = true  # players' names, health and armour over their heads; false hides them in every game that can
 wanted = true      # free roam: wanted levels and police (never during races); false: no police, as before
 max_wanted = 6     # free roam: highest wanted level (0 to 6) when wanted is true
 compact_voice = true # voice: Opus alone to games that agree (about a quarter of the bytes); false: every frame whole, as before
@@ -110,6 +111,20 @@ text = "Admin"     # up to 16 characters, e.g. "Dev"
 color = "red"      # red, orange, yellow, green, blue, purple, pink, white, grey or "#rrggbb"
 brackets = true    # false: Admin instead of [Admin]
 bold = false
+
+[convars]
+# Settings your FiveM-style resources read on the server with GetConvar,
+# GetConvarInt, GetConvarFloat and GetConvarBool. A value is text, a number or
+# true/false. These never leave the server: a player's game gets the script's
+# default for them. Passwords, keys and database addresses belong here.
+# mysql_connection_string = "mysql://user:password@localhost/db"
+# sv_webhook = "https://example.invalid/hook"
+
+[convars_players]
+# Settings a player's game may read too. Every one is sent to every player and
+# a player can read it, so put nothing private here. A name starting with sv_
+# is refused here, and so is a name that is also in [convars].
+# shop_name = "Corner Store"
 
 [list]
 # How it looks on the server list and under F8.

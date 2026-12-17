@@ -92,8 +92,7 @@ export default function Compatibility() {
         ]}
       />
       <p>
-        Some answers are fixed: <code>GetPlayerPing</code> is 0,{" "}
-        <code>GetPlayerEndpoint</code> is empty, number plates are empty and{" "}
+        Some answers are fixed: <code>GetPlayerEndpoint</code> is empty, number plates are empty and{" "}
         <code>GetConvar</code> gives back your default. <code>DrawText</code>{" "}
         draws nothing; use a notice, a panel or a page.
       </p>

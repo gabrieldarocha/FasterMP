@@ -42,17 +42,22 @@ Before you start, some scripts won't work whatever you do:
 | Threads and time | `CreateThread`, `Wait`, `SetTimeout`, `Citizen.Await`, promises |
 | Events | `AddEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent`, `CancelEvent` |
 | Commands and keys | `RegisterCommand`, `ExecuteCommand`, `RegisterKeyMapping` (keyboard) |
-| Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (only `license:`), `DropPlayer`, `IsPlayerAceAllowed` (true for SixM admins) |
+| Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (`license:`, and `fluxer:` for a player signed in with Fluxer), `DropPlayer`, `IsPlayerAceAllowed` (true for SixM admins) |
 | Exports | `exports("name", fn)` and `exports.other:name(...)` between resources on the same side: server to server, and game to game. Never across the network. See `exports` in the [reference](reference.md) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
+| Settings | `GetConvar`, `GetConvarInt`, `GetConvarFloat`, `GetConvarBool`: the host's `[convars]` (server only) and `[convars_players]` (players too) tables in `server.toml` |
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |
 | Text | `chat:addMessage`; `chat:addSuggestion`, `chat:removeSuggestion` and `chat:clear` for the chat box ([reference](reference.md#bundled-resource-events)); help text and notifications come as SixM notices |
-| Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
+| Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityMaxHealth`, `GetPedMaxHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 
-Some answers are fixed: `GetPlayerPing` is 0, `GetPlayerEndpoint` is empty, a
-car's plate is empty and `GetConvar` gives back your default. `DrawText` does
-nothing: use a page or a notice.
+Some answers are fixed: `GetPlayerEndpoint` is empty, a
+car's plate is empty. `DrawText` does nothing: use a page or a notice.
+`GetConvar` and its kin read the host's `[convars]` and `[convars_players]`
+tables in `server.toml`
+([settings for scripts](../hosting/server-toml.md#settings-for-scripts-convars)),
+and give your default for a name the host did not set. A script in the game
+sees only `[convars_players]`: a name from `[convars]` gives your default there. `SetConvar` is ignored.
 
 ## 3. What to use instead
 

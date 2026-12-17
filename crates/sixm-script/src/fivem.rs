@@ -33,6 +33,10 @@ pub struct Info {
     pub meta: BTreeMap<String, Vec<String>>,
     /// The globals this side exports.
     pub exports: Vec<String>,
+    /// The server's settings this side may read (`GetConvar`). A client's
+    /// copy holds only the host's `[convars_players]`, never `[convars]`.
+    #[serde(default)]
+    pub convars: BTreeMap<String, String>,
 }
 
 /// A FiveM resource's manifest.
@@ -75,8 +79,16 @@ impl Manifest {
     }
 
     pub fn info(&self, side: &str) -> Info {
-        let exports = if side == "server" { self.list("server_export") } else { self.list("export") };
-        Info { meta: self.meta.clone(), exports: exports.to_vec() }
+        let exports = if side == "server" {
+            self.list("server_export")
+        } else {
+            self.list("export")
+        };
+        Info {
+            meta: self.meta.clone(),
+            exports: exports.to_vec(),
+            convars: BTreeMap::new(),
+        }
     }
 }
 
@@ -267,6 +279,11 @@ impl Vm {
             }
             host.raw_set("meta", meta)?;
             host.raw_set("exports", lua.create_sequence_from(info.exports.iter().map(String::as_str))?)?;
+            let convars = lua.create_table()?;
+            for (k, v) in &info.convars {
+                convars.raw_set(k.as_str(), v.as_str())?;
+            }
+            host.raw_set("convars", convars)?;
             host.raw_set("report", lua.create_function(move |_, text: String| {
                 let mut e = errors.borrow_mut();
                 // A script failing on every frame is told of, not stored.
