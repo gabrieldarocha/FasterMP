@@ -315,11 +315,23 @@ enum In {
         previous: u8,
         _queued: PlayerQueuePermit,
     },
+    /// Bounded O(1)-per-player coalesced wanted reconciliation queued when
+    /// `player_queue` is full so committed wanted edges are never lost.
+    WantedReconcile(Arc<Mutex<Option<CoalescedWanted>>>),
+    /// Atomic accepted arrest batch (`pre_bust` + `player_busted` + clear to 0).
+    Arrest {
+        player: PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+        _queued: Option<PlayerQueuePermit>,
+    },
     Busted {
         player: PlayerInfo,
         pos: [f32; 3],
         wanted: u8,
-        _queued: PlayerQueuePermit,
+        _queued: Option<PlayerQueuePermit>,
     },
     PedKilled {
         player: PlayerInfo,
@@ -355,11 +367,21 @@ enum In {
     },
 }
 
+struct CoalescedWanted {
+    player: PlayerInfo,
+    previous: u8,
+    level: u8,
+}
+
 /// The server's side of [`Scripts`]: hands everything to the scripts'
 /// thread.
 struct ToThread {
     tx: mpsc::Sender<In>,
     player_queue: Arc<PlayerQueueBudget>,
+    /// One active tail reconciliation slot per player when `wanted_changed`
+    /// hits the player queue budget, keeping memory O(1) per player while
+    /// reconciling final committed wanted state in FIFO channel order.
+    pending_wanted: Mutex<BTreeMap<u32, Arc<Mutex<Option<CoalescedWanted>>>>>,
 }
 
 impl Scripts for ToThread {
@@ -369,6 +391,8 @@ impl Scripts for ToThread {
     }
     fn left(&self, player: &PlayerInfo) {
         self.player_queue.charges().guests.remove(&player.id);
+        let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(&player.id);
         let _ = self.tx.send(In::Left(player.clone()));
     }
     fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
@@ -378,26 +402,72 @@ impl Scripts for ToThread {
         let _ = self.tx.send(In::Respawned(player.clone()));
     }
     fn wanted_changed(&self, player: &PlayerInfo, level: u8, previous: u8) {
-        let Some(queued) = self
+        if let Some(queued) = self
             .player_queue
             .reserve(player.id, PLAYER_QUEUE_ITEM_BYTES)
-        else {
+        {
+            // Seal any prior coalesced slot before sending so it stays strictly
+            // ahead of this admitted edge in channel order.
+            let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(&player.id);
+            let _ = self.tx.send(In::WantedChanged {
+                player: player.clone(),
+                level,
+                previous,
+                _queued: queued,
+            });
             return;
-        };
-        let _ = self.tx.send(In::WantedChanged {
+        }
+        // Budget full: coalesce into at most one tail reconciliation slot per
+        // player so queue memory stays bounded while final state never drifts.
+        let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = pending.get(&player.id) {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(coalesced) = guard.as_mut() {
+                coalesced.player = player.clone();
+                coalesced.level = level;
+                return;
+            }
+        }
+        let slot = Arc::new(Mutex::new(Some(CoalescedWanted {
             player: player.clone(),
+            previous,
             level,
+        })));
+        pending.insert(player.id, slot.clone());
+        let _ = self.tx.send(In::WantedReconcile(slot));
+    }
+    fn arrest(
+        &self,
+        player: &PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+    ) {
+        // Charge the player budget when room exists, but keep the entire
+        // accepted arrest batch together (never drop or split it; larp-net
+        // already bounds accepted arrests via BUSTED_COOLDOWN).
+        let queued = self
+            .player_queue
+            .reserve(player.id, PLAYER_QUEUE_ITEM_BYTES);
+        let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(&player.id);
+        let _ = self.tx.send(In::Arrest {
+            player: player.clone(),
+            pre_bust,
+            pos,
+            wanted,
             previous,
             _queued: queued,
         });
     }
     fn busted(&self, player: &PlayerInfo, pos: [f32; 3], wanted: u8) {
-        let Some(queued) = self
+        let queued = self
             .player_queue
-            .reserve(player.id, PLAYER_QUEUE_ITEM_BYTES)
-        else {
-            return;
-        };
+            .reserve(player.id, PLAYER_QUEUE_ITEM_BYTES);
+        let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(&player.id);
         let _ = self.tx.send(In::Busted {
             player: player.clone(),
             pos,
@@ -497,6 +567,7 @@ impl Resources {
         server.set_scripts(Arc::new(ToThread {
             tx: tx.clone(),
             player_queue,
+            pending_wanted: Mutex::default(),
         }));
         let handle = server.handle();
         std::thread::Builder::new()
@@ -1042,6 +1113,55 @@ impl Host {
                 self.fire_all(
                     "wanted_changed",
                     &[p, serde_json::json!({"level": level, "previous": previous})],
+                );
+            }
+            In::WantedReconcile(slot) => {
+                if let Some(coalesced) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    && coalesced.level != coalesced.previous
+                {
+                    let p = player_json(
+                        &coalesced.player,
+                        None,
+                        self.handle.zone(coalesced.player.id),
+                        None,
+                        None,
+                    );
+                    self.fire_all(
+                        "wanted_changed",
+                        &[
+                            p,
+                            serde_json::json!({
+                                "level": coalesced.level,
+                                "previous": coalesced.previous,
+                            }),
+                        ],
+                    );
+                }
+            }
+            In::Arrest {
+                player,
+                pre_bust,
+                pos,
+                wanted,
+                previous,
+                ..
+            } => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                if let Some((level, before)) = pre_bust {
+                    self.fire_all(
+                        "wanted_changed",
+                        &[
+                            p.clone(),
+                            serde_json::json!({"level": level, "previous": before}),
+                        ],
+                    );
+                }
+                let info =
+                    serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "wanted": wanted});
+                self.fire_all("player_busted", &[p.clone(), info]);
+                self.fire_all(
+                    "wanted_changed",
+                    &[p, serde_json::json!({"level": 0, "previous": previous})],
                 );
             }
             In::Busted {
@@ -2409,7 +2529,11 @@ end)
     fn wanted_callbacks_respect_player_queue_budget() {
         let (player_queue, warnings) = PlayerQueueBudget::new();
         let (tx, rx) = mpsc::channel();
-        let scripts = ToThread { tx, player_queue };
+        let scripts = ToThread {
+            tx,
+            player_queue,
+            pending_wanted: Mutex::default(),
+        };
         let p1 = PlayerInfo {
             id: 1,
             name: "alice".into(),
@@ -2424,21 +2548,81 @@ end)
         };
 
         let held = scripts.player_queue.reserve(p1.id, PLAYER_SHARE).unwrap();
-        scripts.wanted_changed(&p1, 3, 0);
-        scripts.busted(&p1, [1.0, 2.0, 3.0], 3);
+        // Stateless ped_killed drops when the player's queue budget is full.
         scripts.ped_killed(&p1, 1, 2, [1.0, 2.0, 3.0], true);
         assert_eq!(warnings.try_iter().collect::<Vec<_>>(), [p1.id]);
         assert!(rx.try_recv().is_err());
 
+        // Committed wanted edges under a full budget coalesce into one bounded
+        // reconciliation item (never dropped and never growing unboundedly).
+        scripts.wanted_changed(&p1, 2, 0);
+        scripts.wanted_changed(&p1, 5, 2);
+        scripts.wanted_changed(&p1, 3, 5);
+        // An accepted arrest batch stays together atomically even at 0 free
+        // budget and seals the prior reconciliation slot strictly before it.
+        scripts.arrest(&p1, Some((4, 3)), [1.0, 2.0, 3.0], 4, 4);
+
+        match rx.try_recv() {
+            Ok(In::WantedReconcile(slot)) => {
+                let c = slot.lock().unwrap().take().expect("coalesced state");
+                assert_eq!((c.player.id, c.level, c.previous), (1, 3, 0));
+            }
+            Ok(_) => panic!("expected coalesced WantedReconcile first"),
+            Err(e) => panic!("missing coalesced WantedReconcile: {e}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(In::Arrest {
+                player,
+                pre_bust: Some((4, 3)),
+                wanted: 4,
+                previous: 4,
+                ..
+            }) if player.id == 1
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Coalesced round-trip (0 -> 4 -> 0) reconciles to a no-op (level == previous).
+        scripts.wanted_changed(&p1, 4, 0);
+        scripts.wanted_changed(&p1, 0, 4);
+        match rx.try_recv() {
+            Ok(In::WantedReconcile(slot)) => {
+                let c = slot.lock().unwrap().take().expect("coalesced round-trip");
+                assert_eq!((c.level, c.previous), (0, 0));
+            }
+            Ok(_) => panic!("expected WantedReconcile"),
+            Err(e) => panic!("missing WantedReconcile: {e}"),
+        }
+        assert!(rx.try_recv().is_err());
+
+        // A coalesced drop followed by an admitted edge once budget frees up
+        // keeps exact FIFO order: reconcile(2<-0) then WantedChanged(3<-2).
+        scripts.wanted_changed(&p1, 2, 0);
+        drop(held);
+        scripts.wanted_changed(&p1, 3, 2);
+        match rx.try_recv() {
+            Ok(In::WantedReconcile(slot)) => {
+                let c = slot.lock().unwrap().take().expect("sealed reconcile");
+                assert_eq!((c.level, c.previous), (2, 0));
+            }
+            Ok(_) => panic!("expected sealed WantedReconcile before admitted edge"),
+            Err(e) => panic!("missing sealed WantedReconcile: {e}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(In::WantedChanged { player, level: 3, previous: 2, .. }) if player.id == 1
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Another player's queue budget remains completely independent.
         scripts.wanted_changed(&p2, 2, 0);
-        scripts.busted(&p2, [4.0, 5.0, 6.0], 2);
+        scripts.arrest(&p2, None, [4.0, 5.0, 6.0], 2, 2);
         scripts.ped_killed(&p2, 3, 4, [4.0, 5.0, 6.0], false);
         assert!(matches!(rx.try_recv(), Ok(In::WantedChanged { player, .. }) if player.id == 2));
-        assert!(matches!(rx.try_recv(), Ok(In::Busted { player, .. }) if player.id == 2));
+        assert!(matches!(rx.try_recv(), Ok(In::Arrest { player, .. }) if player.id == 2));
         assert!(matches!(rx.try_recv(), Ok(In::PedKilled { player, .. }) if player.id == 2));
         assert!(rx.try_recv().is_err());
 
-        drop(held);
         assert_eq!(scripts.player_queue.charges().total, 0);
     }
 }

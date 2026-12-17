@@ -206,6 +206,23 @@ pub trait Scripts: Send + Sync {
     fn busted(&self, player: &PlayerInfo, pos: [f32; 3], wanted: u8) {
         let _ = (player, pos, wanted);
     }
+    /// Atomic arrest batch: optional pre-bust `wanted_changed`, `busted`, and
+    /// post-bust `wanted_changed(0 <- previous)`. Keeps the entire accepted
+    /// arrest together so resource queues cannot split or drop half of it.
+    fn arrest(
+        &self,
+        player: &PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+    ) {
+        if let Some((level, before)) = pre_bust {
+            self.wanted_changed(player, level, before);
+        }
+        self.busted(player, pos, wanted);
+        self.wanted_changed(player, 0, previous);
+    }
     /// Player `player` killed an NPC ped of `model` with `weapon` at `pos`.
     fn ped_killed(
         &self,
@@ -862,10 +879,116 @@ struct Hub {
     start_zone: Option<StartZone>,
     /// Per-zone wanted/police AI overrides (`None` inherits the server world).
     zone_wanted: BTreeMap<u32, bool>,
+    /// Wanted/arrest/ped-kill script notifications sequenced in hub commit order
+    /// before unlocking and drained outside the hub lock under `wanted_drain`.
+    wanted_events: VecDeque<WantedScriptEvent>,
+    wanted_drain: Arc<WantedDrainGate>,
     /// The server's own radio station: its name and the cars that play it.
     station: crate::station::Station,
     /// Who hears the station, and since when ([`crate::station::AUDIENCE_EVERY`]).
     station_audience: Option<(Instant, Vec<(quinn::Connection, Outbox)>)>,
+}
+
+/// Wanted/arrest/ped-kill script callback queued under the hub lock so
+/// concurrent writers cannot publish out of commit order after unlocking.
+enum WantedScriptEvent {
+    WantedChanged {
+        scripts: Arc<dyn Scripts>,
+        player: PlayerInfo,
+        level: u8,
+        previous: u8,
+    },
+    Arrest {
+        scripts: Arc<dyn Scripts>,
+        player: PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+    },
+    PedKilled {
+        scripts: Arc<dyn Scripts>,
+        player: PlayerInfo,
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    },
+}
+
+impl WantedScriptEvent {
+    fn dispatch(self) {
+        match self {
+            Self::WantedChanged { scripts, player, level, previous } => {
+                scripts.wanted_changed(&player, level, previous);
+            }
+            Self::Arrest { scripts, player, pre_bust, pos, wanted, previous } => {
+                scripts.arrest(&player, pre_bust, pos, wanted, previous);
+            }
+            Self::PedKilled { scripts, player, model, weapon, pos, is_law } => {
+                scripts.ped_killed(&player, model, weapon, pos, is_law);
+            }
+        }
+    }
+}
+
+/// Serializes threads draining [`Hub::wanted_events`] outside the hub lock.
+/// Re-entrant calls from the same thread return immediately so a synchronous
+/// [`Scripts`] callback invoking a [`Handle`] method never deadlocks; the outer
+/// drain loop picks up whatever the callback queued.
+#[derive(Default)]
+struct WantedDrainGate {
+    owner: Mutex<Option<std::thread::ThreadId>>,
+    ready: std::sync::Condvar,
+}
+
+impl WantedDrainGate {
+    fn enter(&self) -> Option<WantedDrainGuard<'_>> {
+        let me = std::thread::current().id();
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *owner == Some(me) {
+            return None;
+        }
+        while owner.is_some() {
+            owner = self.ready.wait(owner).unwrap_or_else(|e| e.into_inner());
+        }
+        *owner = Some(me);
+        Some(WantedDrainGuard { gate: self })
+    }
+}
+
+struct WantedDrainGuard<'a> {
+    gate: &'a WantedDrainGate,
+}
+
+impl Drop for WantedDrainGuard<'_> {
+    fn drop(&mut self) {
+        let mut owner = self.gate.owner.lock().unwrap_or_else(|e| e.into_inner());
+        *owner = None;
+        self.gate.ready.notify_one();
+    }
+}
+
+/// Drains queued wanted/arrest/ped-kill notifications in exact commit order
+/// without holding the hub lock while invoking [`Scripts`].
+///
+/// Lock order is strictly `gate` -> `hub`: callers must release `hub` first.
+fn drain_wanted_events(shared: &Shared, gate: &Arc<WantedDrainGate>) {
+    let Some(_guard) = gate.enter() else {
+        return;
+    };
+    loop {
+        let batch: Vec<WantedScriptEvent> = {
+            let mut h = hub(shared);
+            h.wanted_events.drain(..).collect()
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for event in batch {
+            event.dispatch();
+        }
+    }
 }
 
 /// A server script's choice of the zone new players start in. `holder` is
@@ -877,21 +1000,72 @@ struct StartZone {
 }
 
 impl Hub {
+    fn queue_wanted_changed(&mut self, player: PlayerInfo, level: u8, previous: u8) {
+        if let Some(scripts) = self.scripts.clone() {
+            self.wanted_events.push_back(WantedScriptEvent::WantedChanged {
+                scripts,
+                player,
+                level,
+                previous,
+            });
+        }
+    }
+
+    fn queue_arrest(
+        &mut self,
+        player: PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+    ) {
+        if let Some(scripts) = self.scripts.clone() {
+            self.wanted_events.push_back(WantedScriptEvent::Arrest {
+                scripts,
+                player,
+                pre_bust,
+                pos,
+                wanted,
+                previous,
+            });
+        }
+    }
+
+    fn queue_ped_killed(
+        &mut self,
+        player: PlayerInfo,
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    ) {
+        if let Some(scripts) = self.scripts.clone() {
+            self.wanted_events.push_back(WantedScriptEvent::PedKilled {
+                scripts,
+                player,
+                model,
+                weapon,
+                pos,
+                is_law,
+            });
+        }
+    }
+
+    fn wanted_drain_if_pending(&self) -> Option<Arc<WantedDrainGate>> {
+        (!self.wanted_events.is_empty()).then(|| self.wanted_drain.clone())
+    }
+
     /// Whether the games in `zone` share their own people, traffic and
     /// parked cars (they do unless told otherwise). Turned off, what was
     /// shared there goes (a parked car someone sits in stays): its ids.
-    fn set_zone_ambient(
-        &mut self,
-        zone: u32,
-        on: bool,
-    ) -> (Vec<u32>, Vec<(Arc<dyn Scripts>, PlayerInfo, u8, u8)>) {
+    fn set_zone_ambient(&mut self, zone: u32, on: bool) -> Vec<u32> {
         let changed = if on {
             self.quiet_zones.remove(&zone)
         } else {
             self.quiet_zones.insert(zone)
         };
         if !changed {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
         let gone = if on {
             Vec::new()
@@ -912,7 +1086,6 @@ impl Hub {
             }
             gone
         };
-        let mut wanted_changed = Vec::new();
         if self.zone_wanted.get(&zone) != Some(&true) {
             let world = self.world_for_zone(zone, self.world_now());
             let enabled = world.effective_wanted();
@@ -927,9 +1100,14 @@ impl Hub {
                 });
                 if !on {
                     if let Some((level, previous)) = p.clamp_wanted_policy(enabled, max)
-                        && let Some(s) = scripts.clone()
+                        && let Some(scripts) = scripts.clone()
                     {
-                        wanted_changed.push((s, p.info.clone(), level, previous));
+                        self.wanted_events.push_back(WantedScriptEvent::WantedChanged {
+                            scripts,
+                            player: p.info.clone(),
+                            level,
+                            previous,
+                        });
                     }
                     if p.mod_bits & crate::world::WANTED != 0 {
                         let _ = p.tx.send(ServerMsg::WantedClear);
@@ -937,15 +1115,15 @@ impl Hub {
                 }
             }
         }
-        (gone, wanted_changed)
+        gone
     }
 
     /// Applies any latest throttled `WantedChanged` level once a peer's
-    /// allowance refills, returning script notifications to dispatch outside
-    /// the hub lock.
-    fn flush_pending_wanted(&mut self) -> Vec<(Arc<dyn Scripts>, PlayerInfo, u8, u8)> {
+    /// allowance refills, sequencing script notifications on `wanted_events`
+    /// to be drained outside the hub lock.
+    fn flush_pending_wanted(&mut self) {
         if !self.peers.values().any(|p| p.pending_wanted_level.is_some()) {
-            return Vec::new();
+            return;
         }
         let world_now = self.world_now();
         let pending_ids: Vec<(u32, u32)> = self
@@ -953,34 +1131,35 @@ impl Hub {
             .iter()
             .filter_map(|(&id, p)| p.pending_wanted_level.map(|_| (id, p.zone)))
             .collect();
-        let mut out = Vec::new();
         for (id, zone) in pending_ids {
             let max_wanted = self.world_for_zone(zone, world_now).effective_max_wanted();
-            let Some(p) = self.peers.get_mut(&id) else {
-                continue;
+            let change = {
+                let Some(p) = self.peers.get_mut(&id) else {
+                    continue;
+                };
+                let Some(pending) = p.pending_wanted_level else {
+                    continue;
+                };
+                let clamped = pending.min(max_wanted);
+                if clamped == p.wanted_level {
+                    p.pending_wanted_level = None;
+                    None
+                } else if !p.wanted_limit.take() {
+                    None
+                } else {
+                    let previous = p.wanted_level;
+                    p.pending_wanted_level = None;
+                    p.wanted_level = clamped;
+                    if clamped == 0 {
+                        p.wanted = None;
+                    }
+                    Some((p.info.clone(), clamped, previous))
+                }
             };
-            let Some(pending) = p.pending_wanted_level else {
-                continue;
-            };
-            let clamped = pending.min(max_wanted);
-            if clamped == p.wanted_level {
-                p.pending_wanted_level = None;
-                continue;
-            }
-            if !p.wanted_limit.take() {
-                continue;
-            }
-            let previous = p.wanted_level;
-            p.pending_wanted_level = None;
-            p.wanted_level = clamped;
-            if clamped == 0 {
-                p.wanted = None;
-            }
-            if let Some(s) = self.scripts.clone() {
-                out.push((s, p.info.clone(), clamped, previous));
+            if let Some((info, clamped, previous)) = change {
+                self.queue_wanted_changed(info, clamped, previous);
             }
         }
-        out
     }
 
     fn spawn_object(&mut self, id: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, auto_place: bool) -> (String, Option<ServerMsg>) {
@@ -1125,21 +1304,17 @@ impl Hub {
     }
 
     /// Moves player `id` to `zone`; false if they are not in.
-    fn set_zone(
-        &mut self,
-        id: u32,
-        zone: u32,
-    ) -> (bool, Option<(Arc<dyn Scripts>, PlayerInfo, u8, u8)>) {
-        let Some(me) = self.peers.get(&id) else { return (false, None) };
-        if !me.announced { return (false, None); }
+    fn set_zone(&mut self, id: u32, zone: u32) -> bool {
+        let Some(me) = self.peers.get(&id) else { return false };
+        if !me.announced { return false; }
         let modern=me.street_session.is_some();
         let (old, info, tx, look, receives_looks, mod_bits) =
             (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks, me.mod_bits);
         if old == zone {
-            return (true, None);
+            return true;
         }
         let Some(next_view) = me.mod_view.checked_add(1) else {
-            return (false, None);
+            return false;
         };
         self.end_gesture(id);
         self.retire_things(id);
@@ -1167,8 +1342,7 @@ impl Hub {
         let old_world = world_for_peer(self.world_for_zone(old, base_world), mod_bits);
         let new_world = world_for_peer(self.world_for_zone(zone, base_world), mod_bits);
         let mut clear_wanted = false;
-        let mut wanted_changed = None;
-        let scripts = self.scripts.clone();
+        let mut wanted_change = None;
         if let Some(p) = self.peers.get_mut(&id) {
             p.mod_view=next_view;
             p.alive=false;
@@ -1186,15 +1360,14 @@ impl Hub {
             let enabled = new_world.effective_wanted();
             let max_wanted = new_world.effective_max_wanted();
             let had_wanted = p.wanted_level > 0;
-            if let Some((level, previous)) = p.clamp_wanted_policy(enabled, max_wanted)
-                && let Some(s) = scripts
-            {
-                wanted_changed = Some((s, info.clone(), level, previous));
-            }
+            wanted_change = p.clamp_wanted_policy(enabled, max_wanted);
             if !enabled || max_wanted == 0 {
                 clear_wanted = mod_bits & crate::world::WANTED != 0
                     && (had_wanted || old_world.effective_max_wanted() > 0);
             }
+        }
+        if let Some((level, previous)) = wanted_change {
+            self.queue_wanted_changed(info.clone(), level, previous);
         }
         if new_world != old_world {
             let _ = tx.send(ServerMsg::World { world: new_world });
@@ -1217,7 +1390,7 @@ impl Hub {
             let _ = tx.send(ServerMsg::Object { object: o.clone() });
         }
         self.sync_things();
-        (true, wanted_changed)
+        true
     }
 
     /// Puts in order what is near each player whose order is old.
@@ -2083,7 +2256,7 @@ impl Handle {
 
     /// Changes the world (from now) and tells everyone, if it did change.
     pub fn set_world(&self, change: impl FnOnce(&mut World)) -> World {
-        let (world, wanted_changed) = {
+        let (world, drain) = {
             let mut h = hub(&self.hub);
             let now = Instant::now();
             let before = h.world_then(now).0;
@@ -2097,33 +2270,33 @@ impl Handle {
                 .iter()
                 .map(|(&id, p)| (id, p.zone, p.mod_bits))
                 .collect();
-            let scripts = h.scripts.clone();
-            let mut wanted_changed = Vec::new();
             for (id, zone, mod_bits) in peers {
                 let prev_eff = h.world_for_zone(zone, before);
                 let next_eff = h.world_for_zone(zone, world);
                 let enabled = next_eff.effective_wanted();
                 let max = next_eff.effective_max_wanted();
-                let Some(p) = h.peers.get_mut(&id) else {
-                    continue;
+                let change = {
+                    let Some(p) = h.peers.get_mut(&id) else {
+                        continue;
+                    };
+                    let prev_level = p.wanted_level;
+                    let clamped = p.clamp_wanted_policy(enabled, max).map(|(l, prev)| (p.info.clone(), l, prev));
+                    if (!enabled || max == 0)
+                        && mod_bits & crate::world::WANTED != 0
+                        && (prev_level > 0 || prev_eff.effective_max_wanted() > 0)
+                    {
+                        let _ = p.tx.send(ServerMsg::WantedClear);
+                    }
+                    clamped
                 };
-                let prev_level = p.wanted_level;
-                if let Some((level, previous)) = p.clamp_wanted_policy(enabled, max)
-                    && let Some(s) = scripts.clone()
-                {
-                    wanted_changed.push((s, p.info.clone(), level, previous));
-                }
-                if (!enabled || max == 0)
-                    && mod_bits & crate::world::WANTED != 0
-                    && (prev_level > 0 || prev_eff.effective_max_wanted() > 0)
-                {
-                    let _ = p.tx.send(ServerMsg::WantedClear);
+                if let Some((info, level, previous)) = change {
+                    h.queue_wanted_changed(info, level, previous);
                 }
             }
-            (world, wanted_changed)
+            (world, h.wanted_drain_if_pending())
         };
-        for (s, info, level, previous) in wanted_changed {
-            s.wanted_changed(&info, level, previous);
+        if let Some(gate) = drain {
+            drain_wanted_events(&self.hub, &gate);
         }
         world
     }
@@ -2187,14 +2360,14 @@ impl Handle {
 
     /// Moves player `id` to `zone`. Their shared cars stay behind.
     pub fn set_zone(&self, id: u32, zone: u32) -> bool {
-        let (before, moved, wanted_changed) = {
+        let (before, moved, drain) = {
             let mut h = hub(&self.hub);
             let before = h.zone_of(id);
-            let (moved, wanted_changed) = h.set_zone(id, zone);
-            (before, moved, wanted_changed)
+            let moved = h.set_zone(id, zone);
+            (before, moved, h.wanted_drain_if_pending())
         };
-        if let Some((s, info, level, previous)) = wanted_changed {
-            s.wanted_changed(&info, level, previous);
+        if let Some(gate) = drain {
+            drain_wanted_events(&self.hub, &gate);
         }
         if moved && before != zone {
             (self.log)(format!("#{id} is in zone {zone}"));
@@ -2248,12 +2421,13 @@ impl Handle {
     /// is not filled with every racer's street life. What was shared there
     /// goes when it is turned off.
     pub fn set_zone_ambient(&self, zone: u32, on: bool) {
-        let (gone, wanted_changed) = {
+        let (gone, drain) = {
             let mut h = hub(&self.hub);
-            h.set_zone_ambient(zone, on)
+            let gone = h.set_zone_ambient(zone, on);
+            (gone, h.wanted_drain_if_pending())
         };
-        for (s, info, level, previous) in wanted_changed {
-            s.wanted_changed(&info, level, previous);
+        if let Some(gate) = drain {
+            drain_wanted_events(&self.hub, &gate);
         }
         (self.log)(format!("zone {zone}: the games' own people and cars are {}{}", if on { "shared" } else { "not shared" },
             if gone.is_empty() { String::new() } else { format!(" ({} taken away)", gone.len()) }));
@@ -2323,7 +2497,7 @@ impl Handle {
 
     /// Overrides wanted/police AI for `zone` (`None` inherits the server world).
     pub fn set_zone_wanted(&self, zone: u32, enabled: Option<bool>) {
-        let wanted_changed = {
+        let drain = {
             let mut h = hub(&self.hub);
             if h.zone_wanted.get(&zone).copied() == enabled {
                 return;
@@ -2340,8 +2514,8 @@ impl Handle {
             let allowed = world.effective_wanted();
             let max = world.effective_max_wanted();
             let scripts = h.scripts.clone();
-            let mut wanted_changed = Vec::new();
-            for p in h.peers.values_mut() {
+            let Hub { peers, wanted_events, .. } = &mut *h;
+            for p in peers.values_mut() {
                 if p.zone != zone {
                     continue;
                 }
@@ -2349,18 +2523,23 @@ impl Handle {
                     world: world_for_peer(world, p.mod_bits),
                 });
                 if let Some((level, previous)) = p.clamp_wanted_policy(allowed, max)
-                    && let Some(s) = scripts.clone()
+                    && let Some(scripts) = scripts.clone()
                 {
-                    wanted_changed.push((s, p.info.clone(), level, previous));
+                    wanted_events.push_back(WantedScriptEvent::WantedChanged {
+                        scripts,
+                        player: p.info.clone(),
+                        level,
+                        previous,
+                    });
                 }
                 if (!allowed || max == 0) && p.mod_bits & crate::world::WANTED != 0 {
                     let _ = p.tx.send(ServerMsg::WantedClear);
                 }
             }
-            wanted_changed
+            h.wanted_drain_if_pending()
         };
-        for (s, info, level, previous) in wanted_changed {
-            s.wanted_changed(&info, level, previous);
+        if let Some(gate) = drain {
+            drain_wanted_events(&self.hub, &gate);
         }
     }
 
@@ -2603,6 +2782,8 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         quiet_zones: Default::default(),
         start_zone: None,
         zone_wanted: BTreeMap::new(),
+        wanted_events: VecDeque::new(),
+        wanted_drain: Arc::default(),
         station: crate::station::Station::default(),
         station_audience: None,
         event_limit: options.event_limit,
@@ -2697,7 +2878,7 @@ async fn keep(shared: Shared, log: Log) {
     loop {
         tick.tick().await;
         // Populations.
-        let (told, wanted_flushed) = {
+        let (told, drain) = {
             let mut h = hub(&shared);
             // One bounded zone-wide batch per second, even after a late
             // keeper tick. An object appears once and carries its latest set.
@@ -2712,7 +2893,7 @@ async fn keep(shared: Shared, log: Log) {
                 }
             }
             h.sync_things();
-            let wanted_flushed = h.flush_pending_wanted();
+            h.flush_pending_wanted();
             let now = Instant::now();
             for p in h.peers.values_mut() { p.sync_radio(now); }
             h.tell_station();
@@ -2768,10 +2949,10 @@ async fn keep(shared: Shared, log: Log) {
                     }
                 }
             }
-            (told, wanted_flushed)
+            (told, h.wanted_drain_if_pending())
         };
-        for (s, info, level, previous) in wanted_flushed {
-            s.wanted_changed(&info, level, previous);
+        if let Some(gate) = drain {
+            drain_wanted_events(&shared, &gate);
         }
         for (id, other) in told {
             log(format!("#{id} shows #{other}'s population"));
@@ -4864,7 +5045,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                     }
                     ClientMsg::WantedChanged { level } => {
-                        let notify = {
+                        let drain = {
                             let mut h = hub(&shared);
                             let Some(zone) = h
                                 .peers
@@ -4880,35 +5061,40 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             let max_wanted =
                                 h.world_for_zone(zone, h.world_now()).effective_max_wanted();
                             let clamped = level.min(max_wanted);
-                            let Some(p) = h.peers.get_mut(&id) else {
-                                continue;
-                            };
-                            if clamped == p.wanted_level {
-                                p.pending_wanted_level = None;
-                                None
-                            } else if !p.wanted_limit.take() {
-                                p.pending_wanted_level = Some(clamped);
-                                None
-                            } else {
-                                let previous = p.wanted_level;
-                                p.pending_wanted_level = None;
-                                p.wanted_level = clamped;
-                                if clamped == 0 {
-                                    p.wanted = None;
+                            let change = {
+                                let Some(p) = h.peers.get_mut(&id) else {
+                                    continue;
+                                };
+                                if clamped == p.wanted_level {
+                                    p.pending_wanted_level = None;
+                                    None
+                                } else if !p.wanted_limit.take() {
+                                    p.pending_wanted_level = Some(clamped);
+                                    None
+                                } else {
+                                    let previous = p.wanted_level;
+                                    p.pending_wanted_level = None;
+                                    p.wanted_level = clamped;
+                                    if clamped == 0 {
+                                        p.wanted = None;
+                                    }
+                                    Some((p.info.clone(), clamped, previous))
                                 }
-                                let info = p.info.clone();
-                                h.scripts.clone().map(|s| (s, info, clamped, previous))
+                            };
+                            if let Some((info, level, previous)) = change {
+                                h.queue_wanted_changed(info, level, previous);
                             }
+                            h.wanted_drain_if_pending()
                         };
-                        if let Some((s, info, level, previous)) = notify {
-                            s.wanted_changed(&info, level, previous);
+                        if let Some(gate) = drain {
+                            drain_wanted_events(&shared, &gate);
                         }
                     }
                     ClientMsg::Busted { pos, wanted } => {
                         if !pos.iter().all(|v| v.is_finite() && v.abs() <= 100_000.0) {
                             continue;
                         }
-                        let notify = {
+                        let drain = {
                             let mut h = hub(&shared);
                             let Some(zone) = h
                                 .peers
@@ -4927,56 +5113,53 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 continue;
                             }
                             let now = Instant::now();
-                            let Some(p) = h.peers.get_mut(&id) else {
-                                continue;
+                            let arrest = {
+                                let Some(p) = h.peers.get_mut(&id) else {
+                                    continue;
+                                };
+                                if !p.pos.is_some_and(|at| dist(at, pos) <= BUSTED_REACH) {
+                                    continue;
+                                }
+                                // Apply any throttled pending wanted level (clamped to the zone
+                                // policy) so an arrest ordered after a throttled raise is validated
+                                // against the player's actual wanted state rather than a stale 0.
+                                let committed = p
+                                    .pending_wanted_level
+                                    .map_or(p.wanted_level, |lvl| lvl.min(zone_max_wanted))
+                                    .min(zone_max_wanted);
+                                if committed == 0 {
+                                    continue;
+                                }
+                                let wanted = wanted.min(committed);
+                                if wanted == 0 {
+                                    continue;
+                                }
+                                if p.busted_at
+                                    .is_some_and(|t| now.saturating_duration_since(t) < BUSTED_COOLDOWN)
+                                {
+                                    continue;
+                                }
+                                let before_pending = p.wanted_level;
+                                let pre_bust = (committed != before_pending)
+                                    .then_some((committed, before_pending));
+                                p.busted_at = Some(now);
+                                p.wanted_level = 0;
+                                p.pending_wanted_level = None;
+                                p.wanted = None;
+                                (p.info.clone(), pre_bust, wanted, committed)
                             };
-                            if !p.pos.is_some_and(|at| dist(at, pos) <= BUSTED_REACH) {
-                                continue;
-                            }
-                            // Apply any throttled pending wanted level (clamped to the zone
-                            // policy) so an arrest ordered after a throttled raise is validated
-                            // against the player's actual wanted state rather than a stale 0.
-                            let committed = p
-                                .pending_wanted_level
-                                .map_or(p.wanted_level, |lvl| lvl.min(zone_max_wanted))
-                                .min(zone_max_wanted);
-                            if committed == 0 {
-                                continue;
-                            }
-                            let wanted = wanted.min(committed);
-                            if wanted == 0 {
-                                continue;
-                            }
-                            if p.busted_at
-                                .is_some_and(|t| now.saturating_duration_since(t) < BUSTED_COOLDOWN)
-                            {
-                                continue;
-                            }
-                            let before_pending = p.wanted_level;
-                            let pre_bust = (committed != before_pending)
-                                .then_some((committed, before_pending));
-                            p.busted_at = Some(now);
-                            p.wanted_level = 0;
-                            p.pending_wanted_level = None;
-                            p.wanted = None;
-                            let info = p.info.clone();
-                            h.scripts
-                                .clone()
-                                .map(|s| (s, info, pre_bust, wanted, committed))
+                            h.queue_arrest(arrest.0, arrest.1, pos, arrest.2, arrest.3);
+                            h.wanted_drain_if_pending()
                         };
-                        if let Some((s, info, pre_bust, wanted, previous)) = notify {
-                            if let Some((level, before)) = pre_bust {
-                                s.wanted_changed(&info, level, before);
-                            }
-                            s.busted(&info, pos, wanted);
-                            s.wanted_changed(&info, 0, previous);
+                        if let Some(gate) = drain {
+                            drain_wanted_events(&shared, &gate);
                         }
                     }
                     ClientMsg::PedKilled { model, weapon, pos, is_law } => {
                         if model == 0 || !pos.iter().all(|v| v.is_finite() && v.abs() <= 100_000.0) {
                             continue;
                         }
-                        let notify = {
+                        let drain = {
                             let mut h = hub(&shared);
                             let Some(zone) = h
                                 .peers
@@ -4992,20 +5175,23 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             if !h.wanted_enabled_in(zone) {
                                 continue;
                             }
-                            let Some(p) = h.peers.get_mut(&id) else {
-                                continue;
+                            let info = {
+                                let Some(p) = h.peers.get_mut(&id) else {
+                                    continue;
+                                };
+                                if !p.pos.is_some_and(|at| dist(at, pos) <= PED_KILLED_REACH) {
+                                    continue;
+                                }
+                                if !p.ped_killed_limit.take() {
+                                    continue;
+                                }
+                                p.info.clone()
                             };
-                            if !p.pos.is_some_and(|at| dist(at, pos) <= PED_KILLED_REACH) {
-                                continue;
-                            }
-                            if !p.ped_killed_limit.take() {
-                                continue;
-                            }
-                            let info = p.info.clone();
-                            h.scripts.clone().map(|s| (s, info))
+                            h.queue_ped_killed(info, model, weapon, pos, is_law);
+                            h.wanted_drain_if_pending()
                         };
-                        if let Some((s, info)) = notify {
-                            s.ped_killed(&info, model, weapon, pos, is_law);
+                        if let Some(gate) = drain {
+                            drain_wanted_events(&shared, &gate);
                         }
                     }
                     ClientMsg::Bye { code } => break goodbye(code),
@@ -5450,7 +5636,7 @@ fn take_if_current<T>(peers: &mut BTreeMap<u32,T>, id: u32, current: impl FnOnce
 /// theirs any more.
 fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> bool {
     let id = me.id;
-    let (handed, removed, scripts) = {
+    let (handed, removed, scripts, drain) = {
         let mut h = hub(shared);
         if h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection) {
             h.end_gesture(id);
@@ -5467,9 +5653,13 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
         for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
         for &object in &removed { h.tell_zone(zone, 0, &ServerMsg::Removed { object }); }
         let scripts = if peer.announced { h.scripts.clone() } else { None };
-        (handed, removed, scripts)
+        let drain = h.wanted_drain_if_pending();
+        (handed, removed, scripts, drain)
     };
     // External callbacks and logs must not run with the hub locked.
+    if let Some(gate) = drain {
+        drain_wanted_events(shared, &gate);
+    }
     if let Some(s) = scripts { s.left(me); }
     for o in handed { log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner)); }
     for oid in removed { log(format!("object {oid} removed (no one left)")); }
@@ -6279,5 +6469,155 @@ mod wanted_policy_tests {
         assert_eq!(handle.wanted_level(ic), Some(0));
 
         drop((a, b, c, server));
+    }
+
+    #[test]
+    fn wanted_events_publish_in_commit_order_across_concurrent_writers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let rec = WantedRecorder::new(handle.clone());
+        server.set_scripts(rec.clone());
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        fn until(cond: impl Fn() -> bool) {
+            let by = Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(Instant::now() < by, "timed out waiting for server state");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        until(|| a.with_view(|v| v.id).is_some());
+        let ia = a.with_view(|v| v.id).unwrap();
+        until(|| handle.wanted_level(ia) == Some(0));
+
+        // 1. Preemption right after hub unlock: Thread A commits 0->4 and unlocks
+        // before draining; Thread B calls set_world(wanted=false) committing 4->0
+        // and drains first. Publication order must still match commit order (4<-0, 0<-4).
+        let delayed_gate = {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_level = 4;
+            let info = p.info.clone();
+            h.queue_wanted_changed(info, 4, 0);
+            h.wanted_drain_if_pending().unwrap()
+        };
+        handle.set_world(|w| w.wanted = Some(false));
+        drain_wanted_events(&server.hub, &delayed_gate);
+        assert_eq!(
+            rec.take(),
+            vec![format!("wanted {ia} 4<-0"), format!("wanted {ia} 0<-4")],
+        );
+        assert_eq!(handle.wanted_level(ia), Some(0));
+
+        // Re-enable wanted for the next two checks.
+        handle.set_world(|w| w.wanted = Some(true));
+
+        // 2. Concurrent drain serialization without holding hub lock during Scripts:
+        // Thread 1 pauses inside Scripts::wanted_changed(4<-0); Thread 2 acquires hub,
+        // commits 4->0 via set_world, and waits for Thread 1's drain to finish.
+        struct BlockingScripts {
+            events: Mutex<Vec<String>>,
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            reentrant: Option<(Handle, u32)>,
+        }
+        impl Scripts for BlockingScripts {
+            fn joined(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo) {}
+            fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
+            fn command(&self, _: u32, _: String) {}
+            fn wanted_changed(&self, player: &PlayerInfo, level: u8, previous: u8) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("wanted {} {level}<-{previous}", player.id));
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = self.entered.send(());
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                if let Some((ref h, zone)) = self.reentrant
+                    && level == 3
+                {
+                    h.set_zone_wanted(zone, Some(false));
+                }
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let blocking = Arc::new(BlockingScripts {
+            events: Mutex::default(),
+            entered: entered_tx,
+            release: Mutex::new(Some(release_rx)),
+            reentrant: None,
+        });
+        server.set_scripts(blocking.clone());
+
+        let shared_t1 = server.hub.clone();
+        let t1 = std::thread::spawn(move || {
+            let gate = {
+                let mut h = hub(&shared_t1);
+                let p = h.peers.get_mut(&ia).unwrap();
+                p.wanted_level = 4;
+                let info = p.info.clone();
+                h.queue_wanted_changed(info, 4, 0);
+                h.wanted_drain_if_pending().unwrap()
+            };
+            drain_wanted_events(&shared_t1, &gate);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t1 entered first wanted_changed");
+
+        let handle_t2 = handle.clone();
+        let t2 = std::thread::spawn(move || {
+            handle_t2.set_world(|w| w.wanted = Some(false));
+        });
+        // Wait until Thread 2 commits wanted_level = 0 under hub (proving hub is
+        // unlocked while Thread 1 is inside Scripts::wanted_changed).
+        until(|| handle.wanted_level(ia) == Some(0));
+        release_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(
+            *blocking.events.lock().unwrap(),
+            vec![format!("wanted {ia} 4<-0"), format!("wanted {ia} 0<-4")],
+        );
+
+        // 3. Re-entrant Scripts callback invoking Handle::set_zone_wanted on the
+        // same thread must not deadlock and still publishes in commit order.
+        handle.set_world(|w| w.wanted = Some(true));
+        assert!(handle.set_zone(ia, 9));
+        let (dummy_tx, _) = std::sync::mpsc::sync_channel(1);
+        let reentrant = Arc::new(BlockingScripts {
+            events: Mutex::default(),
+            entered: dummy_tx,
+            release: Mutex::new(None),
+            reentrant: Some((handle.clone(), 9)),
+        });
+        server.set_scripts(reentrant.clone());
+        let gate = {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_level = 3;
+            let info = p.info.clone();
+            h.queue_wanted_changed(info, 3, 0);
+            h.wanted_drain_if_pending().unwrap()
+        };
+        drain_wanted_events(&server.hub, &gate);
+        assert_eq!(
+            *reentrant.events.lock().unwrap(),
+            vec![format!("wanted {ia} 3<-0"), format!("wanted {ia} 0<-3")],
+        );
+        assert_eq!(handle.wanted_level(ia), Some(0));
+
+        drop((a, server));
     }
 }
