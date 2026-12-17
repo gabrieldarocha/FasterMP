@@ -217,6 +217,7 @@ pub struct Config {
     weather: Option<String>,
     ambient: Option<bool>,
     empty_world: Option<bool>,
+    empty_world_parts: Option<EmptyWorldParts>,
     wanted: Option<bool>,
     idle_heartbeat: Option<bool>,
     compact_voice: Option<bool>,
@@ -321,6 +322,47 @@ pub fn colour(s: &str) -> Option<[u8; 3]> {
 struct FluxerConfig {
     required: Option<bool>,
     trust: Option<Vec<String>>,
+}
+
+/// `[empty_world_parts]`: which parts of an empty world are on. A part
+/// left out stays on, so `empty_world = true` alone is every part.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct EmptyWorldParts {
+    hide_cash: Option<bool>,
+    hide_map_icons: Option<bool>,
+    hide_map_tabs: Option<bool>,
+    hide_story_feeds: Option<bool>,
+    block_weapon_wheel: Option<bool>,
+    block_phone: Option<bool>,
+    block_shops: Option<bool>,
+    unlimited_stamina: Option<bool>,
+    disable_focus: Option<bool>,
+    unlock_doors: Option<bool>,
+}
+
+impl EmptyWorldParts {
+    fn bits(&self) -> larp_net::proto::EmptyParts {
+        use larp_net::proto::EmptyParts as P;
+        let mut bits = P::ALL.0;
+        for (on, part) in [
+            (self.hide_cash, P::HIDE_CASH),
+            (self.hide_map_icons, P::HIDE_MAP_ICONS),
+            (self.hide_map_tabs, P::HIDE_MAP_TABS),
+            (self.hide_story_feeds, P::HIDE_STORY_FEEDS),
+            (self.block_weapon_wheel, P::BLOCK_WEAPON_WHEEL),
+            (self.block_phone, P::BLOCK_PHONE),
+            (self.block_shops, P::BLOCK_SHOPS),
+            (self.unlimited_stamina, P::UNLIMITED_STAMINA),
+            (self.disable_focus, P::DISABLE_FOCUS),
+            (self.unlock_doors, P::UNLOCK_DOORS),
+        ] {
+            if on == Some(false) {
+                bits &= !part;
+            }
+        }
+        P(bits)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -443,6 +485,9 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     take!(minute_ms);
     take!(resources);
     take!(empty_world);
+    if let Some(parts) = &c.empty_world_parts {
+        args.empty_world_parts = parts.bits();
+    }
     take!(first_join);
     if let Some(ac) = c.anticheat
         && !flag("anticheat")
@@ -731,6 +776,23 @@ mod tests {
     fn parse(line: &[&str]) -> (Args, ArgMatches) {
         let m = Args::command().get_matches_from(line);
         (Args::from_arg_matches(&m).unwrap(), m)
+    }
+
+    #[test]
+    fn empty_world_parts_left_out_stay_on() {
+        use larp_net::proto::EmptyParts as P;
+        let c: Config = toml::from_str("empty_world = true\n").unwrap();
+        assert!(c.empty_world_parts.is_none());
+        let c: Config = toml::from_str("empty_world = true\n[empty_world_parts]\n").unwrap();
+        assert_eq!(c.empty_world_parts.unwrap().bits(), P::ALL);
+        let c: Config = toml::from_str(
+            "empty_world = true\n[empty_world_parts]\nblock_weapon_wheel = false\nhide_map_icons = false\nhide_cash = true\n",
+        )
+        .unwrap();
+        let bits = c.empty_world_parts.unwrap().bits();
+        assert!(!bits.has(P::BLOCK_WEAPON_WHEEL) && !bits.has(P::HIDE_MAP_ICONS));
+        assert!(bits.has(P::HIDE_CASH) && bits.has(P::HIDE_MAP_TABS) && bits.has(P::UNLIMITED_STAMINA));
+        assert!(toml::from_str::<Config>("[empty_world_parts]\nhide_money = false\n").is_err(), "a misspelt part is refused");
     }
 
     #[test]

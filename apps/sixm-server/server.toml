@@ -45,6 +45,7 @@ weather = ""       # "" or "cycle": one changing weather for everyone; "none": e
 ambient = true     # the game's people and traffic
 # Skip bundled defaults and use Free Roam with the game's map icons hidden.
 # SIXM_EMPTY_WORLD can override this setting for one process.
+# [empty_world_parts] below turns single parts of it off.
 empty_world = false
 wanted = true      # free roam: wanted levels and police (never during races); false: no police, as before
 max_wanted = 6     # free roam: highest wanted level (0 to 6) when wanted is true
@@ -71,6 +72,19 @@ key = "sixm-server.key"
 
 # Admins (who may run restricted commands, such as /say) are in admins.txt:
 # type `admin add <player>` into the server while they are in.
+
+# With empty_world: each part is on unless set to false here.
+# [empty_world_parts]
+# hide_cash = true          # the game's cash, bank and BuckMe on the HUD and map
+# hide_map_icons = true     # the game's map icons and blips
+# hide_map_tabs = true      # the map's Jason & Lucia, Brief and Progress tabs
+# hide_story_feeds = true   # story notification feeds
+# block_weapon_wheel = true
+# block_phone = true
+# block_shops = true        # the game's own shop scripts
+# unlimited_stamina = true  # resources can still set a stamina drain
+# disable_focus = true      # the player's focus ability
+# unlock_doors = true       # doors default to unlocked
 
 [fluxer]
 # Fluxer sign-in (HOSTING.md, "Fluxer sign-in"). Players sign in from the game; the

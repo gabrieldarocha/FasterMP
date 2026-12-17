@@ -4671,6 +4671,10 @@ fn project_looks(msg: &mut ServerMsg, bits: u32) {
 
 fn world_for_peer(mut world: World, bits: u32) -> World {
     world.empty_world &= bits & crate::world::EMPTY_WORLD != 0;
+    // Every part on is said by sending none, as before parts existed.
+    if !world.empty_world || world.empty_parts == Some(crate::proto::EmptyParts::ALL) {
+        world.empty_parts = None;
+    }
     world
 }
 
@@ -4691,6 +4695,32 @@ fn empty_world_requires_a_mutual_offer() {
     let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
     assert_eq!(wire.get("empty_world"), Some(&serde_json::Value::Bool(true)));
     assert!(serde_json::from_value::<World>(wire).unwrap().empty_world);
+}
+
+#[test]
+fn empty_world_parts_go_only_with_an_empty_world() {
+    use crate::proto::EmptyParts;
+    let new = welcome_bits(crate::world::offer(), true, true).unwrap_or(0);
+    // All parts on: the wire is the same as before parts existed.
+    for parts in [None, Some(EmptyParts::ALL)] {
+        let world = World { empty_world: true, empty_parts: parts, ..World::default() };
+        let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
+        assert!(wire.get("empty_parts").is_none());
+        let back = serde_json::from_value::<World>(wire).unwrap();
+        assert!(back.empty_part(EmptyParts::BLOCK_WEAPON_WHEEL) && back.empty_part(EmptyParts::HIDE_CASH));
+    }
+    let some = EmptyParts(EmptyParts::ALL.0 & !EmptyParts::BLOCK_WEAPON_WHEEL & !EmptyParts::HIDE_MAP_ICONS);
+    let world = World { empty_world: true, empty_parts: Some(some), ..World::default() };
+    let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
+    assert_eq!(wire.get("empty_parts"), Some(&serde_json::json!(some.0)));
+    let back = serde_json::from_value::<World>(wire).unwrap();
+    assert!(!back.empty_part(EmptyParts::BLOCK_WEAPON_WHEEL) && !back.empty_part(EmptyParts::HIDE_MAP_ICONS));
+    assert!(back.empty_part(EmptyParts::HIDE_CASH) && back.empty_part(EmptyParts::UNLIMITED_STAMINA));
+    // A peer without an empty world gets no parts, and no part is on.
+    let old = welcome_bits(None, true, true).unwrap_or(0);
+    let wire = serde_json::to_value(world_for_peer(world, old)).unwrap();
+    assert!(wire.get("empty_parts").is_none());
+    assert!(!serde_json::from_value::<World>(wire).unwrap().empty_part(EmptyParts::HIDE_CASH));
 }
 
 /// The optional features this server takes up with a game that offered

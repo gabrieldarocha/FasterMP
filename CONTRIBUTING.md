@@ -32,6 +32,25 @@ tested in CI: say in your pull request what you checked in the game and what you
 4. Run the tests above and `cargo fmt`. A pull request must pass the test workflow.
 5. Open the pull request and fill in the template. A maintainer merges, and it goes out in the next release.
 
+### Size of a pull request
+
+Big changes are welcome: they just land as a few smaller pull requests rather than one.
+
+- **One feature or fix per pull request.** A refactor goes in its own pull request, apart from the feature that needs it.
+- **Aim for under about 1,500 changed lines.** A new self-contained module (its own file or folder) can be larger.
+- **Core network code goes first and small.** Changes to `crates/larp-net` (server, protocol, client),
+  combat, puppets and object sync land in their own pull request before the feature built on them.
+- **Big work lands as a stack.** Open the first piece against `main`; open the next ones once it is merged,
+  or say clearly that they depend on it. Don't point a pull request at another pull request's branch: it
+  never reaches `main`.
+- **Rebased on current `main`** and green in CI before review.
+- **Say how you tested it in the game.** For anything that changes what other players see (sync, combat,
+  vehicles, traffic), tell us how many players, for how long, on which runner, and post any crash logs
+  (remove your Windows user name, folder paths, IP addresses and keys from them first).
+  For large sync changes the maintainers will also run a crowd test and can set up a test slot with players.
+
+If you aren't sure how to split something, open an issue or ask in the Fluxer first: we're happy to help.
+
 ## Rules of the project
 
 - **No Rockstar or Xbox Live connections and no ROS bypass.** SixM's multiplayer is its own.

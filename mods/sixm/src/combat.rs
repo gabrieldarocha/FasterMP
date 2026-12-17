@@ -1223,23 +1223,34 @@ fn set_health_keeps_the_cap_or_sets_nothing() {
 
 /// Every tick while connected: deaths, respawns, the world.
 pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::Sharing) -> Option<Guid> {
+    use larp_net::proto::EmptyParts as P;
     let empty = crate::net::empty_world(view) && crate::story::free(m);
-    crate::door_probe::tick(m, empty);
-    let drain = if empty { crate::resources::stamina_drain() } else { 0.0 };
-    crate::money_hud::update(m, empty, drain == 0.0);
-    if empty {
-        // The title uses the same mapped controls for keyboard and gamepad.
-        const OPEN_WHEEL: u32 = 0xAC4B_D4F1;
-        const PHONE: u32 = 0x4CF8_71D0;
-        for action in [OPEN_WHEEL, PHONE] {
+    let part = |bit| empty && crate::net::empty_part(view, bit);
+    crate::door_probe::tick(m, empty, part(P::UNLOCK_DOORS));
+    let stamina = part(P::UNLIMITED_STAMINA);
+    let no_focus = part(P::DISABLE_FOCUS);
+    let drain = stamina.then(crate::resources::stamina_drain);
+    crate::money_hud::update(m, crate::money_hud::Parts {
+        cash: part(P::HIDE_CASH),
+        tabs: part(P::HIDE_MAP_TABS),
+        feeds: part(P::HIDE_STORY_FEEDS),
+        focus: no_focus,
+        unlimited: drain == Some(0.0),
+    });
+    // The title uses the same mapped controls for keyboard and gamepad.
+    const OPEN_WHEEL: u32 = 0xAC4B_D4F1;
+    const PHONE: u32 = 0x4CF8_71D0;
+    for (action, blocked) in [(OPEN_WHEEL, part(P::BLOCK_WEAPON_WHEEL)), (PHONE, part(P::BLOCK_PHONE))] {
+        if blocked {
             m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).hash(action).bool(false));
         }
-    } else {
+    }
+    if !(stamina || no_focus) {
         crate::player_limits::clear(m);
     }
     let player = game::player_ped(m)?;
-    if empty {
-        crate::player_limits::apply(m, player, drain);
+    if stamina || no_focus {
+        crate::player_limits::apply(m, player, drain, no_focus);
     }
     let hp = game::health(m, player);
     let life = life_sample(m, player, hp);
@@ -2009,7 +2020,7 @@ fn apply_world_inner(m: &Mod, client: Option<&Client>, view: &View, resetting: b
         world::no_ambient_this_frame(m);
     }
     let mut c = combat();
-    if crate::net::empty_world(view) && crate::story::free(m) {
+    if crate::net::empty_part(view, larp_net::proto::EmptyParts::HIDE_MAP_ICONS) && crate::story::free(m) {
         let first = c.empty_icons_checked.is_none();
         if c.empty_icons_checked.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY) {
             c.empty_icons_checked = Some(Instant::now());

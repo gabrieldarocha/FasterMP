@@ -32,7 +32,8 @@ without a file asks for visibility and name, then writes the setup.
 | `minute_ms` | integer | 2000 | 0–4294967295 real milliseconds per game minute; 0 freezes time. | `3000` |
 | `weather` | string | cycle | Blank or `"cycle"` for shared changes; `"none"` for local weather. Otherwise a name or `0x` hex value up to FFFFFFFF. Names are hashed, not checked against a list. | `"rain"` |
 | `ambient` | boolean | true | true/false: game pedestrians and traffic. With `false`, parked cars already there are cleared too, and in free roam the games share none of their own people, traffic and parked cars. | `false` |
-| `empty_world` | boolean | false | Free Roam for a custom gamemode. Skips installing default resources and hides built-in map icons for clients that support it. See [Empty world](#empty-world-for-custom-gamemodes). | `true` |
+| `empty_world` | boolean | false | Free Roam for a custom gamemode. Skips installing default resources and hides built-in map icons for clients that support it. `[empty_world_parts]` turns single parts off. See [Empty world](#empty-world-for-custom-gamemodes). | `true` |
+| `empty_world_parts` | table | every part on | With `empty_world`: each part (`hide_cash`, `hide_map_icons`, `hide_map_tabs`, `hide_story_feeds`, `block_weapon_wheel`, `block_phone`, `block_shops`, `unlimited_stamina`, `disable_focus`, `unlock_doors`) is on unless set to `false`. See [Turning parts off](#turning-parts-off). | `{ block_weapon_wheel = false }` |
 | `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `compact_voice` | boolean | true | true/false: send games that decode Opus and agree to it only the Opus part of each voice frame, about a quarter of the voice bytes (`--no-compact-voice` turns it off). With `false`, or with games and servers from before it, wideband games get each frame whole (8 kHz and Opus), as before. Games without Opus get the 8 kHz part either way. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
@@ -78,6 +79,39 @@ to choose which IPLs to remove.
 
 Older clients
 can still join under the server's build policy and use their usual map.
+
+### Turning parts off
+
+Each part of an empty world is on unless you set it to `false` in an
+`[empty_world_parts]` table. `empty_world = true` without the table is every
+part, as before. A part set to `false` leaves that part as the game has it.
+Joining in Free Roam and skipping the bundled defaults always come with
+`empty_world`. A misspelt part stops the server with an error.
+
+```toml
+empty_world = true
+
+[empty_world_parts]
+block_weapon_wheel = false
+hide_map_icons = false
+hide_map_tabs = false
+```
+
+| Part | What it does while on |
+| --- | --- |
+| `hide_cash` | Hides the game's cash and bank (BuckMe) on the HUD and the map. |
+| `hide_map_icons` | Hides the game's map icon records and their blips. Resources' map marks show either way. |
+| `hide_map_tabs` | Hides the map's Jason & Lucia, Brief and Progress tabs. |
+| `hide_story_feeds` | Hides selected story notification feeds. |
+| `block_weapon_wheel` | Blocks the weapon wheel control. Off, the wheel shows the weapons the player has. |
+| `block_phone` | Blocks the stock phone control. |
+| `block_shops` | Blocks the stock shop interaction script. |
+| `unlimited_stamina` | Stamina never runs out and its HUD bar is hidden. Resources can set a drain with `SetStaminaDrainMultiplier`. Off, stamina is the game's own and that setting does nothing. |
+| `disable_focus` | Turns off focus (the player's special ability) and hides its HUD bar. |
+| `unlock_doors` | Registered doors default to unlocked. Off, only doors a resource set with `SixM.SetDoorLocked` change. |
+
+Games from before these parts treat every part as on. The server log's
+world line names the parts that are off.
 
 The `--empty-world` flag takes precedence over `SIXM_EMPTY_WORLD` (`1`/`true` to
 enable it, `0`/`false` to disable it). The environment variable takes precedence

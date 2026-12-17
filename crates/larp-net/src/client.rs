@@ -185,6 +185,10 @@ pub struct View {
     pub weather_origin: Option<Instant>,
     /// The shared objects, by id.
     pub objects: BTreeMap<u32, NetObject>,
+    /// Officer to parked car, only on the game asked to take both.
+    pub patrol_returns: BTreeMap<u32, u32>,
+    /// Original dispatch driver to parked vehicle. This does not grant control.
+    pub parked_patrols: BTreeMap<u32, u32>,
     /// Each object's latest state from its owner, and when it came.
     pub object_states: HashMap<u32, (PlayerState, Instant)>,
     /// Each shared ped's latest body pose: its count, its bytes, when it came.
@@ -330,9 +334,59 @@ impl View {
         }
     }
 
+    fn patrol_models(&self, driver: u64, vehicle: u64) -> bool {
+        crate::world::dispatch_model(driver) || (self.mod_bits & crate::world::EMERGENCY_VEHICLES != 0
+            && crate::world::rescue_driver(driver, vehicle))
+    }
+
+    // The car grant arrives first. The next grant must give us the driver
+    // from that same source, and moving either object again ends the link.
+    fn patrol_return(&mut self, officer: u32, car: u32) {
+        let Some(driver) = self.objects.get(&officer) else { return };
+        let Some(vehicle) = self.objects.get(&car) else { return };
+        if self.mod_bits & crate::world::PATROL_RETURN != 0
+            && driver.kind == ObjectKind::Ped && driver.owner_epoch == 0
+            && self.patrol_models(driver.model, vehicle.model) && Some(driver.owner) != self.id
+            && vehicle.kind == ObjectKind::Vehicle && vehicle.owner_epoch == 1
+            && Some(vehicle.owner) == self.id && vehicle.tag & crate::PARKED_TAG != 0
+            && vehicle.parked_source.is_some_and(|(source, _)| source == driver.owner)
+            && !self.patrol_returns.values().any(|id| *id == car)
+        {
+            self.patrol_returns.entry(officer).or_insert(car);
+        }
+    }
+
+    fn patrol_parked(&mut self, officer: u32, car: u32) {
+        let Some(driver) = self.objects.get(&officer) else { return };
+        let Some(vehicle) = self.objects.get(&car) else { return };
+        if self.mod_bits & crate::world::EMERGENCY_VEHICLES != 0
+            && driver.kind == ObjectKind::Ped && driver.owner_epoch == 0
+            && self.patrol_models(driver.model, vehicle.model) && Some(driver.owner) != self.id
+            && vehicle.kind == ObjectKind::Vehicle && vehicle.owner_epoch == 0
+            && vehicle.owner == driver.owner && vehicle.tag & crate::PARKED_TAG != 0
+            && vehicle.parked_source.is_some_and(|(source, _)| source == driver.owner)
+            && vehicle.street.is_none() && !vehicle.auto_place && vehicle.model != 0
+            && !self.parked_patrols.values().any(|id| *id == car)
+        {
+            self.parked_patrols.insert(officer, car);
+        }
+    }
+
+    fn forget_parked_patrol(&mut self, id: u32) {
+        self.parked_patrols.retain(|&ped, car| ped != id && *car != id);
+    }
+
+    fn forget_patrol(&mut self, id: u32) {
+        self.forget_parked_patrol(id);
+        self.patrol_returns.retain(|&ped, car| ped != id && *car != id);
+    }
+
     /// An object update: a new owner has its own pose sequence, and a new
     /// ownership period its own radio sequence.
     fn heard_object_owner(&mut self, id: u32, owner: u32, epoch: u32) {
+        if Some(owner) != self.id || epoch != 1 {
+            self.patrol_returns.retain(|&ped, car| ped != id && *car != id);
+        }
         let Some(o) = self.objects.get(&id) else { return };
         if (o.owner,o.owner_epoch) != (owner,epoch) {
             self.object_poses.remove(&id);
@@ -340,6 +394,7 @@ impl View {
         }
         if (o.owner, o.owner_epoch) != (owner, epoch) {
             self.object_radios.remove(&id);
+            self.forget_parked_patrol(id);
         }
     }
 
@@ -1467,6 +1522,8 @@ async fn run(
                 Some(ServerMsg::Died { id, killer, weapon }) => { let _ = events.send(Event::Died { id, killer, weapon }); }
                 Some(ServerMsg::Respawned { id }) => { let _ = events.send(Event::Respawned(id)); }
                 Some(ServerMsg::StreetDenied{request}) => {lock(&view).street_denied=Some(request);}
+                Some(ServerMsg::PatrolReturn { officer, car }) => lock(&view).patrol_return(officer, car),
+                Some(ServerMsg::PatrolParked { officer, car }) => lock(&view).patrol_parked(officer, car),
                 Some(ServerMsg::Object { mut object }) => {
                     let mut v=lock(&view);
                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
@@ -1482,6 +1539,7 @@ async fn run(
                 }
                 Some(ServerMsg::Removed { object }) => {
                     let mut v = lock(&view);
+                    v.forget_patrol(object);
                     v.objects.remove(&object);
                     v.object_states.remove(&object);
                     v.object_poses.remove(&object);
@@ -1661,6 +1719,77 @@ mod order_tests {
         v.object_history.remove(&id);
         v.heard_motion(id, high, true);
         assert!(v.object_states.is_empty() && v.object_history.is_empty());
+    }
+
+    #[test]
+    fn parked_patrol_requires_both_original_grants_and_ends_on_either_change() {
+        let mut v = View::default();
+        v.id = Some(3);
+        let officer = NetObject { auto_place: false, id: 7, owner: 2, kind: ObjectKind::Ped, model: 0xe0d227a44387b3e9,
+            pos: [0.; 3], heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None, paint: None,
+            owner_epoch: 0, looks: None };
+        let car = NetObject { id: 8, kind: ObjectKind::Vehicle, model: 77, tag: crate::PARKED_TAG | 1,
+            parked_source: Some((2, 1)), ..officer.clone() };
+        v.objects.insert(7, officer);
+        v.objects.insert(8, car.clone());
+        v.patrol_parked(7, 8);
+        assert!(v.parked_patrols.is_empty(), "the link needs an agreed capability");
+        v.mod_bits = crate::world::EMERGENCY_VEHICLES;
+        v.objects.remove(&8);
+        v.patrol_parked(7, 8);
+        assert!(v.parked_patrols.is_empty());
+        for invalid in [
+            NetObject { owner: 1, ..car.clone() },
+            NetObject { owner_epoch: 1, ..car.clone() },
+            NetObject { tag: 1, ..car.clone() },
+            NetObject { parked_source: Some((1, 1)), ..car.clone() },
+        ] {
+            v.objects.insert(8, invalid);
+            v.patrol_parked(7, 8);
+            assert!(v.parked_patrols.is_empty());
+        }
+        v.objects.insert(8, car);
+        for id in [7, 8] {
+            v.patrol_parked(7, 8);
+            v.heard_object_owner(id, 2, 0);
+            assert_eq!(v.parked_patrols.get(&7), Some(&8), "looks updates keep the link");
+            v.heard_object_owner(id, 4, 1);
+            assert!(v.parked_patrols.is_empty());
+            v.patrol_parked(7, 8);
+            v.forget_patrol(id);
+            assert!(v.parked_patrols.is_empty());
+        }
+    }
+
+    #[test]
+    fn patrol_return_needs_the_new_car_grant_and_its_original_driver() {
+        let mut v = View::default();
+        v.id = Some(3);
+        let officer = NetObject { auto_place: false, id: 7, owner: 2, kind: ObjectKind::Ped, model: 0xe0d227a44387b3e9,
+            pos: [0.; 3], heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None, paint: None,
+            owner_epoch: 0, looks: None };
+        let car = NetObject { id: 8, owner: 3, owner_epoch: 1, kind: ObjectKind::Vehicle, model: 77,
+            tag: crate::PARKED_TAG | 1, parked_source: Some((2, 1)), ..officer.clone() };
+        v.objects.insert(7, officer);
+        v.objects.insert(8, car.clone());
+        v.patrol_return(7, 8);
+        assert!(v.patrol_returns.is_empty(), "the link needs an agreed capability");
+        v.mod_bits = crate::world::PATROL_RETURN;
+        for invalid in [
+            NetObject { owner: 2, ..car.clone() },
+            NetObject { owner_epoch: 2, ..car.clone() },
+            NetObject { parked_source: Some((1, 1)), ..car.clone() },
+        ] {
+            v.objects.insert(8, invalid);
+            v.patrol_return(7, 8);
+            assert!(v.patrol_returns.is_empty());
+        }
+        v.objects.insert(8, car);
+        v.patrol_return(7, 8);
+        v.heard_object_owner(7, 3, 1);
+        assert_eq!(v.patrol_returns.get(&7), Some(&8));
+        v.heard_object_owner(8, 4, 2);
+        assert!(v.patrol_returns.is_empty());
     }
 
     #[test]

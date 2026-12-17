@@ -133,6 +133,9 @@ struct Args {
     /// Start a Free Roam world for custom resources.
     #[arg(long, global = true)]
     empty_world: bool,
+    /// `[empty_world_parts]` in server.toml: the parts of an empty world kept on.
+    #[arg(skip = larp_net::proto::EmptyParts::ALL)]
+    empty_world_parts: larp_net::proto::EmptyParts,
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
@@ -565,6 +568,7 @@ fn main() {
                 ms_per_minute: args.minute_ms,
                 ambient: !args.no_ambient,
                 empty_world: args.empty_world,
+                empty_parts: Some(args.empty_world_parts),
                 traffic: Some(args.traffic),
                 people: Some(args.people),
                 wanted: Some(!args.no_wanted),
@@ -795,10 +799,30 @@ fn wanted_status(w: &World) -> String {
     )
 }
 
+/// The parts of an empty world a host turned off, by their server.toml names.
+fn empty_parts_off(p: larp_net::proto::EmptyParts) -> String {
+    use larp_net::proto::EmptyParts as P;
+    let names = [
+        (P::HIDE_CASH, "hide_cash"), (P::HIDE_MAP_ICONS, "hide_map_icons"), (P::HIDE_MAP_TABS, "hide_map_tabs"),
+        (P::HIDE_STORY_FEEDS, "hide_story_feeds"), (P::BLOCK_WEAPON_WHEEL, "block_weapon_wheel"),
+        (P::BLOCK_PHONE, "block_phone"), (P::BLOCK_SHOPS, "block_shops"),
+        (P::UNLIMITED_STAMINA, "unlimited_stamina"), (P::DISABLE_FOCUS, "disable_focus"),
+        (P::UNLOCK_DOORS, "unlock_doors"),
+    ];
+    let off: Vec<&str> = names.iter().filter(|(bit, _)| !p.has(*bit)).map(|(_, name)| *name).collect();
+    format!("off: {}", off.join(", "))
+}
+
 fn show(w: &World) -> String {
     let weather = if w.weather == 0 { "each game's own".to_owned() } else { format!("{:08x}", w.weather) };
     let clock = if w.ms_per_minute == 0 { "stopped".to_owned() } else { format!("{} ms a minute", w.ms_per_minute) };
-    let mode = if w.empty_world { ", empty world" } else { "" };
+    let mode = match (w.empty_world, w.empty_parts) {
+        (false, _) => String::new(),
+        (true, Some(p)) if p != larp_net::proto::EmptyParts::ALL => {
+            format!(", empty world (parts {})", empty_parts_off(p))
+        }
+        (true, _) => ", empty world".to_owned(),
+    };
     let wanted = if w.effective_wanted() {
         format!("wanted on (max {})", w.effective_max_wanted())
     } else {

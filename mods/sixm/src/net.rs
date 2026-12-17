@@ -1214,7 +1214,7 @@ pub fn tick(m: &Mod) {
             console::line_from(m, "net", hint, larp_mod_api::Tone::Warn);
             return;
         }
-        crate::story::suppress_shops(m, empty_world);
+        crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
         // Even a teleport or a missing body can skip the later NPC tick.
         if view_now.id.is_none() || !crate::story::free(m) { npcs::stock_tick(m); }
         crate::scene::tick(m, client);
@@ -1725,6 +1725,12 @@ pub(crate) fn empty_world(view: &larp_net::View) -> bool {
     view.id.is_some()
         && view.mod_bits & larp_net::world::EMPTY_WORLD != 0
         && view.world_now().is_some_and(|world| world.empty_world)
+}
+
+/// Whether the server keeps `part` (a [`larp_net::proto::EmptyParts`] bit)
+/// of its empty world on. A server from before parts keeps them all on.
+pub(crate) fn empty_part(view: &larp_net::View, part: u32) -> bool {
+    empty_world(view) && view.world_now().is_some_and(|world| world.empty_part(part))
 }
 
 pub(crate) fn tick_resources(m: &Mod) {

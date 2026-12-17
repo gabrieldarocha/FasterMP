@@ -131,31 +131,55 @@ fn install(m: &Mod) -> Option<(usize, &'static [AtomicUsize; 6])> {
     (status == "the guard is in").then_some((base, slots))
 }
 
-pub(crate) fn update(m: &Mod, enabled: bool, unlimited: bool) {
+/// The parts of an empty world this HUD hides; all off outside one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Parts {
+    /// The game's cash and bank (BuckMe) on the HUD and the map.
+    pub cash: bool,
+    /// The map's story tabs.
+    pub tabs: bool,
+    /// Selected story notification feeds.
+    pub feeds: bool,
+    /// The focus bar, with focus off.
+    pub focus: bool,
+    /// The stamina bar, when nothing drains stamina.
+    pub unlimited: bool,
+}
+
+pub(crate) fn update(m: &Mod, parts: Parts) {
     // On every server: the hook that also sees the game's HUD come and go.
     story_widgets::watch(m);
-    if !enabled {
+    if !(parts.cash || parts.tabs || parts.feeds || parts.focus || parts.unlimited) {
         clear();
         return;
     }
-    story_widgets::update(m);
+    story_widgets::update(m, parts.tabs, parts.feeds);
+    if !(parts.cash || parts.focus || parts.unlimited) {
+        if let Some(Some((_, slots))) = HOOK.get() {
+            slots.iter().for_each(|slot| slot.store(0, Ordering::Release));
+        }
+        return;
+    }
     let Some((base, slots)) = *HOOK.get_or_init(|| install(m)) else {
         return;
     };
     let manager = ptr(base + HUD_MANAGER);
+    let cash_manager = manager.filter(|_| parts.cash);
     // KeepMyHUD v1.0.1's cash and bank node layouts on this title build.
-    let cash = manager.and_then(|manager| predicate(base, manager, 5, 1, 0, 14));
-    let bank = manager.and_then(|manager| predicate(base, manager, 7, 2, 1, 13));
+    let cash = cash_manager.and_then(|manager| predicate(base, manager, 5, 1, 0, 14));
+    let bank = cash_manager.and_then(|manager| predicate(base, manager, 7, 2, 1, 13));
     slots[0].store(cash.unwrap_or(0), Ordering::Release);
     slots[1].store(bank.unwrap_or(0), Ordering::Release);
-    let map_cash = manager.and_then(|manager| map_show(base, manager, 120, 1));
-    let map_bank = manager.and_then(|manager| map_show(base, manager, 121, 2));
+    let map_cash = cash_manager.and_then(|manager| map_show(base, manager, 120, 1));
+    let map_bank = cash_manager.and_then(|manager| map_show(base, manager, 121, 2));
     slots[2].store(map_cash.unwrap_or(0), Ordering::Release);
     slots[3].store(map_bank.unwrap_or(0), Ordering::Release);
     let stamina = manager
-        .filter(|_| unlimited)
+        .filter(|_| parts.unlimited)
         .and_then(|mgr| predicate(base, mgr, 63, 3, 2, 11));
-    let focus = manager.and_then(|mgr| predicate(base, mgr, 60, 3, 2, 9));
+    let focus = manager
+        .filter(|_| parts.focus)
+        .and_then(|mgr| predicate(base, mgr, 60, 3, 2, 9));
     slots[4].store(stamina.unwrap_or(0), Ordering::Release);
     slots[5].store(focus.unwrap_or(0), Ordering::Release);
 }
@@ -241,9 +265,12 @@ mod story_widgets {
     const HUD_ON: usize = 0x155;
     const OPACITY: usize = 0x157;
     const NAME: usize = 0x134;
-    /// [filter: bit 0 on in an empty world, the rest what was suppressed;
-    /// the last widget named `HUD` that the game showed].
+    /// [filter: bit 0 the story tabs hidden, bit 5 ([`FEEDS_ON`]) the story
+    /// feeds hidden, bits 1-4 what was suppressed; the last widget named
+    /// `HUD` that the game showed].
     static STATE: OnceLock<Option<&'static [AtomicUsize; 2]>> = OnceLock::new();
+    const TABS_ON: usize = 1;
+    const FEEDS_ON: usize = 32;
 
     fn stub(base: usize, state: usize) -> Vec<u8> {
         // RAX and RDX are overwritten by the original function.
@@ -254,9 +281,9 @@ mod story_widgets {
         code.extend(HUD.to_le_bytes());
         code.extend([0x75, 4]); // jne past the store
         code.extend([0x48, 0x89, 0x4a, 8]); // mov [rdx+8], rcx
-        // The rest only in an empty world.
-        code.extend([0x48, 0xf7, 0x02, 1, 0, 0, 0, 0x0f, 0x84]);
-        let inactive = code.len();
+        // The feeds only while an empty world hides them.
+        code.extend([0x48, 0xf7, 0x02, FEEDS_ON as u8, 0, 0, 0, 0x0f, 0x84]); // test [rdx]; jz tabs
+        let no_feeds = code.len();
         code.extend([0; 4]);
         // Compare only the native widget name. SixM NUI has a separate renderer.
         code.extend([0x8b, 0x81, 0x34, 1, 0, 0]);
@@ -265,6 +292,12 @@ mod story_widgets {
             code.extend(name.to_le_bytes());
             code.extend([0x75, 8, 0xf0, 0x48, 0x83, 0x0a, 16, 0x31, 0xc0, 0xc3]);
         }
+        let tabs = code.len();
+        code[no_feeds..no_feeds + 4].copy_from_slice(&((tabs - no_feeds - 4) as i32).to_le_bytes());
+        // The story tabs only while an empty world hides them.
+        code.extend([0x48, 0xf7, 0x02, TABS_ON as u8, 0, 0, 0, 0x0f, 0x84]); // test [rdx]; jz original
+        let inactive = code.len();
+        code.extend([0; 4]);
         code.extend([0x48, 0xb8]);
         code.extend((base + TAB_VTABLE).to_le_bytes());
         code.extend([0x48, 0x39, 0x01, 0x75, 0]);
@@ -352,14 +385,21 @@ mod story_widgets {
         }
     }
 
-    pub(super) fn update(m: &Mod) {
+    pub(super) fn update(m: &Mod, tabs: bool, feeds: bool) {
+        let on = if tabs { TABS_ON } else { 0 } | if feeds { FEEDS_ON } else { 0 };
+        if on == 0 {
+            clear();
+            return;
+        }
         if let Some(state) = STATE.get_or_init(|| install(m)) {
             let state = &state[0];
-            let previous = state.fetch_or(1, Ordering::AcqRel);
+            let previous = state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v & !(TABS_ON | FEEDS_ON) | on))
+                .unwrap_or_default();
             static REPORTED: AtomicUsize = AtomicUsize::new(0);
             if previous == 0 {
                 REPORTED.store(0, Ordering::Relaxed);
-            } else if previous != REPORTED.swap(previous, Ordering::Relaxed) && previous > 1 {
+            } else if previous != REPORTED.swap(previous, Ordering::Relaxed) && previous & 30 != 0 {
                 m.log(&format!(
                     "empty world: map tabs suppressed mask={:03b}, notification feed suppressed={}",
                     (previous >> 1) & 7,
@@ -422,9 +462,21 @@ mod story_widgets {
                 widget[0x134..0x138].copy_from_slice(&name.to_le_bytes());
                 state[0].store(0, Ordering::Relaxed);
                 assert_eq!(run(widget.as_ptr()), 1);
-                state[0].store(1, Ordering::Relaxed);
+                // Only the tabs hidden: the feeds show.
+                state[0].store(TABS_ON, Ordering::Relaxed);
+                assert_eq!(run(widget.as_ptr()), 1);
+                state[0].store(FEEDS_ON, Ordering::Relaxed);
                 assert_eq!(run(widget.as_ptr()), 0);
-                assert_eq!(state[0].load(Ordering::Relaxed), 17);
+                assert_eq!(state[0].load(Ordering::Relaxed), FEEDS_ON | 16);
+            }
+            // Only the feeds hidden: the story tabs show.
+            widget[0] ^= 1;
+            for name in STORY {
+                widget[0x134..0x138].copy_from_slice(&name.to_le_bytes());
+                state[0].store(FEEDS_ON, Ordering::Relaxed);
+                assert_eq!(run(widget.as_ptr()), 1);
+                state[0].store(FEEDS_ON | TABS_ON, Ordering::Relaxed);
+                assert_eq!(run(widget.as_ptr()), 0);
             }
             assert_eq!(VirtualFree(page, 0, MEM_RELEASE), 1);
         }

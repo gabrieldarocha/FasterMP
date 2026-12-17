@@ -141,7 +141,10 @@ net.on("screen:chosen", function(src) set_zone(src, 0) end)  -- then into the sh
 ### Empty-world door policy
 
 The server keeps one policy per door. A resource owns its rules until it releases
-them or stops. For the ID, run `doorprobe` near a registered door.
+them or stops. For the ID, run `doorprobe` near a registered door. Doors without a
+rule default to unlocked, unless the server sets `unlock_doors = false` in
+[`[empty_world_parts]`](../hosting/server-toml.md#turning-parts-off); then only
+doors with a rule change.
 
 | Function | Arguments | Result and limits | Example |
 | --- | --- | --- | --- |
@@ -299,7 +302,7 @@ Keys (case-insensitive): ASCII letters and digits, f1–f12, enter/return, escap
 
 | Function | Arguments | Result and limits | Example |
 | --- | --- | --- | --- |
-| `SetStaminaDrainMultiplier` | `multiplier` | A finite nonnegative number, or nil to release the resource's override. Applies in empty worlds. The first active resource by name with an override wins. | `SetStaminaDrainMultiplier(0.5)` |
+| `SetStaminaDrainMultiplier` | `multiplier` | A finite nonnegative number, or nil to release the resource's override. Applies in empty worlds that keep `unlimited_stamina` on. The first active resource by name with an override wins. | `SetStaminaDrainMultiplier(0.5)` |
 
 ### Resource-specific bindings
 

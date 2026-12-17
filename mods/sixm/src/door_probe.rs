@@ -387,6 +387,9 @@ struct Session {
     open_block_held: BTreeMap<u64, u32>,
     rules: BTreeMap<u64, bool>,
     held: BTreeMap<u64, bool>,
+    /// Doors without a resource's rule default to unlocked
+    /// (`unlock_doors`); without it they stay as the game has them.
+    unlock: bool,
     scan_cursor: usize,
     last: Option<Instant>,
     error: Option<String>,
@@ -396,6 +399,7 @@ static STATE: Mutex<Session> = Mutex::new(Session {
     open_block_held: BTreeMap::new(),
     rules: BTreeMap::new(),
     held: BTreeMap::new(),
+    unlock: true,
     scan_cursor: 0,
     last: None,
     error: None,
@@ -596,7 +600,17 @@ fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
         let flags = u32::from_le_bytes(data[52..56].try_into().unwrap());
         let layer = (data[0x78] & 1 != 0).then_some(data[0x7c] & 1 != 0);
         let higher = (8..=12).any(|i| data[0x40 + i * 8] & 1 != 0);
-        let desired = state.rules.get(&id).copied().unwrap_or(false);
+        let rule = state.rules.get(&id).copied();
+        // Without `unlock_doors` only the doors a resource set a lock for
+        // are changed; one the policy already holds still goes its usual way.
+        if rule.is_none()
+            && !state.unlock
+            && !state.held.contains_key(&id)
+            && !state.open_block_held.contains_key(&id)
+        {
+            continue;
+        }
+        let desired = rule.unwrap_or(false);
         let loaded = || {
             position(base, physics, door, id).is_some()
                 && object::door_system_get_is_physics_loaded(m, id) == Some(true)
@@ -708,8 +722,9 @@ pub fn disconnected(m: &Mod) {
     state.rules.clear();
 }
 
-pub fn tick(m: &Mod, empty: bool) {
+pub fn tick(m: &Mod, empty: bool, unlock: bool) {
     let mut state = STATE.lock().unwrap();
+    state.unlock = unlock;
     if !empty {
         if state.last.is_some() || state.open_trial.is_some() {
             release(m, &mut state)

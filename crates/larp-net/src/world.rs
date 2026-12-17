@@ -37,6 +37,9 @@ pub const STATION_AUDIO: u32 = 4096;
 pub const PHONE_HELD: u32 = 8192;
 /// Extended wanted/police AI controls, arrest interception, and ped-kill events.
 pub const WANTED: u32 = 16384;
+// Reserve the message bits without enabling them in either handshake.
+pub const PATROL_RETURN: u32 = 65536;
+pub const EMERGENCY_VEHICLES: u32 = 262144;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -51,7 +54,7 @@ const ENABLED: u32 = SHOVE
     | PHONE_HELD
     | WANTED; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 14] = [
+const FEATURES: [u32; 16] = [
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -66,7 +69,64 @@ const FEATURES: [u32; 14] = [
     STATION_AUDIO,
     PHONE_HELD,
     WANTED,
+    PATROL_RETURN,
+    EMERGENCY_VEHICLES,
 ];
+
+/// The Police category also contains story characters. Only the dispatch
+/// models in the bundled list can be linked to parked patrol cars.
+pub fn dispatch_model(model: u64) -> bool {
+    static MODELS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
+        // Kerosene ped list (MIT), credited in the source file.
+        include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
+            let (category, rest) = line.split_once('|')?;
+            let (name, value) = rest.split_once('|')?;
+            if category != "Police" || !name.contains("_policedispatch_") { return None; }
+            u64::from_str_radix(value, 16).ok()
+        }).collect()
+    });
+    MODELS.contains(&model)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rescue { Medical, Fire }
+
+// Kerosene lists (MIT), credited in the source files. A station employee
+// or hospital worker can be ordinary street population.
+fn crew(model: u64) -> Option<Rescue> {
+    static CREWS: std::sync::LazyLock<Vec<(u64, Rescue)>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
+            let (name, value) = line.strip_prefix("Workers|")?.split_once('|')?;
+            let service = if name.contains("_emt_") { Rescue::Medical }
+                else if name.contains("_firefighteruniform_") { Rescue::Fire }
+                else { return None };
+            Some((u64::from_str_radix(value, 16).ok()?, service))
+        }).collect()
+    });
+    CREWS.iter().find_map(|&(id, service)| (model == id).then_some(service))
+}
+
+fn fleet(vehicle: u64) -> Option<Rescue> {
+    static FLEET: std::sync::LazyLock<Vec<(u64, Rescue)>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../apps/sixm-server/resources/peds/vehicles.txt").lines().filter_map(|line| {
+            let (name, value) = line.strip_prefix("Emergency & Military|")?.split_once('|')?;
+            let service = match name {
+                "ambulance" | "ambulance2" => Rescue::Medical,
+                "firetruk2" => Rescue::Fire,
+                _ => return None,
+            };
+            Some((u64::from_str_radix(value, 16).ok()?, service))
+        }).collect()
+    });
+    FLEET.iter().find_map(|&(id, service)| (vehicle == id).then_some(service))
+}
+
+pub fn rescue_model(model: u64) -> bool { crew(model).is_some() }
+pub fn rescue_vehicle(vehicle: u64) -> bool { fleet(vehicle).is_some() }
+pub fn rescue_driver(model: u64, vehicle: u64) -> bool {
+    crew(model).is_some_and(|service| fleet(vehicle) == Some(service))
+}
+pub fn responder_model(model: u64) -> bool { dispatch_model(model) || rescue_model(model) }
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
     let (mut i, mut all) = (0, 0);
@@ -76,7 +136,7 @@ const _: () = {
         all |= FEATURES[i];
         i += 1;
     }
-    assert!(all == MAP | ENABLED, "a feature missing from FEATURES");
+    assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
@@ -217,6 +277,40 @@ mod tests {
                     | WANTED
             )
         );
+    }
+    #[test]
+    fn response_links_are_reserved_until_both_ends_can_use_them() {
+        let reserved = PATROL_RETURN | EMERGENCY_VEHICLES;
+        assert_eq!(offer().unwrap() & reserved, 0);
+        assert_eq!(offer_without(0).unwrap() & reserved, 0);
+        assert_eq!(accepted(Some(reserved)), None);
+        assert_eq!(accepted(Some(reserved | PHONE_HELD)), Some(PHONE_HELD));
+    }
+    #[test]
+    fn only_dispatch_officers_qualify_for_a_patrol_link() {
+        assert!(dispatch_model(0xe0d227a44387b3e9));
+        assert!(!dispatch_model(0x3544d53f5e91b166)); // story deputy
+        assert!(!dispatch_model(0));
+    }
+    #[test]
+    fn dispatch_and_rescue_crews_use_their_own_models() {
+        let emt = 0x6134999300302880;
+        let firefighter = 0xea63208e69650ea6;
+        let engine = 0x9f174535f0776a5b;
+        for model in [emt, firefighter] {
+            assert!(rescue_model(model) && responder_model(model) && !dispatch_model(model));
+        }
+        let officer = 0xe0d227a44387b3e9;
+        assert!(responder_model(officer) && !rescue_model(officer));
+        for other in [0x8eb4dcf5d5e5a2d4, 0x3c3e8979e6dcf578, 0] {
+            assert!(!responder_model(other), "hospital staff and station workers stay ordinary");
+        }
+        for ambulance in [0x3b0670bea7102573, 0x4987c27afc041e6d] {
+            assert!(rescue_vehicle(ambulance) && rescue_driver(emt, ambulance));
+            assert!(!rescue_driver(firefighter, ambulance));
+        }
+        assert!(rescue_vehicle(engine) && rescue_driver(firefighter, engine));
+        assert!(!rescue_vehicle(0) && !rescue_driver(emt, engine) && !rescue_driver(0, 0));
     }
     #[test]
     fn compact_voice_needs_both_sides() {

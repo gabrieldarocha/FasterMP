@@ -1,4 +1,4 @@
-//! Local empty-world rules. Remember only changes made to the current ped.
+//! Local empty-world rules (stamina, focus). Remember only changes made to the current ped.
 use larp_mod_api::{
     Guid, Mod,
     script::{ped, player},
@@ -37,7 +37,9 @@ pub fn clear(m: &Mod) {
     }
 }
 
-pub fn apply(m: &Mod, entity: Guid, drain: f32) {
+/// `drain`: the stamina drain to hold (`None`: the game's own);
+/// `no_focus`: the player's abilities (focus) off.
+pub fn apply(m: &Mod, entity: Guid, drain: Option<f32>, no_focus: bool) {
     let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     if current.as_ref().is_some_and(|old| old.entity != entity) {
         if let Some(old) = current.take() {
@@ -50,6 +52,14 @@ pub fn apply(m: &Mod, entity: Guid, drain: f32) {
         reported: None,
         disabled: [false; 2],
     });
+    let Some(drain) = drain else {
+        // Stamina left as the game has it: give back a drain changed before.
+        if let Some(rate) = limits.previous_drain.take() {
+            ped::set_stamina_depletion_multiplier(m, entity, rate);
+        }
+        focus(m, entity, limits, no_focus);
+        return;
+    };
     if let Some(rate) = ped::get_stamina_depletion_multiplier(m, entity)
         .filter(|rate| rate.is_finite() && *rate != drain)
     {
@@ -68,20 +78,30 @@ pub fn apply(m: &Mod, entity: Guid, drain: f32) {
     {
         ped::restore_ped_stamina(m, entity, maximum - value);
     }
-    // The title disables both player ability slots with (PLAYER_PED_ID, slot, 1).
-    for (slot, changed) in limits.disabled.iter_mut().enumerate() {
-        let slot = slot as i32;
-        if player::is_special_ability_enabled(m, entity, slot) == Some(true)
-            && player::special_ability_set_disabled(m, entity, slot, 1).is_some()
-        {
-            *changed = true;
-        }
-    }
+    focus(m, entity, limits, no_focus);
     if limits.reported != Some(drain) {
         let actual = ped::get_stamina_depletion_multiplier(m, entity);
         let enabled = [0, 1].map(|slot| player::is_special_ability_enabled(m, entity, slot));
         let active = [0, 1].map(|slot| player::is_special_ability_active(m, entity, slot));
         m.log(&format!("empty world: stamina drain requested={drain} actual={actual:?}, abilities enabled={enabled:?} active={active:?}"));
         limits.reported = Some(drain);
+    }
+}
+
+/// Focus off (`off`), or given back where this turned it off.
+fn focus(m: &Mod, entity: Guid, limits: &mut Limits, off: bool) {
+    // The title disables both player ability slots with (PLAYER_PED_ID, slot, 1).
+    for (slot, changed) in limits.disabled.iter_mut().enumerate() {
+        let slot = slot as i32;
+        if off {
+            if player::is_special_ability_enabled(m, entity, slot) == Some(true)
+                && player::special_ability_set_disabled(m, entity, slot, 1).is_some()
+            {
+                *changed = true;
+            }
+        } else if *changed {
+            player::special_ability_set_disabled(m, entity, slot, 0);
+            *changed = false;
+        }
     }
 }
