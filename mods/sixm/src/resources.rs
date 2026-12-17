@@ -373,7 +373,7 @@ impl Shared {
     }
 
     /// What a resource whose start failed may still hold: a script can ask
-    /// for input, map marks, labels, people or the respawn hold before a later
+    /// for input, map marks, labels, people, the respawn hold or a wanted cap before a later
     /// load fails, and with no running VM stop() never releases them.
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
@@ -384,6 +384,7 @@ impl Shared {
 
         self.markers.release(owner);
         crate::combat::release_hold(owner);
+        crate::combat::release_wanted_cap(owner);
         crate::outfit::script_release(owner);
         self.seat.forget(owner);
         self.fades.release(owner);
@@ -1296,6 +1297,49 @@ fn a_weapon_to_remove_is_a_hash_and_not_bare_hands() {
     }
 }
 
+/// Checks a wanted level argument (`0..=larp_net::MAX_WANTED_LEVEL`) for
+/// `wanted.set` and `wanted.set_max`.
+fn wanted_level_arg(fn_name: &str, level: i64) -> Result<u8, String> {
+    let max = i64::from(larp_net::MAX_WANTED_LEVEL);
+    if !(0..=max).contains(&level) {
+        return Err(format!(
+            "{fn_name}: wanted level must be between 0 and {max}"
+        ));
+    }
+    Ok(level as u8)
+}
+
+/// `wanted.get()`, `wanted.set(level)`, `wanted.clear()` and
+/// `wanted.set_max(level?)`: the local player's wanted level when the server
+/// enables wanted levels. `set` and `clear` return false in story mode, in a
+/// race, or (for `set`) when wanted is off or capped at 0; `set_max`
+/// caps this resource's maximum wanted level until cleared with `nil` or the
+/// resource stops.
+fn wanted_calls(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), String> {
+    let mm = m.clone();
+    vm.function("wanted", "get", move |_, ()| {
+        Ok(crate::combat::wanted_get(&mm))
+    })?;
+    let (mm, sh) = (m.clone(), shared.clone());
+    vm.function("wanted", "set", move |_, level: i64| {
+        let level = wanted_level_arg("wanted.set", level).map_err(mlua::Error::runtime)?;
+        let view = sh.borrow().view.clone();
+        Ok(crate::combat::wanted_set(&mm, view.as_ref(), level))
+    })?;
+    let mm = m.clone();
+    vm.function("wanted", "clear", move |_, ()| {
+        Ok(crate::combat::wanted_clear(&mm))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("wanted", "set_max", move |_, level: Option<i64>| {
+        let cap = match level {
+            Some(n) => Some(wanted_level_arg("wanted.set_max", n).map_err(mlua::Error::runtime)?),
+            None => None,
+        };
+        crate::combat::set_wanted_cap(&owner, cap);
+        Ok(())
+    })
+}
 /// `input.hide_pad`'s button names: GameInput's gamepad bits (v0). Menu and
 /// view are left out: the game's own pause menu stays reachable.
 fn pad_button(name: &str) -> Option<u32> {
@@ -1734,6 +1778,41 @@ pub fn queue(e: &Event) {
     }
 }
 
+/// Local wanted/busted transitions queued from `combat::tick` and delivered
+/// to running client resource VMs on `resources::tick` (never while holding
+/// `COMBAT`).
+enum LocalWantedEvent {
+    Changed { level: u8, previous: u8 },
+    Busted { pos: [f32; 3], wanted: u8 },
+}
+
+const MAX_LOCAL_WANTED_EVENTS: usize = 64;
+static LOCAL_WANTED: std::sync::Mutex<Vec<LocalWantedEvent>> = std::sync::Mutex::new(Vec::new());
+
+fn push_local_wanted(ev: LocalWantedEvent) {
+    let mut q = LOCAL_WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= MAX_LOCAL_WANTED_EVENTS {
+        q.remove(0);
+    }
+    q.push(ev);
+}
+
+fn drain_local_wanted() -> Vec<LocalWantedEvent> {
+    std::mem::take(&mut *LOCAL_WANTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Queues a local `"wanted_changed"` event (`{ level, previous }`) for
+/// running client resource scripts.
+pub fn wanted_changed(level: u8, previous: u8) {
+    push_local_wanted(LocalWantedEvent::Changed { level, previous });
+}
+
+/// Queues a local `"player_busted"` event (`{ x, y, z, wanted }`) for
+/// running client resource scripts.
+pub fn player_busted(pos: [f32; 3], wanted: u8) {
+    push_local_wanted(LocalWantedEvent::Busted { pos, wanted });
+}
+
 fn cache_path(m: &Mod, hash: &str) -> std::path::PathBuf {
     m.data_dir().join("resources").join(format!("{hash}.json"))
 }
@@ -1895,6 +1974,12 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
                 rt.stop(m, &n);
             }
             rt.wanted.clear();
+        }
+        let local_wanted = drain_local_wanted();
+        if client.is_some() {
+            for ev in local_wanted {
+                rt.fire_local_wanted(m, ev);
+            }
         }
         if let Some((id,stamp,anchors,slot)) = rt.visit.take() && let Some(c) = client {
             let v = c.view();
@@ -2184,6 +2269,7 @@ pub fn stop_all(m: &Mod) {
         show_fades(&rt.shared, m.seconds(), crate::ui::set_fade);
         rt.wanted.clear();
         rt.queue.clear();
+        let _ = drain_local_wanted();
         crate::fivem::new_frame();
         rt.input(m);
         crate::nui::controller_tick(m);
@@ -2401,6 +2487,7 @@ impl Runtime {
     fn change_server(&mut self) {
         self.check_intent(None);
         self.queue.clear();
+        let _ = drain_local_wanted();
         self.changing_server = true;
     }
 
@@ -2429,6 +2516,7 @@ impl Runtime {
                     self.stop(m, &n);
                 }
                 self.wanted.clear();
+                let _ = drain_local_wanted();
             }
             // A welcome names every resource that runs; it comes before the
             // client's Connected, so that one changes nothing here.
@@ -2519,6 +2607,30 @@ impl Runtime {
         }
     }
 
+    fn fire_local_wanted(&self, m: &Mod, ev: LocalWantedEvent) {
+        match ev {
+            LocalWantedEvent::Changed { level, previous } => {
+                self.fire_all(
+                    m,
+                    "wanted_changed",
+                    &[serde_json::json!({ "level": level, "previous": previous })],
+                );
+            }
+            LocalWantedEvent::Busted { pos, wanted } => {
+                self.fire_all(
+                    m,
+                    "player_busted",
+                    &[serde_json::json!({
+                        "x": pos[0],
+                        "y": pos[1],
+                        "z": pos[2],
+                        "wanted": wanted,
+                    })],
+                );
+            }
+        }
+    }
+
     /// Runs resource `r` from the cache, or asks for it.
     fn want(&mut self, m: &Mod, client: Option<&Client>, r: ResourceRef) {
         if self.running.get(&r.name).is_some_and(|x| x.hash == r.hash) {
@@ -2574,8 +2686,9 @@ impl Runtime {
 
         // And its ground markers: the next tick takes them down.
         s.markers.release(name);
-        // So does its hold on the respawn: the normal respawn comes.
+        // So does its hold on the respawn and any wanted cap it held.
         crate::combat::release_hold(name);
+        crate::combat::release_wanted_cap(name);
         // And the clothes it put on the player: their own go back.
         crate::outfit::script_release(name);
         // And a seat it asked for that has not landed.
@@ -3388,6 +3501,7 @@ impl Runtime {
         outfit_calls(vm, m)?;
         ped_calls(vm, m)?;
         ped_set(vm, &self.shared)?;
+        wanted_calls(vm, &self.shared, m)?;
 
         seat_api(vm, &self.shared)?;
         seat_leave(vm, m)?;
@@ -4657,8 +4771,9 @@ mod input_tests {
     }
 
     use super::{
-        Change, HEALTH_LIMIT, Json, Limits, REVIVE_RANGE, map_part, Rc, RefCell, Shared, Vm, from_page,
-        health_amount, input_claims, label_calls, map_marks, ped_set, placed_peds, revive_point, run_started, weapon_hex,
+        Change, HEALTH_LIMIT, Json, Limits, LocalWantedEvent, REVIVE_RANGE, Rc, RefCell, Shared,
+        Vm, from_page, health_amount, input_claims, label_calls, map_marks, map_part, ped_set,
+        placed_peds, revive_point, run_started, wanted_calls, wanted_level_arg, weapon_hex,
     };
     use larp_mod_api::{Panel, Surface, Tone, Vector3};
 
@@ -6219,6 +6334,130 @@ mod input_tests {
         assert_eq!(crate::car_tune::wanted().power, Some(2.0), "the other one's stays");
         rt.stop(&m, "tune-stop-bus");
         assert!(crate::car_tune::wanted().is_empty());
+    }
+
+    #[test]
+    fn wanted_set_and_set_max_check_bounds_and_release_cap() {
+        assert_eq!(wanted_level_arg("wanted.set", 0), Ok(0));
+        assert_eq!(wanted_level_arg("wanted.set", 5), Ok(5));
+        assert!(wanted_level_arg("wanted.set", -1).is_err());
+        assert!(wanted_level_arg("wanted.set", 6).is_err());
+
+        let owner = "wanted-bounds-test";
+        let m = larp_mod_api::Mod::new(&bare_host::API, owner).unwrap();
+        let vm = Vm::new(owner, Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        wanted_calls(&vm, &shared, &m).unwrap();
+
+        vm.load(
+            "valid",
+            r#"
+            assert(wanted.get() == 0)
+            assert(wanted.set(0) == false)
+            assert(wanted.clear() == false)
+            "#,
+        )
+        .unwrap();
+        assert!(vm.load("set_low", "wanted.set(-1)").is_err());
+        assert!(vm.load("set_high", "wanted.set(6)").is_err());
+        assert!(vm.load("max_low", "wanted.set_max(-1)").is_err());
+        assert!(vm.load("max_high", "wanted.set_max(6)").is_err());
+
+        vm.load("cap_on", "wanted.set_max(3)").unwrap();
+        assert_eq!(crate::combat::wanted_cap_of(owner), Some(3));
+        vm.load("cap_zero", "wanted.set_max(0)").unwrap();
+        assert_eq!(crate::combat::wanted_cap_of(owner), Some(0));
+        vm.load("cap_clear", "wanted.set_max(nil)").unwrap();
+        assert_eq!(crate::combat::wanted_cap_of(owner), None);
+    }
+
+    #[test]
+    fn a_failed_start_lets_go_of_its_wanted_cap() {
+        let mut shared = Shared::default();
+        crate::combat::set_wanted_cap("wanted-fail-taxi", Some(2));
+        crate::combat::set_wanted_cap("wanted-fail-bus", Some(4));
+        assert_eq!(crate::combat::wanted_cap_of("wanted-fail-taxi"), Some(2));
+        shared.release_failed_start("wanted-fail-taxi");
+        assert_eq!(crate::combat::wanted_cap_of("wanted-fail-taxi"), None);
+        // Another resource's cap stays.
+        assert_eq!(crate::combat::wanted_cap_of("wanted-fail-bus"), Some(4));
+        crate::combat::release_wanted_cap("wanted-fail-bus");
+        assert_eq!(crate::combat::wanted_cap_of("wanted-fail-bus"), None);
+    }
+
+    #[test]
+    fn stopping_a_resource_lets_go_of_its_wanted_cap() {
+        let m = larp_mod_api::Mod::new(&bare_host::API, "stop-wanted-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        for (name, cap) in [("wanted-stop-taxi", 1), ("wanted-stop-bus", 3)] {
+            let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
+            rt.running.insert(
+                name.into(),
+                Running {
+                    vm: Rc::new(vm),
+                    hash: "same".into(),
+                },
+            );
+            crate::combat::set_wanted_cap(name, Some(cap));
+        }
+        assert_eq!(crate::combat::wanted_cap_of("wanted-stop-taxi"), Some(1));
+        rt.stop(&m, "wanted-stop-taxi");
+        assert!(!rt.running.contains_key("wanted-stop-taxi"));
+        assert_eq!(crate::combat::wanted_cap_of("wanted-stop-taxi"), None);
+        // Another resource's cap stays.
+        assert_eq!(crate::combat::wanted_cap_of("wanted-stop-bus"), Some(3));
+        rt.stop(&m, "wanted-stop-bus");
+        assert_eq!(crate::combat::wanted_cap_of("wanted-stop-bus"), None);
+    }
+
+    #[test]
+    fn local_wanted_events_deliver_expected_payloads_to_client_scripts() {
+        let m = larp_mod_api::Mod::new(&bare_host::API, "wanted-events-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        let vm = Vm::new("police-ui", Limits::CLIENT, |_| {}).unwrap();
+        vm.load(
+            "handlers",
+            r#"
+            seen_changed = nil
+            seen_busted = nil
+            on("wanted_changed", function(ev)
+                seen_changed = tostring(ev.previous) .. "->" .. tostring(ev.level)
+            end)
+            on("player_busted", function(ev)
+                seen_busted = string.format("%.1f,%.1f,%.1f:%d", ev.x, ev.y, ev.z, ev.wanted)
+            end)
+            "#,
+        )
+        .unwrap();
+        rt.running.insert(
+            "police-ui".into(),
+            Running {
+                vm: Rc::new(vm),
+                hash: "same".into(),
+            },
+        );
+        rt.fire_local_wanted(
+            &m,
+            LocalWantedEvent::Changed {
+                level: 3,
+                previous: 1,
+            },
+        );
+        rt.fire_local_wanted(
+            &m,
+            LocalWantedEvent::Busted {
+                pos: [10.0, -20.5, 4.0],
+                wanted: 3,
+            },
+        );
+        let vm = &rt.running["police-ui"].vm;
+        assert_eq!(vm.eval("seen_changed").unwrap(), serde_json::json!("1->3"));
+        assert_eq!(
+            vm.eval("seen_busted").unwrap(),
+            serde_json::json!("10.0,-20.5,4.0:3")
+        );
     }
 
     #[test]

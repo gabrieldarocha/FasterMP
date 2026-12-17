@@ -129,6 +129,10 @@ impl Sharing {
         }
     }
 
+    pub(crate) fn is_resetting(&self) -> bool {
+        self.reset.is_some()
+    }
+
     pub(crate) fn stop(&mut self, m: &Mod) {
         self.finish(m);
         *self = Self::new();
@@ -152,7 +156,11 @@ impl Sharing {
             self.handled = view.shared_wanted.map(|(_, _, _, at)| at);
             return;
         }
-        if view.mod_bits & SHARED_WANTED == 0 {
+        if view.mod_bits & SHARED_WANTED == 0
+            || !crate::combat::police_allowed_for(view, crate::race::current_lock().is_some())
+        {
+            self.sent = None;
+            self.handled = view.shared_wanted.map(|(_, _, _, at)| at);
             return;
         }
         let now = Instant::now();

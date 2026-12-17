@@ -213,12 +213,13 @@ Stop moderation to disable these commands and other moderation tools.
 | Server command | Arguments | Result |
 | --- | --- | --- |
 | `rules` | [reload] | Show greeting and name filter status, or reread both for future joins. |
-| `world` | none | Clock, rate, weather hash or local mode, and ambient state. |
+| `world` | none | Clock, rate, weather hash or local mode, ambient state, and wanted AI status. |
 | `time` | `HH:MM` | Set the clock to 00:00–23:59, resetting seconds. |
 | `weather` | none; `cycle`; or optional `instant` followed by a name, `0x` hash or `none` | Report the weather cycle, resume it, or stop it and request a fixed type or local weather. A normal change may wait for the current blend. Use `weather instant rain` for an immediate change. |
 | `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. Off: in free roam the games also share none of their own. |
 | `traffic` | `0` to `1` | Change the free roam traffic cap until restart, e.g. `traffic 0.5`. Existing cars stay until the game removes them. |
 | `people` | `0` to `1` | Change the free roam pedestrian cap until restart. `world` shows both settings. `ambient off` overrides both. |
+| `wanted` | none, `on`, `off`, or `max <0-5>` | Show or change wanted AI and maximum wanted level until restart (e.g. `wanted on`, `wanted max 3`, `wanted off`). Turning it off clears connected players' wanted levels. |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |
 | `remove` | decimal object ID | Remove the matching shared object, not a player. Check `objects` first. |
 

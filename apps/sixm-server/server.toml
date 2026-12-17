@@ -42,6 +42,7 @@ ambient = true     # the game's people and traffic
 # SIXM_EMPTY_WORLD can override this setting for one process.
 empty_world = false
 wanted = true      # free roam: wanted levels and police (never during races); false: no police, as before
+max_wanted = 5     # free roam: highest wanted level (0 to 5) when wanted is true
 compact_voice = true # voice: Opus alone to games that agree (about a quarter of the bytes); false: every frame whole, as before
 traffic = 0.6      # free roam: 0 stops new traffic, 1 is normal
 people = 1.0       # free roam: 0 stops new pedestrians, 1 is normal
