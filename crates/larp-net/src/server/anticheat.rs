@@ -126,10 +126,17 @@ const AUTO_HEAL_MIN_HP_RATE_PER_SEC: i64 = 100;
 /// Floor on the inter-state gap used in gain-rate checks so bursty UDP
 /// delivery does not divide by a near-zero interval.
 const AUTO_HEAL_RATE_MIN_GAP_MS: u64 = 50;
-/// Cap on sender-clock deltas (`PlayerState::time`) used to counter UDP arrival
-/// jitter during gain-rate checks on unmodified clients.
-const AUTO_HEAL_MAX_CLIENT_GAP_MS: u64 = 1_000;
+/// Most the sender's clock (`PlayerState::time`) may lengthen the server's own
+/// arrival gap in gain-rate checks. Enough to undo the jitter of a late
+/// datagram followed by an on-time one, but bounded so a modified client cannot
+/// hide an instant refill behind a claimed long interval.
+const AUTO_HEAL_MAX_JITTER_CREDIT_MS: u64 = 200;
+/// Sender-clock steps above this are not used as a gap (a freeze or a jump).
 const AUTO_HEAL_MAX_CLIENT_CLOCK_DELTA_MS: u32 = 5_000;
+/// How far the sender's clock may run ahead of the server's clock since the
+/// anchor (first timed state after join, death, respawn or exemption) before
+/// its gaps are ignored and the server's arrival gap is used alone.
+const CLIENT_CLOCK_AHEAD_TOLERANCE_MS: u64 = 250;
 /// Minimum combat stalls (`> STALL_GAP` while PvP impacts are pending) within
 /// `WINDOW` before logging a dedicated `stall_pattern` near-miss signal.
 const STALL_PATTERN_MIN_STALLS: usize = 3;
@@ -296,6 +303,12 @@ pub struct GodModeGuard {
     armour_gain_carry: f32,
     last_state_at: Option<Instant>,
     last_state_time: Option<u32>,
+    /// Server instant and sender clock of the first timed state since the last
+    /// death, respawn or exemption: the sender's clock may not run ahead of it.
+    clock_anchor: Option<(Instant, u32)>,
+    /// Set when an in-order state went back on the sender's clock; its gaps are
+    /// then ignored until the next anchor.
+    clock_distrusted: bool,
     last_trigger_log_at: Option<Instant>,
     last_near_miss_at: Option<Instant>,
     last_stall_pattern_at: Option<Instant>,
@@ -324,6 +337,8 @@ impl GodModeGuard {
             armour_gain_carry: 0.0,
             last_state_at: None,
             last_state_time: None,
+            clock_anchor: None,
+            clock_distrusted: false,
             last_trigger_log_at: None,
             last_near_miss_at: None,
             last_stall_pattern_at: None,
@@ -401,7 +416,56 @@ impl GodModeGuard {
         self.last_health = Some(0);
         self.last_armour = Some(0.0);
         self.last_state_time = None;
+        self.clear_clock_anchor();
         self.reset();
+    }
+
+    fn clear_clock_anchor(&mut self) {
+        self.clock_anchor = None;
+        self.clock_distrusted = false;
+    }
+
+    fn anchor_clock(&mut self, now: Instant, time: u32) {
+        self.clock_anchor = (time != 0).then_some((now, time));
+        self.clock_distrusted = false;
+    }
+
+    /// The interval (ms) a health/armour gain in this state is judged over.
+    ///
+    /// Starts from the server's arrival gap. The sender's clock may lengthen it
+    /// (a late datagram followed by an on-time one arrives closer together than
+    /// it was sent), but only by at most `AUTO_HEAL_MAX_JITTER_CREDIT_MS`, only
+    /// while the sender's clock moves forward, and only while it has not run
+    /// ahead of the server's clock since the anchor. A client that inflates its
+    /// clock to make an instant refill look slow falls back to the arrival gap.
+    fn rate_gap_ms(&mut self, now: Instant, time: u32, prev_time: Option<u32>, state_gap_ms: u64) -> u64 {
+        if time == 0 {
+            return state_gap_ms;
+        }
+        let Some((anchor_at, anchor_time)) = self.clock_anchor else {
+            self.clock_anchor = Some((now, time));
+            return state_gap_ms;
+        };
+        let Some(prev) = prev_time.filter(|&p| p != 0) else {
+            return state_gap_ms;
+        };
+        let step = time.wrapping_sub(prev);
+        if step >= 1u32 << 31 {
+            // The server drops states with an older `seq`, so an honest sender's
+            // clock never goes back between the states that reach this point.
+            self.clock_distrusted = true;
+        }
+        if self.clock_distrusted || step == 0 || step > AUTO_HEAL_MAX_CLIENT_CLOCK_DELTA_MS {
+            return state_gap_ms;
+        }
+        let client_elapsed = time.wrapping_sub(anchor_time);
+        let server_elapsed = now.saturating_duration_since(anchor_at).as_millis() as u64;
+        if client_elapsed >= 1u32 << 31
+            || u64::from(client_elapsed) > server_elapsed.saturating_add(CLIENT_CLOCK_AHEAD_TOLERANCE_MS)
+        {
+            return state_gap_ms;
+        }
+        state_gap_ms.max(u64::from(step).min(state_gap_ms.saturating_add(AUTO_HEAL_MAX_JITTER_CREDIT_MS)))
     }
 
     pub fn on_respawned(&mut self, now: Instant) {
@@ -415,6 +479,7 @@ impl GodModeGuard {
         self.last_health = None;
         self.last_armour = None;
         self.last_state_time = None;
+        self.clear_clock_anchor();
         self.reset();
     }
 
@@ -449,12 +514,7 @@ impl GodModeGuard {
         let prev_state_at = self.last_state_at.replace(now);
         let prev_state_time = self.last_state_time.replace(state.time);
         let state_gap_ms = prev_state_at.map_or(0, |prev| now.saturating_duration_since(prev).as_millis() as u64);
-        let client_gap_ms = prev_state_time
-            .filter(|&prev| prev != 0 && state.time != 0)
-            .map(|prev| state.time.wrapping_sub(prev))
-            .filter(|&d| (1..=AUTO_HEAL_MAX_CLIENT_CLOCK_DELTA_MS).contains(&d))
-            .map(|d| u64::from(d).min(AUTO_HEAL_MAX_CLIENT_GAP_MS));
-        let rate_gap_ms = client_gap_ms.map_or(state_gap_ms, |cg| state_gap_ms.max(cg));
+        let rate_gap_ms = self.rate_gap_ms(now, state.time, prev_state_time, state_gap_ms);
         let ping_ms = rtt.as_millis() as u64;
         if dead_now {
             self.on_died();
@@ -466,12 +526,14 @@ impl GodModeGuard {
             self.last_health = Some(state.health);
             self.last_armour = cur_armour;
             self.last_state_time = Some(state.time);
+            self.anchor_clock(now, state.time);
             return None;
         }
         if self.is_exempt() {
             self.last_health = Some(state.health);
             self.last_armour = cur_armour;
             self.last_state_time = Some(state.time);
+            self.anchor_clock(now, state.time);
             self.reset();
             return None;
         }
@@ -1569,6 +1631,84 @@ mod tests {
             assert_eq!(g.on_state(base + Duration::from_millis(850), &at_ms(100, client_base + 850), rtt, AnticheatMode::Kick), None);
         }
         assert_eq!(g.on_state(t + Duration::from_secs(6), &at_ms(100, 7_000), rtt, AnticheatMode::Kick), None);
+    }
+
+    #[test]
+    fn inflated_client_clock_cannot_hide_instant_refills() {
+        // Same loop as `catches_combat_auto_heal_loop`, but the client claims a
+        // full second passed between every state so each +50 refill would read
+        // as 50 HP/s. Its clock runs ahead of the server's, so it is ignored.
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(40);
+        let mut g = GodModeGuard::new(t0);
+        let t = t0 + Duration::from_secs(3);
+        let mut clock = 1_000u32;
+        let mut state = |health: i16| {
+            clock += 1_000;
+            PlayerState { health, time: clock, ..PlayerState::default() }
+        };
+        assert_eq!(g.on_state(t, &state(200), rtt, AnticheatMode::Kick), None);
+        let mut outcomes = Vec::new();
+        for i in 0..4u64 {
+            let at = t + Duration::from_millis(i * 600);
+            g.on_impact(at, 50, rtt);
+            outcomes.push(g.on_state(at + Duration::from_millis(100), &state(150), rtt, AnticheatMode::Kick));
+            outcomes.push(g.on_state(at + Duration::from_millis(250), &state(200), rtt, AnticheatMode::Kick));
+        }
+        outcomes.push(g.on_state(t + Duration::from_millis(2500), &state(200), rtt, AnticheatMode::Kick));
+        assert!(outcomes.iter().any(|o| matches!(o, Some(Outcome::Trigger(Report { kind: Detection::AutoHeal, .. })))),
+            "an inflated sender clock hid the refills: {outcomes:?}");
+    }
+
+    #[test]
+    fn client_clock_credit_is_capped_even_within_the_ahead_tolerance() {
+        // The client keeps its clock inside the ahead tolerance by barely moving
+        // it on damage states and jumping it on refill states. The credit per
+        // state is capped, so a +50 refill over 150 ms of arrival gap is judged
+        // over at most 350 ms (~143 HP/s) and still counts as fast.
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(40);
+        let mut g = GodModeGuard::new(t0);
+        let t = t0 + Duration::from_secs(3);
+        let base = 1_000u32;
+        assert_eq!(
+            g.on_state(t, &PlayerState { health: 200, time: base, ..PlayerState::default() }, rtt, AnticheatMode::Kick),
+            None
+        );
+        let mut last = base;
+        let mut outcomes = Vec::new();
+        for i in 0..4u64 {
+            let at = t + Duration::from_millis(i * 600);
+            g.on_impact(at, 50, rtt);
+            last += 1;
+            let hurt = PlayerState { health: 150, time: last, ..PlayerState::default() };
+            outcomes.push(g.on_state(at + Duration::from_millis(100), &hurt, rtt, AnticheatMode::Kick));
+            let served = (i * 600 + 250) as u32;
+            last = (base + served + CLIENT_CLOCK_AHEAD_TOLERANCE_MS as u32).max(last + 1);
+            let healed = PlayerState { health: 200, time: last, ..PlayerState::default() };
+            outcomes.push(g.on_state(at + Duration::from_millis(250), &healed, rtt, AnticheatMode::Kick));
+        }
+        last += 1;
+        let tail = PlayerState { health: 200, time: last, ..PlayerState::default() };
+        outcomes.push(g.on_state(t + Duration::from_millis(2500), &tail, rtt, AnticheatMode::Kick));
+        assert!(outcomes.iter().any(|o| matches!(o, Some(Outcome::Trigger(Report { kind: Detection::AutoHeal, .. })))),
+            "capped client-clock credit still hid the refills: {outcomes:?}");
+    }
+
+    #[test]
+    fn a_sender_clock_that_goes_back_is_ignored_until_the_next_anchor() {
+        let t0 = Instant::now();
+        let mut g = GodModeGuard::new(t0);
+        let t = t0 + Duration::from_secs(3);
+        assert_eq!(g.rate_gap_ms(t, 1_000, None, 0), 0);
+        // Honest jitter: 50 ms arrival gap, 200 ms on the sender's clock.
+        assert_eq!(g.rate_gap_ms(t + Duration::from_millis(250), 1_250, Some(1_050), 50), 200);
+        // Back on the sender's clock: distrusted from now on.
+        assert_eq!(g.rate_gap_ms(t + Duration::from_millis(300), 1_200, Some(1_250), 50), 50);
+        assert_eq!(g.rate_gap_ms(t + Duration::from_millis(350), 1_400, Some(1_200), 50), 50);
+        // A respawn anchors again.
+        g.anchor_clock(t + Duration::from_millis(400), 1_450);
+        assert_eq!(g.rate_gap_ms(t + Duration::from_millis(450), 1_650, Some(1_450), 50), 200);
     }
 
     #[test]
