@@ -10,12 +10,17 @@
 //! A server with no address of its own is listed at the address its
 //! heartbeats come from (a port-forwarded home server); `public` names
 //! another (a tunnel's, such as playit.gg's).
+//!
+//! A server may have an icon: [`Listing::icon`] names it, [`icon`] gets it
+//! to the list and back.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Identity};
+
+pub mod icon;
 
 /// How often a server tells the list it is still up.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
@@ -50,6 +55,11 @@ pub struct Listing {
     pub fingerprint: String,
     /// The protocol it speaks ([`crate::proto::VERSION`]).
     pub version: u32,
+    /// Its icon's SHA-256 (hex, [`icon::hash`]): the list serves it at
+    /// [`icon::url`]. None for no icon, the initials instead. Older lists
+    /// and games don't know it and leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 impl Listing {
@@ -281,6 +291,30 @@ mod tests {
                 assert_eq!(got.players.len(), 256);
             }
         }
+    }
+
+    #[test]
+    fn the_icon_is_optional_both_ways() {
+        // An older list's row, with nothing about an icon, and a newer
+        // field this build doesn't know: both read.
+        let old = r#"{"name":"a","port":1,"max_players":8,"fingerprint":"ab","version":6,"key":"k","join":"a:1","seen":0,"badge":"x"}"#;
+        assert_eq!(
+            serde_json::from_str::<Listed>(old).unwrap().listing.icon,
+            None
+        );
+        // No icon: nothing sent, so an older list sees what it always did.
+        let plain = Listing {
+            name: "a".into(),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("icon"));
+        let h = icon::hash(b"png");
+        let with = Listing {
+            icon: Some(h.clone()),
+            ..plain
+        };
+        let back: Listing = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back.icon, Some(h));
     }
 
     #[test]

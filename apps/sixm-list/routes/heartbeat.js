@@ -5,6 +5,7 @@
 import * as store from "../lib/store.js";
 import { CLOCK_SLACK, KEEP_FOR, fromAddress, listingOf, signedBy } from "../lib/listing.js";
 import { readBoundedBody, readLimits } from "../lib/limits.js";
+import { iconBlocked } from "../lib/icons.js";
 import { REFUSED, current, verdict } from "../lib/moderation.js";
 
 const json = (status, body, extraHeaders = {}) =>
@@ -62,7 +63,8 @@ export async function POST(request) {
   // Blocked by moderation.json: one plain answer whatever the rule, which an
   // old sixm-server already prints as "not listed: the list said 403 ...".
   // `ip` is not stored in the listing: the store keeps it apart as `ownerIp`.
-  if (verdict(current(), entry, ip).block) return json(403, { error: REFUSED });
+  const ruled = verdict(current(), entry, ip);
+  if (ruled.block) return json(403, { error: REFUSED });
   const put = await store.put(p.key, entry, KEEP_FOR, {
     ownerIp: ip,
     maxServers: limits.maxServers,
@@ -79,5 +81,10 @@ export async function POST(request) {
     if (put.reason === "ip") return json(429, { error: `at most ${limits.maxServersPerIp} active servers per IP` });
     return json(503, { error: `server list is at capacity (${limits.maxServers} servers)` });
   }
-  return json(200, { ok: true, join: entry.join, keep_for: KEEP_FOR });
+  // A server whose icon the list hasn't got is asked for it (POST /api/icon).
+  // Older servers never read this, and send no icon to ask about. Nor is one
+  // asked for that moderation.json blocks or a rule hides.
+  const send = entry.icon && !iconBlocked(entry.icon) && ruled.set?.icon !== "" &&
+    !(await store.hasIcon(entry.icon));
+  return json(200, { ok: true, join: entry.join, keep_for: KEEP_FOR, ...(send ? { icon: "send" } : {}) });
 }

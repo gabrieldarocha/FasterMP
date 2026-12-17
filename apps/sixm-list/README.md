@@ -35,6 +35,7 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
 - A server is listed at the address its heartbeats come from, unless it gives
   `--public host[:port]` (a tunnel's address, such as playit.gg's).
 - `GET /api/servers` returns the list (cached 5 s at the edge). The page reads it every 15 s.
+- A server may have an icon (`list.icon` in its `server.toml`): see [Server icons](#server-icons).
 - **Join** opens `sixm://join/<host:port>?fp=<fingerprint>`. With `sixm-server links install`
   done once (Windows, this user only), that runs `sixm-server open <link>`, which checks the link
   strictly and sends `mod sixm join <host:port> <fingerprint>` to the running game. **Copy** puts
@@ -45,10 +46,50 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
 - Limits: one heartbeat per server every 10 s (`HEARTBEAT_MIN_INTERVAL_SECS`), heartbeats timed
   within 5 minutes of the list's clock, a replayed heartbeat is refused; 32 KiB heartbeat body cap
   (`MAX_BODY_BYTES`), per-IP token-bucket rate limits (`HEARTBEAT_RATE_PER_MIN`, `HEARTBEAT_BURST`,
-  `LIST_RATE_PER_MIN`, `LIST_BURST`), at most 20 active servers per IP (`MAX_SERVERS_PER_IP`) and
+  `LIST_RATE_PER_MIN`, `LIST_BURST`; icons `ICON_RATE_PER_MIN`, `ICON_BURST`, 600 a minute and 300 at
+  once by default, so a page of icons comes in one go), at most 20 active servers per IP (`MAX_SERVERS_PER_IP`) and
   2,000 globally (`MAX_SERVERS`); client IP is taken from Vercel's headers or the rightmost
   untrusted `X-Forwarded-For` hop (`TRUSTED_PROXY`); names up to 48 characters, descriptions up to
   300, 8 tags, 256 player names. All text a server sends is shown as text, never as markup.
+
+## Server icons
+
+A host can give a server a picture, to show instead of the initials tile (the list keeps and
+serves it; the site and the F8 browser don't draw it yet): a still PNG, square, at
+most 256×256 and 16 KiB (`ICON_MOST`); 128×128 is what hosts are told to make
+(`docs/hosting/server-toml.md`, "Server icon"), since the F8 page draws it at most 44 px wide. A game hands an icon to the F8 page in a message of its own
+(at most 32 KiB, base64 included), hence the small cap.
+
+- **The heartbeat** names it by its SHA-256 (`icon`, 64 lower-case hex digits, in the signed
+  payload). A value that isn't a hash is dropped; the listing is still taken. When the instance
+  doesn't know that the database has the icon, the answer says `"icon": "send"`.
+- **`POST /api/icon`** (body: the PNG, `Content-Type: image/png`): the server gives it. The list
+  checks it again (`lib/icons.js`, the same rules as `larp_net::list::icon::check`), hashes it, and
+  takes it only if a listed server names that hash, so nobody can keep other pictures here (409
+  otherwise; the server tries again on its next heartbeat). Rate limited per IP like the list.
+- **`GET /api/icon?h=<sha256>`**: the PNG, `Cache-Control: public, max-age=31536000, immutable`
+  (the bytes never change for a hash), `nosniff`, a `sandbox` CSP. 404 for one the list hasn't got
+  (kept a minute at the edge), 400 for anything that isn't a hash.
+- **`/api/servers`** rows carry `icon` (the hash) when the server has one. Clients build the URL
+  from it and check that the bytes they get hash to it.
+- **Storage:** the same Upstash database, one key per icon (`sixm:icon:<hash>`, base64, kept
+  7 days from when it was last given). An instance keeps up to 512 in memory. Giving one is one
+  command; reading one this instance hasn't is one more, and the edge keeps what it served, so
+  most reads never reach the function. An instance trusts the database has an icon for a day,
+  then asks the server for it again, which renews it, so a server listed for weeks keeps it.
+  An icon command that fails pauses icons only (`ICON_PAUSE_MS`, 15 minutes), never the
+  listings' sync; icons also wait out the sync's pause. Meanwhile icons are kept and served from
+  the instance's memory.
+- **Hiding one:** put its hash in `moderation.json`'s `blocked_icons` (see Moderation) and
+  redeploy. Its servers stay listed, without `icon`, so games and the site show their initials;
+  `/api/icon` answers 404 for it and refuses it as an upload. To hide one server's icon instead,
+  whatever its picture, use a rule with `"set": { "icon": "" }`. The list takes and serves an
+  icon only for a server it shows with it: not one a rule blocks or hides the icon of. A deploy empties Vercel's edge, so the edge's
+  copy goes too. A game that fetched it already keeps it until it restarts. Taking the hash out
+  shows the icon again; the host does nothing.
+- **Older servers and games:** an older server sends no `icon` and never reads `"icon"` in the
+  answer. Older games ignore the field. An older list drops it from the listing, as it does any
+  field it doesn't know.
 
 ## Moderation
 
@@ -60,6 +101,7 @@ the site is redeployed, on the next read of the list (no need to wait for heartb
 ```json
 {
   "blocked_ips": ["192.0.2.10", "198.51.100.0/24"],
+  "blocked_icons": ["<icon SHA-256, 64 hex digits>"],
   "rules": [
     { "match": { "key": "<server key, 64 hex digits>" }, "block": true, "note": "why, for maintainers" },
     { "match": { "host": "*.example.net" }, "block": true },
@@ -71,6 +113,8 @@ the site is redeployed, on the next read of the list (no need to wait for heartb
 ```
 
 - `blocked_ips`: IPs or CIDR ranges (v4 or v6). Short for a rule `{ "match": { "ip": ... }, "block": true }`.
+- `blocked_icons`: server icons not to show, by SHA-256 (the hash in `/api/icon?h=...` and in a
+  row's `icon`). Their servers stay listed, with their initials (see Server icons).
 - `match` takes one or more of these, and a rule applies when all of them hold. Each takes one
   value or a list of values (any of them).
   - `ip`: IP or range. Matches the address the heartbeats come from, and the listed address
@@ -91,14 +135,15 @@ the site is redeployed, on the next read of the list (no need to wait for heartb
   find out which rule it hit. It is also hidden at once if it was listed. A sixm-server of any
   version prints this as `not listed: the list said 403 Forbidden: ...` and keeps trying every
   30 s, which the per-IP limits cover.
-- `"set"`: show another `name` (1-48), `description` (0-300, `""` removes it) or `tags` (up to 8).
+- `"set"`: show another `name` (1-48), `description` (0-300, `""` removes it) or `tags` (up to 8),
+  or hide the server's icon (`"icon": ""`, the only value: a rule never gives a server another
+  picture).
   What the host sent is kept; removing the rule shows it again. When several rules match, later
   ones win per field; a block wins over any `set`.
 - `note`: for maintainers, never sent.
 - A wrong entry is skipped and logged (`moderation.json: ... (skipped)`), and the rest still
   apply. A rule with any wrong part (an unknown field, a bad value) is skipped whole, never half
   applied. `npm test` fails while the file has one.
-- Listings have no icon yet. When one is added it belongs in `set` next to the others.
 - Only documentation addresses (192.0.2.x, 198.51.100.x, 203.0.113.x, 2001:db8::/32) in examples,
   tests and pull request text.
 

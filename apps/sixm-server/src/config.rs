@@ -332,6 +332,8 @@ struct ListConfig {
     name: Option<String>,
     description: Option<String>,
     tags: Option<Vec<String>>,
+    /// A PNG file the list shows for the server (`--icon`).
+    icon: Option<String>,
     public: Option<String>,
     /// Listed twice: free roam and story mode.
     story: Option<bool>,
@@ -521,6 +523,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("tags")
     {
         args.tags = v.join(",");
+    }
+    if let Some(v) = l.icon.filter(|f| !f.trim().is_empty())
+        && !flag("icon")
+    {
+        args.icon = Some(v);
     }
     if let Some(v) = l.story
         && !flag("list_story")
@@ -851,6 +858,24 @@ mod tests {
                 .try_get_matches_from(["sixm-server", "--max-wanted", "7"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_icon_comes_from_the_file_unless_a_flag_says() {
+        let c = || toml::from_str::<Config>("[list]\nicon = \"icon.png\"\n").unwrap();
+        let (mut a, m) = parse(&["sixm-server"]);
+        apply(&mut a, &m, c());
+        assert_eq!(a.icon.as_deref(), Some("icon.png"));
+        let (mut a, m) = parse(&["sixm-server", "--icon", "other.png"]);
+        apply(&mut a, &m, c());
+        assert_eq!(a.icon.as_deref(), Some("other.png"));
+        let (mut a, m) = parse(&["sixm-server"]);
+        apply(
+            &mut a,
+            &m,
+            toml::from_str("[list]\nicon = \" \"\n").unwrap(),
+        );
+        assert!(a.icon.is_none(), "blank is no icon");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // Maintainers' moderation of the list (moderation.json): servers that may not
-// list themselves, and listings shown with another name, description or tags.
+// list themselves, listings shown with another name, description or tags, and
+// server icons not shown (their servers get the initials).
 // Heartbeats a rule blocks are refused; the same rules filter /api/servers, so
 // a change takes effect on the next read, not the next heartbeat.
 
@@ -74,7 +75,9 @@ function checkSet(set, where, problems) {
     else if (k === "description" && typeof v === "string" && v.length <= 300) out.description = v.trim();
     else if (k === "tags" && Array.isArray(v) && v.length <= 8 && v.every((t) => typeof t === "string" && t.trim() && t.length <= 20)) {
       out.tags = v.map((t) => t.trim().toLowerCase());
-    } else problems.push(`${where}: set.${k} is not a name (1-48), description (0-300) or tags (up to 8, 1-20 each)`);
+    // Only hiding: a rule never gives a server another server's picture.
+    } else if (k === "icon" && v === "") out.icon = "";
+    else problems.push(`${where}: set.${k} is not a name (1-48), description (0-300), tags (up to 8, 1-20 each) or icon ("" hides it)`);
   }
   return Object.keys(out).length ? out : null;
 }
@@ -87,11 +90,24 @@ function checkSet(set, where, problems) {
 export function compile(raw) {
   const problems = [];
   const rules = [];
+  const icons = new Set();
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { rules, problems: ["the file is not a JSON object"] };
+    return { rules, icons, problems: ["the file is not a JSON object"] };
   }
   for (const k of Object.keys(raw)) {
-    if (!["about", "blocked_ips", "rules"].includes(k)) problems.push(`unknown field "${k}"`);
+    if (!["about", "blocked_ips", "blocked_icons", "rules"].includes(k)) problems.push(`unknown field "${k}"`);
+  }
+  // Icons by SHA-256 (the hash in /api/icon?h=...). Kept apart from the
+  // listings, so taking a hash out shows the icon again with nothing for
+  // the host to do.
+  const hashes = raw.blocked_icons ?? [];
+  if (!Array.isArray(hashes)) problems.push(`"blocked_icons" is not a list`);
+  else {
+    hashes.forEach((h, i) => {
+      const v = typeof h === "string" ? h.trim().toLowerCase() : "";
+      if (HEX64.test(v)) icons.add(v);
+      else problems.push(`blocked_icons[${i}]: not a SHA-256 (64 hex digits)`);
+    });
   }
   const ips = raw.blocked_ips ?? [];
   if (!Array.isArray(ips)) problems.push(`"blocked_ips" is not a list`);
@@ -139,7 +155,7 @@ export function compile(raw) {
       rules.push({ match, block: r.block === true, set: r.block === true ? null : set });
     });
   }
-  return { rules, problems };
+  return { rules, icons, problems };
 }
 
 /** The host in a `join` ("host:port" or "[v6]:port"), or "". */

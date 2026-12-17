@@ -21,6 +21,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `sixm-list/news.js`: The news the F8 browser shows.
 - `sixm-list/lib/`: Listing logic and request limits.
 - `sixm-list/lib/store.js`: Storage backend implementations.
+- `sixm-list/lib/icons.js`, `sixm-list/routes/icon.js`: Server icons: checks, `/api/icon`.
 - `sixm-list/lib/moderation.js`: Checks and applies moderation.json.
 - `sixm-list/moderation.json`: Maintainers' blocked addresses and listing rules.
 - `sixm-list/test/`: Node API and backend tests.
@@ -80,6 +81,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `larp-net/src/lib.rs`: Network exports, shared build and tests.
 - `larp-net/src/client.rs`: Connection tasks, state view and history.
 - `larp-net/src/meet.rs`: Introducer and connection coordination.
+- `larp-net/src/list.rs`, `larp-net/src/list/icon.rs`: The server list: heartbeats, the list, server icons.
 - `larp-net/src/ping.rs`: The F8 browser's ping: a QUIC handshake, closed before any hello.
 - `larp-net/src/proto.rs`: Message schema and datagram codecs.
 - `larp-net/src/server.rs`: Admission, zones, authority and relaying.

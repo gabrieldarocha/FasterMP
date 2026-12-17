@@ -156,8 +156,9 @@ struct Combat {
     health_trace: HealthTrace,
     /// The resources that asked to keep us down (`health.hold`).
     holds: Holds,
-    /// A script's `health.revive` brought us back and set the health.
-    revived: bool,
+    /// The death (by [`Combat::deaths`]) a script's `health.revive` brought
+    /// us back from and set the health for; only that death's respawn keeps it.
+    revived: Option<u32>,
 }
 
 static COMBAT: Mutex<Combat> = Mutex::new(Combat {
@@ -190,7 +191,7 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     ped_kills: PedKillWatcher::new(),
     health_trace: HealthTrace { previous: None, last_logged: None },
     holds: Holds(Vec::new()),
-    revived: false,
+    revived: None,
 });
 
 fn combat() -> std::sync::MutexGuard<'static, Combat> {
@@ -747,9 +748,26 @@ fn capped_health(health: i32, max: Option<i32>) -> Option<i32> {
 
 /// The health to give when the game brought us back itself: its maximum, as
 /// our own respawn and `health.revive` give, where a script may set health.
-/// Not after a script's revive: that script may have set less (a medic's half).
-fn back_health(revived: bool, free_roam: bool, racing: bool, max: Option<i32>) -> Option<i32> {
-    max.filter(|h| *h > 0 && !revived && set_allowed(*h, false, free_roam, racing))
+/// Not after a script's revive from this `death`: that script may have set
+/// less (a medic's half). A marker from an earlier death does not count.
+fn back_health(
+    revived: Option<u32>,
+    death: u32,
+    free_roam: bool,
+    racing: bool,
+    max: Option<i32>,
+) -> Option<i32> {
+    max.filter(|h| *h > 0 && revived != Some(death) && set_allowed(*h, false, free_roam, racing))
+}
+
+/// The log line for the health set after the game's own respawn: what the
+/// setter did and what reads back.
+fn back_line(max: i32, set: Option<()>, got: Option<i32>) -> String {
+    match (set, got) {
+        (None, _) => format!("combat: back, setting health {max} failed"),
+        (Some(()), Some(h)) => format!("combat: back with health {h}/{max}"),
+        (Some(()), None) => format!("combat: back, set health {max} but could not read it back"),
+    }
 }
 
 /// `health.hold(on)` for `owner`: keep us down after a death, or let go.
@@ -821,7 +839,10 @@ pub fn revive(m: &Mod, at: Option<Vector3>) -> bool {
         world::set_health(m, ped, max);
     }
     let back = life_sample(m, ped, game::health(m, ped)) == Some(false);
-    combat().revived = back;
+    let mut c = combat();
+    // Tied to the death the tick knows; one it has not seen yet gets no respawn edge.
+    c.revived = (back && c.dead.is_some()).then_some(c.deaths);
+    drop(c);
     m.log(&format!(
         "combat: script revive at {at}: called {called}, alive {back}"
     ));
@@ -1103,12 +1124,58 @@ fn revive_and_set_refuse_where_they_would_fight_the_game() {
 
 #[test]
 fn the_games_own_respawn_comes_back_full_but_a_scripts_revive_keeps_its_health() {
-    assert_eq!(back_health(false, true, false, Some(170)), Some(170));
-    assert_eq!(back_health(true, true, false, Some(170)), None, "the script set it");
-    assert_eq!(back_health(false, false, false, Some(170)), None, "story: the game's");
-    assert_eq!(back_health(false, true, true, Some(170)), None, "a race puts racers back");
-    assert_eq!(back_health(false, true, false, None), None);
-    assert_eq!(back_health(false, true, false, Some(0)), None);
+    assert_eq!(back_health(None, 2, true, false, Some(170)), Some(170));
+    assert_eq!(
+        back_health(Some(2), 2, true, false, Some(170)),
+        None,
+        "the script set it"
+    );
+    assert_eq!(
+        back_health(None, 2, false, false, Some(170)),
+        None,
+        "story: the game's"
+    );
+    assert_eq!(
+        back_health(None, 2, true, true, Some(170)),
+        None,
+        "a race puts racers back"
+    );
+    assert_eq!(back_health(None, 2, true, false, None), None);
+    assert_eq!(back_health(None, 2, true, false, Some(0)), None);
+}
+
+#[test]
+fn a_revive_marker_from_an_earlier_death_does_not_skip_the_heal() {
+    assert_eq!(
+        back_health(Some(1), 2, true, false, Some(170)),
+        Some(170),
+        "stale: death 1"
+    );
+    assert_eq!(
+        back_health(Some(2), 2, true, false, Some(170)),
+        None,
+        "this death's revive"
+    );
+}
+
+#[test]
+fn the_respawn_heal_logs_what_reads_back() {
+    assert_eq!(
+        back_line(200, Some(()), Some(200)),
+        "combat: back with health 200/200"
+    );
+    assert_eq!(
+        back_line(200, Some(()), Some(150)),
+        "combat: back with health 150/200"
+    );
+    assert_eq!(
+        back_line(200, Some(()), None),
+        "combat: back, set health 200 but could not read it back"
+    );
+    assert_eq!(
+        back_line(200, None, Some(150)),
+        "combat: back, setting health 200 failed"
+    );
 }
 
 #[test]
@@ -1166,7 +1233,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
             killed = Some(killer.map(|(k, _)| k));
             client.died(killer.map(|(k, _)| k), killer.map_or(0, |(_, w)| w));
             c.dead = Some(Instant::now());
-            c.revived = false;
+            c.revived = None;
             c.deaths += 1;
             c.died_at = death_location;
             c.last_hit = None;
@@ -1175,7 +1242,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
         (Some(_), false) => {
             // The game brought us back itself (or a script's revive did).
             c.dead = None;
-            game_back = Some(std::mem::take(&mut c.revived));
+            game_back = Some((c.revived.take(), c.deaths));
             client.respawned();
             m.log("combat: back (the game's own respawn)");
         }
@@ -1206,11 +1273,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     let back = was_dead && c.dead.is_none();
     drop(c);
     // The game's own respawn left the player hurt: full, as after ours.
-    if let Some(revived) = game_back {
+    if let Some((revived, death)) = game_back {
         let (free, racing) = (crate::story::free(m), crate::race::current_lock().is_some());
-        if let Some(max) = back_health(revived, free, racing, world::max_health(m, player)) {
-            world::set_health(m, player, max);
-            m.log(&format!("combat: back with full health {max}"));
+        if let Some(max) = back_health(revived, death, free, racing, world::max_health(m, player)) {
+            let set = world::set_health(m, player, max);
+            m.log(&back_line(max, set, game::health(m, player)));
         }
     }
     if let Some(killer) = killed {

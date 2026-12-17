@@ -5,6 +5,7 @@
 
 import { createPublicKey, verify } from "node:crypto";
 import { clientAddress, readLimits } from "./limits.js";
+import { HASH as ICON_HASH } from "./icons.js";
 
 /** How long a server stays listed after its last heartbeat (s). */
 export const KEEP_FOR = 180;
@@ -56,6 +57,9 @@ export function listingOf(p, from) {
   }
   const host = address || from;
   if (!host) return "no address, and none seen";
+  // An icon is optional, and older servers send none: a hash that isn't
+  // one is dropped, never a reason to refuse the listing.
+  const icon = typeof p.icon === "string" && ICON_HASH.test(p.icon) ? p.icon : undefined;
   const tags = Array.isArray(p.tags) ? p.tags.map((t) => text(t, 20).toLowerCase()).filter(Boolean).slice(0, 8) : [];
   // Older servers can send the whole roster. A newer one may send fewer
   // names and a total. In both cases keep at most 256 names.
@@ -83,6 +87,7 @@ export function listingOf(p, from) {
     max_players,
     fingerprint: p.fingerprint.toLowerCase(),
     version,
+    ...(icon ? { icon } : {}),
     join: host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`,
   };
 }

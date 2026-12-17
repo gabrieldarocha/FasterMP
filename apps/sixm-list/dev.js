@@ -10,12 +10,13 @@ import { fileURLToPath } from "node:url";
 
 import * as fluxer from "./routes/fluxer.js";
 import * as heartbeat from "./routes/heartbeat.js";
+import * as icon from "./routes/icon.js";
 import * as news from "./routes/news.js";
 import * as servers from "./routes/servers.js";
 import { readLimits } from "./lib/limits.js";
 import { kind } from "./lib/store.js";
 
-const routes = { "/api/fluxer": fluxer, "/api/heartbeat": heartbeat, "/api/news": news, "/api/servers": servers };
+const routes = { "/api/fluxer": fluxer, "/api/heartbeat": heartbeat, "/api/icon": icon, "/api/news": news, "/api/servers": servers };
 const POSITIVE_INT = /^\d+$/;
 
 function readStreamBounded(req, maxBytes) {

@@ -184,6 +184,9 @@ struct Args {
     /// Tags, comma-separated (e.g. `fight,eu`).
     #[arg(long, default_value = "")]
     tags: String,
+    /// A PNG the list shows for it: square, 128×128 recommended, at most 256×256 and 16 KiB.
+    #[arg(long)]
+    icon: Option<String>,
     /// Where players reach it, `host[:port]`, when not where its heartbeats come from (a tunnel).
     #[arg(long)]
     public: Option<String>,
@@ -403,6 +406,13 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
     }
     if let Err(e) = public_address(args) { problems.push(e); }
     if let Err(e) = fluxer_options(args) { problems.push(e); }
+    // At start a refused icon is only said, and the server is listed without
+    // one; the check says it as a problem, so it is caught before then.
+    if let Some(file) = args.icon.as_deref()
+        && let Err(e) = read_icon(std::path::Path::new(file))
+    {
+        problems.push(format!("icon {file}: {e}"));
+    }
     problems.extend(resources::check_declarations(std::path::Path::new(&args.resources), args.online));
     problems
 }
@@ -1007,6 +1017,8 @@ struct ToList {
     listing: larp_net::list::Listing,
     /// The story mode entry's key, when the server is listed twice.
     story: Option<Identity>,
+    /// The icon's PNG, for when the list asks for it (`listing.icon` names it).
+    icon: Option<Vec<u8>>,
 }
 
 /// The chat resource's zone for story players.
@@ -1014,14 +1026,14 @@ const STORY_ZONE: u32 = 1;
 
 /// One server as two entries: free roam, and the story players' zone.
 fn split(to: ToList) -> Vec<(ToList, Option<bool>)> {
-    let ToList { identity, listing, story } = to;
-    let Some(key) = story else { return vec![(ToList { identity, listing, story: None }, None)] };
+    let ToList { identity, listing, story, icon } = to;
+    let Some(key) = story else { return vec![(ToList { identity, listing, story: None, icon }, None)] };
     let entry = |identity, suffix: &str, tag: &str| {
         let mut l = listing.clone();
         // The list keeps 48 characters of a name, and 8 tags.
         l.name = format!("{} ({suffix})", l.name.chars().take(48 - suffix.len() - 3).collect::<String>());
         l.tags.insert(0, tag.to_owned());
-        ToList { identity, listing: l, story: None }
+        ToList { identity, listing: l, story: None, icon: icon.clone() }
     };
     vec![(entry(identity, "free roam", "freeroam"), Some(false)), (entry(key, "story mode", "story"), Some(true))]
 }
@@ -1065,6 +1077,98 @@ fn required_tag_survives_the_list_limit() {
     assert!(!tags.iter().any(|t| t == "fluxer-required"));
 }
 
+#[test]
+fn an_icon_is_read_only_when_the_list_would_take_it() {
+    // A 1×1 grey PNG.
+    const DOT: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0,
+        0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 104, 0, 0, 0, 130, 0,
+        129, 119, 205, 114, 182, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let dir = std::env::temp_dir().join(format!("sixm-icon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str, bytes: &[u8]| {
+        let f = dir.join(name);
+        std::fs::write(&f, bytes).unwrap();
+        f
+    };
+    assert_eq!(read_icon(&at("dot.png", DOT)).unwrap(), DOT);
+    assert_eq!(read_icon(&at("a.gif", b"GIF89a")).unwrap_err(), "not a PNG");
+    let mut wide = DOT.to_vec();
+    wide[16..20].copy_from_slice(&2u32.to_be_bytes());
+    assert!(
+        read_icon(&at("wide.png", &wide))
+            .unwrap_err()
+            .contains("square")
+    );
+    let mut big = DOT.to_vec();
+    big.resize(64 * 1024, 0);
+    assert!(
+        read_icon(&at("big.png", &big))
+            .unwrap_err()
+            .contains("at most 16384")
+    );
+    assert!(read_icon(&dir.join("missing.png")).is_err());
+
+    // --check-config says a refused icon; a good one is no problem.
+    let check = |icon: &std::path::Path| {
+        let m = Args::command()
+            .try_get_matches_from([
+                "sixm-server",
+                "--check-config",
+                "--icon",
+                icon.to_str().unwrap(),
+            ])
+            .unwrap();
+        let mut args = Args::from_arg_matches(&m).unwrap();
+        check_config(&mut args, &m, &dir.join("missing.toml"), None)
+            .into_iter()
+            .filter(|p| p.starts_with("icon "))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(check(&dir.join("dot.png")), Vec::<String>::new());
+    let refused = check(&dir.join("wide.png"));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("square"), "{refused:?}");
+
+    // Read at start: named in the listing by its hash, kept for the list;
+    // a refused one is left out and the server is listed all the same.
+    let key = dir.join("sixm-server.key").display().to_string();
+    let dot = dir.join("dot.png").display().to_string();
+    let to = listing_of(&Args::parse_from([
+        "sixm-server",
+        "--key",
+        &key,
+        "--icon",
+        &dot,
+    ]))
+    .unwrap();
+    assert_eq!(
+        to.listing.icon.as_deref(),
+        Some(larp_net::list::icon::hash(DOT).as_str())
+    );
+    assert_eq!(to.icon.as_deref(), Some(DOT));
+    let both = split(ToList {
+        story: Some(Identity::generate().unwrap()),
+        ..to
+    });
+    assert!(
+        both.iter()
+            .all(|(t, _)| t.icon.as_deref() == Some(DOT) && t.listing.icon.is_some())
+    );
+    let gif = dir.join("a.gif").display().to_string();
+    let to = listing_of(&Args::parse_from([
+        "sixm-server",
+        "--key",
+        &key,
+        "--icon",
+        &gif,
+    ]))
+    .unwrap();
+    assert!(to.listing.icon.is_none() && to.icon.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn public_address(args: &Args) -> Result<(Option<String>, u16), String> {
     Ok(match &args.public {
         None => (None, 0),
@@ -1089,6 +1193,18 @@ fn listing_of(args: &Args) -> Result<ToList, String> {
     } else {
         None
     };
+    let icon = args
+        .icon
+        .as_deref()
+        .filter(|f| !f.trim().is_empty())
+        .and_then(|file| match read_icon(std::path::Path::new(file)) {
+            Ok(png) => Some(png),
+            Err(why) => {
+                // Listed all the same, with the initials.
+                println!("{} icon {file}: {why}; listed without an icon", stamp());
+                None
+            }
+        });
     Ok(ToList {
         story,
         identity,
@@ -1100,9 +1216,33 @@ fn listing_of(args: &Args) -> Result<ToList, String> {
             port,
             max_players: args.max_players as u32,
             version: larp_net::proto::VERSION,
+            icon: icon.as_deref().map(larp_net::list::icon::hash),
             ..Default::default()
         },
+        icon,
     })
+}
+
+/// The icon at `file`, if the list would take it ([`larp_net::list::icon::check`]).
+fn read_icon(file: &std::path::Path) -> Result<Vec<u8>, String> {
+    // Read no more than an icon can be, plus one byte to tell it is more.
+    use std::io::Read;
+    let mut png = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| {
+            f.take(larp_net::list::icon::MOST as u64 + 1)
+                .read_to_end(&mut png)
+        })
+        .map_err(|e| e.to_string())?;
+    if png.len() > larp_net::list::icon::MOST {
+        return Err(format!(
+            "over {} bytes, and an icon is at most {} (16 KiB)",
+            larp_net::list::icon::MOST,
+            larp_net::list::icon::MOST
+        ));
+    }
+    larp_net::list::icon::check(&png)?;
+    Ok(png)
 }
 
 fn serve(
@@ -1224,6 +1364,8 @@ fn serve(
         // off the server's threads).
         let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_EVERY);
         let mut last_beat: Option<tokio::time::Instant> = None;
+        // The last thing said about the icon.
+        let mut icon_said: Option<String> = None;
         let mut weather_beat = tokio::time::interval(Duration::from_secs(15));
         let mut console = true;
         // Typed lines, read on a thread of their own (stdin blocks).
@@ -1320,10 +1462,33 @@ fn serve(
                             listing.port = port;
                         }
                         let (s, t) = (site.clone(), to.clone());
-                        let said = tokio::task::spawn_blocking(move || larp_net::list::heartbeat(&s, &t.identity, &listing))
-                            .await
-                            .map_err(|e| e.to_string())
-                            .and_then(|r| r.map_err(|e| e.to_string()));
+                        let said = tokio::task::spawn_blocking(move || {
+                            let body = larp_net::list::heartbeat(&s, &t.identity, &listing)?;
+                            // The list hasn't the icon's bytes yet: they go now.
+                            // Refused, it asks again on the next heartbeat.
+                            let icon = match &t.icon {
+                                Some(png) if larp_net::list::icon::asked(&body) => Some(larp_net::list::icon::send(&s, png).map_err(|e| e.to_string())),
+                                _ => None,
+                            };
+                            Ok::<_, larp_net::Error>((body, icon))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                        let said = said.map(|(body, icon)| {
+                            // Said when it changes, as the listing is.
+                            let now = icon.map(|r| match r {
+                                Ok(()) => "icon: sent to the list".to_owned(),
+                                Err(e) => format!("icon: not taken yet ({e}); tried again on the next heartbeat"),
+                            });
+                            if let Some(now) = now
+                                && icon_said.as_deref() != Some(now.as_str())
+                            {
+                                println!("{} {now}", stamp());
+                                icon_said = Some(now);
+                            }
+                            body
+                        });
                         // Said when it changes: listed, or why not.
                         let now = match said {
                             Ok(body) => {

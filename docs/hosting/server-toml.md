@@ -97,9 +97,48 @@ UTF-16 units.
 | `list.site` | string | built-in public list | List site URL for a listed start; blank uses the built-in list. | `"https://example.com"` |
 | `list.name` | string | `"a sixm server"` | Nonempty listing title, cut to 48. | `"example.com"` |
 | `list.description` | string | `""` | Optional text, cut to 300. | `"Free roam"` |
+| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, that the list keeps for the server, to show instead of its initials. Nothing draws it yet: see [Server icon](#server-icon). Square, 128×128 recommended, at most 256×256 pixels and 16 KiB. Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
 | `list.tags` | string array | `[]` | Commas split tags too. The list lowercases and keeps up to eight nonempty tags of up to 20 each. Allow room for automatic mode and first-join tags. | `["casual", "au"]` |
 | `list.public` | string | unset; list uses heartbeat source | External host with optional port. Host: 1–253 ASCII letters, digits, dots, hyphens or colons. Listed port 1–65535; omitted or 0 uses listening port. Blank means unset. | `"example.com:30120"` |
 | `list.story` | boolean | false | true/false: separate listings and counts for free roam and story (zone 1). This changes the listing, not the chat resource's zone logic. | `true` |
+
+### Server icon
+
+`list.icon` gives the server a picture, to show on the list and in the F8
+browser in place of the tile with its initials.
+
+**Not shown yet.** For now the server sends the icon and the list keeps and
+serves it (`/api/icon`), but neither the list site nor the F8 browser draws
+it: players still see the initials. Setting it now does no harm, and the
+icon appears once they do.
+
+**Make it 128×128 pixels.** The F8 browser's server tiles are at most 44 pixels
+wide, in a square with rounded corners (32 pixels in the list rows). 128
+pixels stays sharp on large and high-DPI screens, where the page is scaled
+up. 64×64 is the least that looks right.
+
+| | |
+| --- | --- |
+| Format | PNG, still (no animated PNG) |
+| Shape | square: the same width and height |
+| Size | **128×128** recommended; from 1×1 up to 256×256 is taken |
+| File | at most **16 KiB** (16,384 bytes) |
+| Background | fill the whole square: transparent parts show the page behind |
+| Corners | keep text and logos away from the edges: the corners are rounded off |
+
+A logo with a few flat colours at 128×128 is usually 2–10 KiB. A photo or a
+gradient often isn't. To get under 16 KiB, export an 8-bit (palette, up to
+256 colours) PNG, or run it through a PNG optimiser such as pngquant or
+oxipng. Larger pictures are not shrunk for you: a file over 256×256 or
+16 KiB, or one that isn't square, is refused at start. The log says why,
+for example `icon icon.png: 300×200, and an icon is square; listed without
+an icon`, and the server is listed with its initials.
+
+The server sends only the icon's hash with its heartbeat. When the list hasn't got the
+picture yet, it asks, and the server sends it once (`icon: sent to the list`
+in the log). Change the file and restart to change the icon. Maintainers can
+hide an icon on the public list, in which case the server shows its initials
+again. Older lists and games show the initials and ignore the setting.
 
 `--list` alone overrides file visibility with everyone. An explicit `--who`
 other than everyone turns listing off. A file setting for `list.site` isn't
