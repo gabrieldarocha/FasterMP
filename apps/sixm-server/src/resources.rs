@@ -43,6 +43,8 @@
 //!   there, as a race's track wants;
 //! - `world.get()`, `world.set_time("21:30")`, `world.set_minute_ms(ms)`,
 //!   `world.set_weather(name, instant)`: the time and weather, for everyone;
+//! - `station.set(name, url, volume)`, `station.clear()`, `station.get()`:
+//!   the server's own radio station (`crate::station`);
 //! - `commands()`: every resource's commands (`{name, help, restricted,
 //!   resource, usage, details}`), for suggestions and `/help <command>`;
 //! - `execute(line)`: runs a command as the console;
@@ -1569,6 +1571,29 @@ impl Host {
         let fleet = instance.clone();
         // The same token holds the start zone this resource chose, if it did.
         let holder = instance.clone();
+        // And the server's radio station it put on the air: it goes off when
+        // this resource stops.
+        {
+            let (sh, station_holder) = (self.handle.clone(), instance.clone());
+            vm.function("station", "set", move |_, (name, url, volume): (String, String, Option<f64>)| {
+                Ok(match crate::station::Config::new(&name, &url, volume) {
+                    Ok(config) => {
+                        crate::station::set(&sh, &station_holder, config);
+                        (true, None)
+                    }
+                    Err(why) => (false, Some(why)),
+                })
+            })?;
+            let (sh, station_holder) = (self.handle.clone(), instance.clone());
+            vm.function("station", "clear", move |_, ()| Ok(crate::station::clear(&sh, &station_holder)))?;
+            vm.function("station", "get", move |lua, ()| match crate::station::get() {
+                Some((c, status)) => sixm_script::to_lua(lua, &serde_json::json!({
+                    "name": c.name, "url": c.url, "volume": c.volume,
+                    "state": status.state, "error": status.error, "listeners": status.listeners,
+                })),
+                None => Ok(Value::Nil),
+            })?;
+        }
         // And any god mode anticheat exemptions held by this resource.
         let anticheat_holder = instance.clone();
         vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {

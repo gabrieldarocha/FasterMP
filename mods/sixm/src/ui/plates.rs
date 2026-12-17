@@ -1,5 +1,5 @@
 //! Other players' nameplates, in the browser's look: a soft dark card with
-//! the pink bar down its left, the name, and the player's number in a pink
+//! the lime bar down its left, the name, and the player's number in a lime
 //! badge. An admin's tag, where the server gives one, goes before the name
 //! in its colour. Farther plates are smaller and fainter, and never cover a
 //! nearer one. A script's text in the world (`label.set`) is a plate too,
@@ -24,8 +24,8 @@ use sixm_egui::egui::{
     vec2,
 };
 
-/// The cards keep SixM's pink: they are not a menu.
-const PINK: Color32 = Color32::from_rgb(255, 105, 180);
+/// FasterMP's lime, as the menus have it.
+const LIME: Color32 = Color32::from_rgb(192, 250, 84);
 
 /// A nameplate to draw this frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,7 +65,7 @@ pub struct Tag {
 pub enum Voice {
     #[default]
     Quiet,
-    /// Talking: the card's edge goes pink, with a wave beside the name.
+    /// Talking: the card's edge goes lime, with a wave beside the name.
     Talking,
     /// Muted by this player: a struck-through microphone beside the name.
     Muted,
@@ -340,7 +340,7 @@ fn shapes(
             card,
             6.0 * s,
             match look.voice {
-                Voice::Talking => Stroke::new(1.0, PINK),
+                Voice::Talking => Stroke::new(1.0, LIME),
                 _ => Stroke::new(1.0, Color32::from_white_alpha(28)),
             },
             egui::StrokeKind::Inside,
@@ -351,7 +351,7 @@ fn shapes(
         card.min + vec2(0.0, 5.0 * s),
         vec2(3.0 * s, card.height() - 10.0 * s),
     );
-    out.push(RectShape::filled(bar, 1.5 * s, PINK).into());
+    out.push(RectShape::filled(bar, 1.5 * s, LIME).into());
     let mut line = |at: egui::Pos2, anchor: egui::Align2, words: String, font: FontId, colour| {
         let galley = text(words, font, colour);
         let rect = anchor.anchor_size(at, galley.size());
@@ -409,7 +409,7 @@ fn shapes(
             ] {
                 out.push(Shape::line_segment(
                     [at(x, top), at(x, 24.0 - top)],
-                    pen(PINK),
+                    pen(LIME),
                 ));
             }
         }
@@ -449,13 +449,13 @@ fn shapes(
         egui::pos2(card.right() - 4.0 * s - badge_width, card.top() + 4.0 * s),
         egui::pos2(card.right() - 4.0 * s, card.bottom() - 4.0 * s),
     );
-    out.push(RectShape::filled(badge, 4.0 * s, PINK.gamma_multiply(0.22)).into());
+    out.push(RectShape::filled(badge, 4.0 * s, LIME.gamma_multiply(0.22)).into());
     out.push(line(
         badge.center(),
         egui::Align2::CENTER_CENTER,
         look.badge(),
         FontId::proportional(BADGE * s),
-        PINK,
+        LIME,
     ));
     out
 }
@@ -972,6 +972,13 @@ mod tests {
         mesh
     }
 
+    /// The accent: green well above red and blue, unlike the white text,
+    /// the orange of a hurt bar or the blue of armour.
+    fn limeish(c: Color32) -> bool {
+        let [r, g, b] = [c.r(), c.g(), c.b()].map(i32::from);
+        g > 120 && g > r + 20 && g > b + 60
+    }
+
     fn texel(image: &ColorImage, x: usize, y: usize) -> Color32 {
         image.pixels()[y * image.resolution()[0] + x]
     }
@@ -1095,9 +1102,9 @@ mod tests {
         // The corners are clear, rounded away.
         assert_eq!(at(1.0, 1.0).a(), 0);
         assert_eq!(texel(&image, w - 2, 1).a(), 0);
-        // The pink bar down the left.
+        // The lime bar down the left.
         let bar = at(ROOM as f32 + 1.5, h as f32 / 2.0);
-        assert!(bar.r() > 150 && bar.r() > bar.g() + 60, "pink: {bar:?}");
+        assert!(limeish(bar), "lime: {bar:?}");
         // The dark card, all but see-through.
         let card = at(w as f32 * 0.55, ROOM as f32 + 3.0);
         assert!(
@@ -1111,13 +1118,13 @@ mod tests {
             .filter(|c| c.g() > 150)
             .count();
         assert!(light > 3, "letters: {light}");
-        // The badge's number, pink, toward the right.
-        let pink = (w * 3 / 4..w)
+        // The badge's number, lime, toward the right.
+        let lime = (w * 3 / 4..w)
             .flat_map(|x| (0..h).map(move |y| (x, y)))
             .map(|(x, y)| texel(&image, x, y))
-            .filter(|c| c.r() > 150 && c.g() < 120)
+            .filter(|&c| limeish(c))
             .count();
-        assert!(pink > 3, "badge: {pink}");
+        assert!(lime > 3, "badge: {lime}");
     }
 
     #[test]
@@ -1413,18 +1420,17 @@ mod tests {
         // Room for the icon.
         assert!(talking_image.resolution()[0] > quiet_image.resolution()[0]);
         assert_eq!(talking_image.resolution(), muted_image.resolution());
-        // Talking: the top edge is pink, and the wave too.
+        // Talking: the top edge is lime, and the wave too.
         let [w, h] = talking_image.resolution();
-        let pinkish = |c: Color32| c.r() > 120 && c.r() > c.g() + 50;
         let top = (w / 3..w * 2 / 3)
-            .filter(|&x| pinkish(texel(&talking_image, x, ROOM)))
+            .filter(|&x| limeish(texel(&talking_image, x, ROOM)))
             .count();
-        assert!(top > w / 6, "pink edge: {top}");
+        assert!(top > w / 6, "lime edge: {top}");
         let quiet_top = (w / 3..w * 2 / 3)
-            .filter(|&x| pinkish(texel(&quiet_image, x, ROOM)))
+            .filter(|&x| limeish(texel(&quiet_image, x, ROOM)))
             .count();
         assert_eq!(quiet_top, 0);
-        // Muted: a grey icon, nothing pink but the bar and badge.
+        // Muted: a grey icon, nothing lime but the bar and badge.
         let greys = |image: &ColorImage| {
             let [w, h] = image.resolution();
             (0..w)
@@ -1474,23 +1480,23 @@ mod tests {
     }
 
     #[test]
-    fn a_label_has_no_badge_pink_in_its_picture() {
+    fn a_label_has_no_badge_lime_in_its_picture() {
         let mut pictures = Pictures::default();
         let text = label(0.3, 0.5, "Door", 1.0);
         let name = plate(0.7, 0.5, "Door", 7, 1.0);
         let (_, textures) = drawn(&mut pictures, &[text.clone(), name.clone()], 1.0);
-        // The badge's pink letters sit at the right end of a name plate.
-        let pink = |p: &Plate| {
+        // The badge's lime letters sit at the right end of a name plate.
+        let lime = |p: &Plate| {
             let image = &textures.set[&pictures.kept[&Look::of(p)].texture];
             let [w, h] = image.resolution();
             (w * 3 / 4..w)
                 .flat_map(|x| (0..h).map(move |y| (x, y)))
                 .map(|(x, y)| texel(image, x, y))
-                .filter(|c| c.r() > 150 && c.g() < 120)
+                .filter(|&c| limeish(c))
                 .count()
         };
-        assert!(pink(&name) > 3, "the control has its badge");
-        assert_eq!(pink(&text), 0);
+        assert!(lime(&name) > 3, "the control has its badge");
+        assert_eq!(lime(&text), 0);
     }
 
     #[test]

@@ -1,0 +1,9 @@
+# The server's own radio station: players tune a car to it (F3, or /radio in
+# a car) and everyone in and around that car hears it. Off until you turn it
+# on: put your station in config.luau, then change the line below to
+# autostart = true (or type `start radio` in the server window).
+description = "The server's own radio station, in players' cars"
+version = "1.0"
+autostart = false
+server_scripts = ["config.luau", "server.luau"]
+client_scripts = ["client.luau"]

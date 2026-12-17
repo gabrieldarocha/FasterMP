@@ -243,7 +243,8 @@ Object.defineProperty(window,'SixMRebinds',{value:Object.freeze({
     if(model&&!root.hidden)return;
     model=data;draft=data.rows.map(r=>({...r}));pending=false;epoch++;
     voiceSaved=data.voice?.current||null;
-    if(voiceSaved){fill('voiceMic',50,400,data.voice.defaults.mic);fill('voiceOutput',0,200,data.voice.defaults.output);loadVoice(voiceSaved);}
+    // The levels the game allows; the numbers after ?? are for a game that doesn't say.
+    if(voiceSaved){const l=data.voice.levels;fill('voiceMic',l?.mic?.[0]??50,l?.mic?.[1]??150,data.voice.defaults.mic);fill('voiceOutput',l?.output?.[0]??0,l?.output?.[1]??150,data.voice.defaults.output);loadVoice(voiceSaved);}
     showTalk();draw();body.scrollTop=0;selectSection(voiceSaved&&!data.controlsFirst?'voice':'controls');
     $(section==='voice'?'voiceTab':'controlsTab').focus();
   },

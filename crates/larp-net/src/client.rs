@@ -164,6 +164,8 @@ pub struct View {
     /// Voice frames heard and not yet taken ([`Client::take_voice`]), oldest
     /// first: who, their count, the codec's bytes, when it came.
     pub voice: std::collections::VecDeque<(u32, u32, std::sync::Arc<[u8]>, Instant)>,
+    /// Frames of the server's radio station not yet taken: count, Opus packet, when it came.
+    pub station_audio: std::collections::VecDeque<(u32, std::sync::Arc<[u8]>, Instant)>,
     /// Last twelve accepted packets (at most 13,200 payload bytes per
     /// active body). View snapshots share each queue until the next arrival.
     pub pose_windows: HashMap<(bool,u32), std::sync::Arc<std::collections::VecDeque<(u32,std::sync::Arc<[u8]>,Instant)>>>,
@@ -256,6 +258,13 @@ impl View {
         self.player_rtt.remove(&id);
         self.rtts.remove(&id);
         self.voice.retain(|frame| frame.0 != id);
+    }
+
+    /// A frame of the server's station: kept for the game to take, at most a
+    /// second and a half of them.
+    fn heard_station(&mut self, seq: u32, opus: &[u8]) {
+        self.station_audio.push_back((seq, opus.into(), Instant::now()));
+        while self.station_audio.len() > 75 { self.station_audio.pop_front(); }
     }
 
     fn heard_voice(&mut self, id: u32, seq: u32, frame: &[u8]) {
@@ -498,6 +507,11 @@ pub fn resolve(addr: &str) -> Result<SocketAddr, Error> {
 /// Whether the next connection asks for items in the hand (`mod sixm held`).
 pub static OFFER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the next connection takes the server's own radio station
+/// ([`crate::world::STATION_AUDIO`]). A player who turned server radio off
+/// clears it: the server then sends them neither the station's name nor its audio.
+pub static OFFER_STATION_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Client {
     /// Starts connecting to `addr` as `name` with `identity`; returns at
     /// once (see [`Client::view`] and [`Client::events`]).
@@ -529,7 +543,12 @@ impl Client {
 
     fn connect_listed_with(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, downloads: Option<Arc<crate::streams::Downloads>>) -> Result<Client, Error> {
         let share = share && fingerprint.is_some_and(|f| !f.trim().is_empty());
-        let things = OFFER_HELD.load(std::sync::atomic::Ordering::Relaxed);
+        let held = OFFER_HELD.load(std::sync::atomic::Ordering::Relaxed);
+        let withheld = if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) {
+            0
+        } else {
+            crate::world::STATION_AUDIO
+        };
         Self::connect_by(
             addr,
             name,
@@ -539,9 +558,9 @@ impl Client {
                 outfits: Some(true),
                 street: true,
                 build,
-                things,
+                things: held,
                 share,
-                mod_v1: crate::world::offer(),
+                mod_v1: crate::world::offer_without(withheld),
             },
             Ways::usual(),
             downloads,
@@ -661,7 +680,7 @@ impl Client {
         )
     }
 
-    /// A bot always asks for held items; the server decides. It plays no voice.
+    /// A bot always asks for held items; the server decides. It plays no voice and no radio.
     pub fn connect_bot(addr:&str,name:&str,identity:Identity)->Result<Client,Error> {
         Self::connect_by(
             addr,
@@ -675,7 +694,9 @@ impl Client {
                 things: true,
                 share: false,
                 mod_v1: crate::world::offer_without(
-                    crate::world::CAR_LOOKS | crate::world::COMPACT_VOICE,
+                    crate::world::CAR_LOOKS
+                        | crate::world::COMPACT_VOICE
+                        | crate::world::STATION_AUDIO,
                 ),
             },
             Ways::usual(),
@@ -791,6 +812,12 @@ impl Client {
     /// The voice frames that came since the last call.
     pub fn take_voice(&self) -> Vec<(u32, u32, std::sync::Arc<[u8]>, Instant)> {
         lock(&self.view).voice.drain(..).collect()
+    }
+
+    /// The server's radio station frames that came since the last call: count,
+    /// Opus packet (48 kHz mono, 20 ms), when it came.
+    pub fn take_station_audio(&self) -> Vec<(u32, std::sync::Arc<[u8]>, Instant)> {
+        lock(&self.view).station_audio.drain(..).collect()
     }
 
     /// Our ped's body pose, counted by `seq`.
@@ -1492,6 +1519,11 @@ async fn run(
                 Ok(bytes) if crate::proto::decode_radio(&bytes).is_some() => {
                     if let Some((target, seq, radio)) = crate::proto::decode_radio(&bytes) {
                         lock(&view).heard_radio(target, seq, radio, crate::proto::radio_owner(&bytes));
+                    }
+                }
+                Ok(bytes) if crate::proto::decode_station_audio(&bytes).is_some() => {
+                    if let Some((seq, opus)) = crate::proto::decode_station_audio(&bytes) {
+                        lock(&view).heard_station(seq, opus);
                     }
                 }
                 Ok(bytes) if bytes.starts_with(b"TH1:") => {

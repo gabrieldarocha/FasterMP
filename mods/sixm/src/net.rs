@@ -1261,6 +1261,7 @@ pub fn tick(m: &Mod) {
                 crate::vehicle_looks::reset_session();
                 crate::scene::reset();
                 crate::radio::reset();
+                crate::server_radio::reset();
                 crate::voice::set_radio_armed(false);
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
@@ -1314,6 +1315,15 @@ pub fn tick(m: &Mod) {
             }
             if matches!(e, Event::Disconnected(_) | Event::Refused(_)) {
                 crate::voice::set_radio_armed(false);
+                crate::server_radio::reset();
+            }
+            // The server's own radio station: its name, or null when it went off the air.
+            if let Event::Script { name, args } = &e
+                && name == larp_net::station::STATION_EVENT
+            {
+                let station = args.first().and_then(|v| v.as_str()).map(|n| n.chars().take(48).collect::<String>());
+                m.log(&format!("server radio: {}", station.as_deref().unwrap_or("off the air")));
+                crate::server_radio::set_station(station);
             }
             if let Event::Script { name, args } = &e
                 && name == "sixm:flightreq"
@@ -1620,6 +1630,7 @@ pub fn tick(m: &Mod) {
         }
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
+        crate::timed(m, "net/server_radio", || crate::server_radio::tick(m, client, &view));
         n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));

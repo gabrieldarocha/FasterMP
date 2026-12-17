@@ -66,7 +66,7 @@ fn the_map_shows_who_is_near_turned_with_the_player_and_takes_nothing() {
         end
         nui_ready = true
         function IsNuiReady() return nui_ready end
-        function SendNUIMessage(m) if string.sub(m.type, 1, 13) == "sixm-voicemap" then table.insert(messages, m) end; return true end
+        function SendNUIMessage(m) table.insert(messages, m); return true end
         function SetNuiFocus() error("the map takes no focus") end
         input = {action_pressed=function(id) return id == "voicemap" and pressed end}
         input.action_key = function(id) return if id == "voicemap" then "F11" else nil end
@@ -136,7 +136,7 @@ fn someone_straight_above_is_inside_only_within_the_full_distance() {
             return p
         end
         function IsNuiReady() return true end
-        function SendNUIMessage(m) if string.sub(m.type, 1, 13) == "sixm-voicemap" then table.insert(messages, m) end; return true end
+        function SendNUIMessage(m) table.insert(messages, m); return true end
         input = {action_pressed=function(id) return id == "voicemap" and pressed end}
         input.action_key = function() return "F11" end
         voice = {talking=function() return false end}
@@ -181,7 +181,7 @@ fn the_map_sends_again_only_what_would_draw_differently() {
             return p
         end
         function IsNuiReady() return true end
-        function SendNUIMessage(m) if string.sub(m.type, 1, 13) == "sixm-voicemap" then table.insert(messages, m) end; return true end
+        function SendNUIMessage(m) table.insert(messages, m); return true end
         input = {action_pressed=function(id) return id == "voicemap" and pressed end}
         input.action_key = function() return "F11" end
         voice = {talking=function() return false end}
@@ -242,7 +242,7 @@ fn the_count_inside_is_everyone_not_only_the_rows_that_fit() {
             return p
         end
         function IsNuiReady() return true end
-        function SendNUIMessage(m) if string.sub(m.type, 1, 13) == "sixm-voicemap" then table.insert(messages, m) end; return true end
+        function SendNUIMessage(m) table.insert(messages, m); return true end
         input = {action_pressed=function(id) return id == "voicemap" and pressed end}
         input.action_key = function() return "F11" end
         voice = {talking=function() return false end}

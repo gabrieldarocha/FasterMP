@@ -26,8 +26,13 @@ pub const EMPTY_WORLD: u32 = 1024;
 /// only to a connection that offered this bit, and the bit is offered only by a game that has
 /// somewhere to keep them.
 pub const STREAM_FILES: u32 = 2048;
+/// A game that plays the server's own radio station: the server sends it the
+/// station's audio ([`crate::proto::encode_station_audio`]) while it is in or
+/// near a car tuned to it, and tells it the station's name (`sixm:station`). A
+/// player who turned server radio off withholds it, and gets neither.
+pub const STATION_AUDIO: u32 = 4096;
 /// Extended wanted/police AI controls, arrest interception, and ped-kill events.
-pub const WANTED: u32 = 4096;
+pub const WANTED: u32 = 8192;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -38,9 +43,10 @@ const ENABLED: u32 = SHOVE
     | RADIO_VOICE
     | EMPTY_WORLD
     | STREAM_FILES
+    | STATION_AUDIO
     | WANTED; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 12] = [
+const FEATURES: [u32; 13] = [
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -52,6 +58,7 @@ const FEATURES: [u32; 12] = [
     RADIO_VOICE,
     EMPTY_WORLD,
     STREAM_FILES,
+    STATION_AUDIO,
     WANTED,
 ];
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
@@ -150,6 +157,7 @@ mod tests {
                     | RADIO_VOICE
                     | EMPTY_WORLD
                     | STREAM_FILES
+                    | STATION_AUDIO
                     | WANTED
             )
         );
@@ -197,6 +205,7 @@ mod tests {
                     | RADIO_VOICE
                     | EMPTY_WORLD
                     | STREAM_FILES
+                    | STATION_AUDIO
                     | WANTED
             )
         );
@@ -244,6 +253,18 @@ mod tests {
         assert_eq!(STREAM_FILES.count_ones(), 1);
     }
     #[test]
+    fn station_audio_needs_both_sides() {
+        // A player who turned server radio off withholds it; the server then never answers with it.
+        let without = offer_without(STATION_AUDIO).unwrap();
+        assert_eq!(without & STATION_AUDIO, 0);
+        assert_eq!(accepted(Some(without)).unwrap() & STATION_AUDIO, 0);
+        // An old game offers no such bit; an old server answers without it.
+        assert_eq!(accepted(Some(COMPACT_POSE)).unwrap() & STATION_AUDIO, 0);
+        assert_eq!(negotiate(COMPACT_POSE | COMPACT_STATE, offer()).unwrap() & STATION_AUDIO, 0);
+        assert_eq!(accepted(offer()).unwrap() & STATION_AUDIO, STATION_AUDIO);
+        assert_eq!(accepted(Some(STATION_AUDIO)), Some(STATION_AUDIO), "a bit of its own: it does not ride on another");
+    }
+    #[test]
     fn wanted_needs_both_sides() {
         let b193 = SHOVE
             | COMPACT_POSE
@@ -253,7 +274,7 @@ mod tests {
             | LARGE_LOOKS
             | COMPACT_VOICE
             | RADIO_VOICE;
-        let b194 = b193 | EMPTY_WORLD | STREAM_FILES;
+        let b194 = b193 | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO;
         assert_eq!(accepted(Some(b193)), Some(b193));
         assert_eq!(accepted(Some(b194)), Some(b194));
         assert_eq!(negotiate(b193, offer()).unwrap() & WANTED, 0);

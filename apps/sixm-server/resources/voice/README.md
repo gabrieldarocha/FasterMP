@@ -28,13 +28,6 @@ show who is talking. An existing
 server gets it only once this whole folder is copied over the old one: `init`
 leaves files that are already there.
 
-Whoever a player hears talking is listed in the top right corner, newest on
-top, with how far they are: at most six, the rest waiting their turn ("+N
-talking"), each coming in on top when a place frees up. Someone who stops stays
-dimmed for a moment and goes. It is on by default; /voicelist turns it off or on
-for the session. It never shows the player themselves, nor anyone they muted,
-and it needs SixM's browser UI too.
-
 Players mute someone with the microphone next to their name in the player list
 (needs the `roster` resource), or with `voice mute <id>` in F9. It is theirs
 alone: the one muted is not told, and it ends with the session.

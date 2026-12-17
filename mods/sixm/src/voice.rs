@@ -24,8 +24,8 @@ const HOLD: Duration = Duration::from_millis(140);
 const MAX_SPEAKERS: usize = 8;
 const OFF_FILE: &str = "voice-off.txt";
 const PREF_FILE: &str = "voice-settings.json";
-const DEFAULT_MIC: u16 = 250;
-const DEFAULT_OUTPUT: u16 = 150;
+const DEFAULT_MIC: u16 = 100;
+const DEFAULT_OUTPUT: u16 = 100;
 static NOISE_SUPPRESSION: AtomicBool = AtomicBool::new(true);
 static MIC_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_MIC as u32);
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_OUTPUT as u32);
@@ -45,10 +45,10 @@ impl Default for Preferences {
     fn default() -> Self { Self { enabled: true, hot_mic:false, noise_suppression: true, mic: DEFAULT_MIC, output: DEFAULT_OUTPUT } }
 }
 
-/// The microphone's level (percent) can be set from 50 to 400.
-pub const MIC_LEVELS: std::ops::RangeInclusive<u16> = 50..=400;
-/// The headphones' level (percent) can be set from 0 to 200.
-pub const OUTPUT_LEVELS: std::ops::RangeInclusive<u16> = 0..=200;
+/// The microphone's level (percent) can be set from 50 to 150.
+pub const MIC_LEVELS: std::ops::RangeInclusive<u16> = 50..=150;
+/// The headphones' level (percent) can be set from 0 to 150.
+pub const OUTPUT_LEVELS: std::ops::RangeInclusive<u16> = 0..=150;
 /// Both levels go in steps of this many percent.
 pub const LEVEL_STEP: u16 = 25;
 
@@ -93,9 +93,25 @@ fn decode(v: &serde_json::Value) -> Option<Preferences> {
     valid(p).then_some(p)
 }
 
+/// Settings read from this PC's file. A level saved before the limits were
+/// lowered (up to 400% and 200%) is brought into them, not refused: a refused
+/// file starts voice off.
+fn decode_saved(v: &serde_json::Value) -> Option<Preferences> {
+    let mut v = v.clone();
+    for (key, levels) in [("mic", MIC_LEVELS), ("output", OUTPUT_LEVELS)] {
+        if let Some(n) = v[key].as_u64() {
+            let n = n.clamp(u64::from(*levels.start()), u64::from(*levels.end()));
+            v[key] = (n - n % u64::from(LEVEL_STEP)).into();
+        }
+    }
+    decode(&v)
+}
+
 pub fn settings_model() -> serde_json::Value {
     if !crate::resources::voice_running() { return serde_json::Value::Null; }
-    serde_json::json!({"current":encode(preferences()),"defaults":encode(Preferences::default())})
+    let levels = |r: std::ops::RangeInclusive<u16>| [*r.start(), *r.end()];
+    serde_json::json!({"current":encode(preferences()),"defaults":encode(Preferences::default()),
+        "levels":{"mic":levels(MIC_LEVELS),"output":levels(OUTPUT_LEVELS)}})
 }
 
 pub fn save_settings(m: &Mod, body: &serde_json::Value) -> Result<(), String> {
@@ -868,7 +884,7 @@ fn load_preferences(data: &Path) -> io::Result<Preferences> {
     match std::fs::read(data.join(PREF_FILE)) {
         Ok(bytes) => {
             let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            decode(&v).ok_or_else(||io::Error::new(ErrorKind::InvalidData,"invalid voice settings"))
+            decode_saved(&v).ok_or_else(||io::Error::new(ErrorKind::InvalidData,"invalid voice settings"))
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             Ok(Preferences { enabled: !data.join(OFF_FILE).try_exists()?, ..Preferences::default() })
@@ -1357,7 +1373,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(OFF_FILE), b"legacy")?;
         assert!(!load_preferences(&dir)?.enabled);
-        let old = Preferences { enabled:true, hot_mic:false, noise_suppression:false, mic:325, output:175 };
+        let old = Preferences { enabled:true, hot_mic:false, noise_suppression:false, mic:125, output:75 };
         let p = toggled(old,None).unwrap();
         assert!(p.hot_mic);
         assert_eq!(toggled(p,Some("off")).unwrap(), old);
@@ -1372,7 +1388,8 @@ mod tests {
 
     #[test]
     fn gain_raises_dialogue_but_bounds_peaks_and_keeps_silence() {
-        assert!(decode(&serde_json::json!({"enabled":true,"mic":425,"output":150})).is_none());
+        assert!(decode(&serde_json::json!({"enabled":true,"mic":175,"output":100})).is_none());
+        assert!(decode(&serde_json::json!({"enabled":true,"mic":100,"output":175})).is_none());
         assert!(decode(&serde_json::json!({"enabled":true,"mic":250,"output":-1})).is_none());
         assert!((boosted(0.05, 250) - 0.125).abs() < 0.0001);
         assert_eq!(boosted(0.0, 400), 0.0);
@@ -1419,10 +1436,23 @@ mod tests {
 
     #[test]
     fn legacy_preferences_enable_suppression_without_changing_levels() {
-        let old = serde_json::json!({"enabled": false, "mic": 400, "output": 125});
-        assert_eq!(decode(&old), Some(Preferences {
-            enabled: false, hot_mic:false, noise_suppression: true, mic: 400, output: 125
+        let old = serde_json::json!({"enabled": false, "mic": 125, "output": 125});
+        assert_eq!(decode_saved(&old), Some(Preferences {
+            enabled: false, hot_mic:false, noise_suppression: true, mic: 125, output: 125
         }));
+    }
+
+    #[test]
+    fn levels_saved_above_the_limits_are_lowered_not_refused() {
+        // The old defaults (250%, 150%) and maximums (400%, 200%): voice stays on, at the most allowed.
+        for (mic, output) in [(250, 150), (400, 200)] {
+            let old = serde_json::json!({"enabled": true, "mic": mic, "output": output});
+            assert_eq!(decode_saved(&old).map(|p| (p.enabled, p.mic, p.output)), Some((true, 150, 150)));
+            assert!(output == 150 || decode(&old).is_none(), "the Settings page may not save it");
+        }
+        assert!(decode(&serde_json::json!({"enabled": true, "mic": 250, "output": 100})).is_none());
+        assert_eq!(decode_saved(&serde_json::json!({"enabled": true, "mic": 10, "output": 0})).map(|p| p.mic), Some(50));
+        assert_eq!((Preferences::default().mic, Preferences::default().output), (100, 100));
     }
 
     #[test]

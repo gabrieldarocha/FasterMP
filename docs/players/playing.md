@@ -84,6 +84,13 @@ a preference to stop voice altogether; `voice on` restores it.
   new registration. Registration is not a guarantee the game has created
   it. Wait at least three seconds before requesting another. Use **Remove
   my vehicle** or `/dv` to remove it.
+- **Server radio** (new, not yet tried in the game: please tell us how it
+  goes): a server may have its own radio station. While you drive, F3 →
+  **Radio** or `/radio` tunes your car to it; everyone in the car and around
+  it hears it, fading out over about 25 m. The game's own radio in that car
+  goes quiet, and picking a station on the radio wheel tunes it away. Your
+  game only hears it from the server, never from the station itself.
+  `serverradio off` in F9 keeps it silent for you (saved).
 - To ride along, get out of your own vehicle, stand beside another
   player's vehicle and press **H** with a free passenger seat. If the
   climb-in stalls, press H again on the same vehicle after about half a

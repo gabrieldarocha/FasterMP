@@ -107,7 +107,9 @@ const rows=[{id:'menu',label:'Server browser',group:'Shortcuts',key:118,pad:1,de
 {id:'talk',label:'Proximity chat (hold to talk)',group:'Shortcuts',key:78,pad:0,defaultKey:78,defaultPad:0}];
 const keys=[[0,'Unbound'],[72,'H'],[78,'N'],[84,'T'],[89,'Y'],[118,'F7'],[119,'F8']];
 post({type:'sixm-rebinds',controlsFirst:true,rows,keys,holdKeys:{talk:[...keys,[5,'Mouse 4'],[162,'Left Ctrl'],[165,'Right Alt']]},pads:[[0,'Unbound'],[1,'A'],[2,'B']],
-voice:{current:{enabled:true,noiseSuppression:true,mic:250,output:150},defaults:{enabled:true,noiseSuppression:true,mic:250,output:150}}});
+voice:{current:{enabled:true,noiseSuppression:true,mic:100,output:100},defaults:{enabled:true,noiseSuppression:true,mic:100,output:100},levels:{mic:[50,150],output:[0,150]}}});
+for(const [id,low] of [['voiceMic','50%'],['voiceOutput','0%']]){const o=[...by(id).options].map(x=>x.textContent);
+assert(o[0]===low&&o.at(-1)==='150%'&&o.includes('100% (default)')&&by(id).value==='100',id+' runs to 150%, 100% by default: '+o.join(' '));}
 let refuse=null;const now=rows.map(r=>({id:r.id,key:r.key,pad:r.pad}));
 window._handle=async(route,init)=>{
   const data=JSON.parse(init.body);sent.push([route,data]);

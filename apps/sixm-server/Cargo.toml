@@ -27,6 +27,10 @@ webpki-roots = "1.0"
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 bytes = "1"
+# The server's radio station (`station`): MP3 decoding, pure Rust (a port of
+# minimp3, MIT or Apache-2.0, no dependencies), and Opus as player voice has it.
+nanomp3-core = { version = "=0.2.0", default-features = false }
+opus-pure = "=0.2.4"
 
 [lints]
 workspace = true
