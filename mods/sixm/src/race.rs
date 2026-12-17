@@ -1496,7 +1496,7 @@ mod tests {
         let l = lock(14, 0, None, true).unwrap();
         let server = larp_net::World {
             wanted: Some(true),
-            max_wanted: Some(5),
+            max_wanted: Some(6),
             ..Default::default()
         };
         let w = locked_with(server, Some(l));
@@ -1507,7 +1507,7 @@ mod tests {
         // Without a race lock, the server's wanted settings pass through.
         let unlocked = locked_with(server, None);
         assert!(unlocked.effective_wanted());
-        assert_eq!(unlocked.effective_max_wanted(), 5);
+        assert_eq!(unlocked.effective_max_wanted(), 6);
     }
 
     #[test]

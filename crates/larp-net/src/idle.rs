@@ -297,6 +297,7 @@ fn sitting_still(last: &PlayerState, s: &PlayerState) -> bool {
         && last.seat_parent == s.seat_parent
         && last.model == s.model
         && last.armour == s.armour
+        && last.phone == s.phone
         && last.driver_inputs == s.driver_inputs
 }
 
@@ -313,6 +314,7 @@ fn still(last: &PlayerState, s: &PlayerState) -> bool {
         && near(last.aim, s.aim, PLACE_M)
         && last.model == s.model
         && last.armour == s.armour
+        && last.phone == s.phone
         && last.driver_inputs == s.driver_inputs
 }
 

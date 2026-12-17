@@ -721,7 +721,7 @@ fn wanted_set_target(
     (max > 0).then(|| level.min(max))
 }
 
-/// `wanted.get()`: the local player's current wanted level (`0..=5`).
+/// `wanted.get()`: the local player's current wanted level (`0..=6`).
 pub fn wanted_get(m: &Mod) -> u8 {
     game::player_ped(m)
         .and_then(|ped| world::wanted_level(m, ped))
@@ -2303,11 +2303,11 @@ mod wanted_tests {
     #[test]
     fn effective_max_combines_world_cap_and_race_lock() {
         assert_eq!(
-            WantedTracker::effective_max(false, 5, None, false, false),
+            WantedTracker::effective_max(false, 6, None, false, false),
             0
         );
-        assert_eq!(WantedTracker::effective_max(true, 5, None, true, false), 0);
-        assert_eq!(WantedTracker::effective_max(true, 5, None, false, false), 5);
+        assert_eq!(WantedTracker::effective_max(true, 6, None, true, false), 0);
+        assert_eq!(WantedTracker::effective_max(true, 6, None, false, false), 6);
         assert_eq!(
             WantedTracker::effective_max(true, 9, None, false, false),
             larp_net::MAX_WANTED_LEVEL
@@ -2317,35 +2317,35 @@ mod wanted_tests {
             2
         );
         assert_eq!(
-            WantedTracker::effective_max(true, 2, Some(5), false, false),
+            WantedTracker::effective_max(true, 2, Some(6), false, false),
             2
         );
         assert_eq!(
-            WantedTracker::effective_max(true, 5, Some(0), false, false),
+            WantedTracker::effective_max(true, 6, Some(0), false, false),
             0
         );
     }
 
     #[test]
     fn effective_max_forces_zero_when_law_suppressed() {
-        assert_eq!(WantedTracker::effective_max(true, 5, None, false, true), 0);
+        assert_eq!(WantedTracker::effective_max(true, 6, None, false, true), 0);
         assert_eq!(
-            WantedTracker::effective_max(true, 3, Some(5), false, true),
+            WantedTracker::effective_max(true, 3, Some(6), false, true),
             0
         );
-        assert_eq!(WantedTracker::effective_max(true, 5, None, true, true), 0);
-        assert_eq!(WantedTracker::effective_max(false, 5, None, false, true), 0);
+        assert_eq!(WantedTracker::effective_max(true, 6, None, true, true), 0);
+        assert_eq!(WantedTracker::effective_max(false, 6, None, false, true), 0);
     }
 
     #[test]
     fn wanted_set_target_enforces_free_roam_race_and_caps() {
         assert_eq!(
-            wanted_set_target(3, false, false, true, 5, None, false),
+            wanted_set_target(3, false, false, true, 6, None, false),
             None
         );
-        assert_eq!(wanted_set_target(3, true, true, true, 5, None, false), None);
+        assert_eq!(wanted_set_target(3, true, true, true, 6, None, false), None);
         assert_eq!(
-            wanted_set_target(3, true, false, false, 5, None, false),
+            wanted_set_target(3, true, false, false, 6, None, false),
             None
         );
         assert_eq!(
@@ -2353,25 +2353,29 @@ mod wanted_tests {
             None
         );
         assert_eq!(
-            wanted_set_target(3, true, false, true, 5, Some(0), false),
+            wanted_set_target(3, true, false, true, 6, Some(0), false),
             None
         );
         assert_eq!(
-            wanted_set_target(0, true, false, true, 5, Some(0), false),
+            wanted_set_target(0, true, false, true, 6, Some(0), false),
             Some(0)
         );
         assert_eq!(
-            wanted_set_target(5, true, false, true, 3, None, false),
+            wanted_set_target(6, true, false, true, 6, None, false),
+            Some(6)
+        );
+        assert_eq!(
+            wanted_set_target(6, true, false, true, 3, None, false),
             Some(3)
         );
         assert_eq!(
-            wanted_set_target(5, true, false, true, 5, Some(2), false),
+            wanted_set_target(6, true, false, true, 6, Some(2), false),
             Some(2)
         );
         // Follower suppression refuses positive client script sets while allowing clear.
-        assert_eq!(wanted_set_target(3, true, false, true, 5, None, true), None);
+        assert_eq!(wanted_set_target(3, true, false, true, 6, None, true), None);
         assert_eq!(
-            wanted_set_target(0, true, false, true, 5, None, true),
+            wanted_set_target(0, true, false, true, 6, None, true),
             Some(0)
         );
     }
@@ -2393,13 +2397,13 @@ mod wanted_tests {
 
         // Server raises wanted level to 4 while suppressed; tracker records it and notifies.
         tracker.pending_set = Some(4);
-        assert_eq!(tracker.drain_pending_while_suppressed(5), Some((3, 4)));
+        assert_eq!(tracker.drain_pending_while_suppressed(6), Some((3, 4)));
         assert_eq!(tracker.suppressed_level, 4);
         assert_eq!(tracker.last_level, 4);
 
         // Follower is promoted to law_owner: exit restores 4 stars and arms grace window.
         let t_promo = t0 + Duration::from_secs(5);
-        assert_eq!(tracker.exit_suppression(t_promo, 4, 5), Some(4));
+        assert_eq!(tracker.exit_suppression(t_promo, 4, 6), Some(4));
         // Transient 0 readbacks before engine processes _RAISE_PLAYER_WANTED_LEVEL
         // must NOT report WantedChanged(0).
         assert_eq!(tracker.observe_polled_level(t_promo, 0), None);
@@ -2430,17 +2434,17 @@ mod wanted_tests {
         assert!(tracker.enter_suppression());
         assert_eq!(tracker.suppressed_level, 0);
         assert_eq!(tracker.last_level, 0);
-        assert_eq!(tracker.exit_suppression(t0, 0, 5), None);
+        assert_eq!(tracker.exit_suppression(t0, 0, 6), None);
         assert_eq!(tracker.unsuppress_grace_until, None);
 
         // Wanted follower cleared by server while suppressed restores nothing on exit.
         assert_eq!(tracker.observe_polled_level(t0, 3), Some((0, 3)));
         assert!(tracker.enter_suppression());
         tracker.pending_clear = true;
-        assert_eq!(tracker.drain_pending_while_suppressed(5), Some((3, 0)));
+        assert_eq!(tracker.drain_pending_while_suppressed(6), Some((3, 0)));
         assert_eq!(tracker.suppressed_level, 0);
         assert_eq!(
-            tracker.exit_suppression(t0 + Duration::from_secs(1), 0, 5),
+            tracker.exit_suppression(t0 + Duration::from_secs(1), 0, 6),
             None
         );
 
@@ -2451,7 +2455,7 @@ mod wanted_tests {
         );
         assert!(tracker.enter_suppression());
         let t_exit = t0 + Duration::from_secs(3);
-        assert_eq!(tracker.exit_suppression(t_exit, 3, 5), Some(3));
+        assert_eq!(tracker.exit_suppression(t_exit, 3, 6), Some(3));
         assert_eq!(
             tracker.observe_polled_level(t_exit + UNSUPPRESS_GRACE - Duration::from_millis(1), 0),
             None

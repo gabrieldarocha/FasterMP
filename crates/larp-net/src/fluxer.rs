@@ -43,6 +43,40 @@ pub fn profile_url(id: &str) -> Option<String> {
     valid_id(id).then(|| format!("https://fluxer.com/users/{id}"))
 }
 
+/// Fluxer's image host (`endpoints.media` in
+/// `https://fluxer.com/.well-known/fluxer`).
+pub const MEDIA: &str = "https://fluxerusercontent.com";
+
+/// Account `id`'s profile picture with avatar `hash`: a small still WebP, from
+/// the media host's `/avatars/{user_id}/{hash}.{ext}` route. None unless the
+/// ID and hash are both plain (so nothing else can end up in the path).
+pub fn avatar_url(id: &str, hash: &str) -> Option<String> {
+    let plain = !hash.is_empty() && hash.len() <= 80 && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    (valid_id(id) && plain).then(|| format!("{MEDIA}/avatars/{id}/{hash}.webp?size=64&animated=false"))
+}
+
+/// Downloads [`avatar_url`]: WebP bytes, at most 16 KiB. The picture goes to
+/// the F8 page in a message of its own, and those are at most 32 KiB.
+pub fn fetch_avatar(id: &str, hash: &str) -> Result<Vec<u8>, String> {
+    let url = avatar_url(id, hash).ok_or("not a Fluxer avatar")?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(8)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut r = agent.get(&url).call().map_err(|e| e.to_string())?;
+    if r.status() != 200 {
+        return Err(format!("status {}", r.status()));
+    }
+    let bytes = r.body_mut().with_config().limit(16 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+    // Only a WebP is passed on to the page.
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Err("not a WebP".into());
+    }
+    Ok(bytes)
+}
+
 /// Fluxer's public API (`endpoints.api_public` in
 /// `https://fluxer.com/.well-known/fluxer`).
 pub const API: &str = "https://fluxer.com/api";
@@ -463,6 +497,17 @@ fn exchange(list: &str, body: &str, stop: &AtomicBool) -> std::io::Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_avatar_url_is_built_only_from_a_plain_id_and_hash() {
+        assert_eq!(
+            avatar_url("1234567890", "a_0f9e").as_deref(),
+            Some("https://fluxerusercontent.com/avatars/1234567890/a_0f9e.webp?size=64&animated=false")
+        );
+        assert_eq!(avatar_url("12x", "abc"), None);
+        assert_eq!(avatar_url("123", "../x"), None);
+        assert_eq!(avatar_url("123", "a.png?x"), None);
+        assert_eq!(avatar_url("123", ""), None);
+    }
 
     fn account() -> Account {
         Account {

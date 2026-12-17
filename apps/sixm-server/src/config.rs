@@ -833,22 +833,22 @@ mod tests {
         assert!(a.no_wanted);
         assert_eq!(a.max_wanted, 2);
 
-        for bad in ["6", "-1", "256", "2.5", "true", "'high'"] {
+        for bad in ["7", "-1", "256", "2.5", "true", "'high'"] {
             assert!(
                 toml::from_str::<Config>(&format!("max_wanted = {bad}")).is_err(),
                 "{bad}"
             );
         }
         assert!(
-            toml::from_str::<Config>("max_wanted = 6")
+            toml::from_str::<Config>("max_wanted = 7")
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("0 to 5")
+                .contains("0 to 6")
         );
         assert!(
             Args::command()
-                .try_get_matches_from(["sixm-server", "--max-wanted", "6"])
+                .try_get_matches_from(["sixm-server", "--max-wanted", "7"])
                 .is_err()
         );
     }

@@ -32,7 +32,9 @@ export default function Support() {
       <p>
         Choose All servers, clear your search and reset filters. Friends-only
         servers require an invitation. Public hosts can run <code>who</code> in
-        their server console to check listing status.
+        their server console to check listing status. A console line saying
+        the server is <code>not accepted on this list</code> means the list’s
+        maintainers blocked it; players can still join it by address.
       </p>
       <h2>Versions don’t match</h2>
       <p>

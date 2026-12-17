@@ -12,6 +12,8 @@ use input::{CharJoin, Queue};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSCHAR: u32 = 0x0106;
 
@@ -29,10 +31,27 @@ struct Recorded {
     pointer: Option<(i32, i32)>,
     /// Where the last frame's input went.
     target: Target,
+    /// When (Windows' tick, ms) the page took the focus: a key pressed
+    /// before then, whose message leaves the queue only now, was the game's.
+    /// The key that opened a menu is one: given to the page, it shut it.
+    since: Option<u32>,
+    /// A key press was dropped: its character goes too.
+    dropped: bool,
 }
 
 impl Recorded {
-    fn record(&mut self, message: u32, w: usize, l: isize, origin: (i32, i32)) {
+    /// `time`: when Windows posted the message (`MSG::time`).
+    fn record(&mut self, message: u32, w: usize, l: isize, origin: (i32, i32), time: u32) {
+        if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            self.dropped = self
+                .since
+                .is_some_and(|since| since.wrapping_sub(time) as i32 > 0);
+            if self.dropped {
+                return;
+            }
+        } else if matches!(message, WM_CHAR | WM_SYSCHAR) && std::mem::take(&mut self.dropped) {
+            return;
+        }
         let event = match message {
             WM_CHAR => self
                 .chars
@@ -53,11 +72,14 @@ impl Recorded {
     /// or for the page before it, it goes nowhere: a page that takes input
     /// again starts with a [`Reset`](InputEvent::Reset), as what it was
     /// handed before may have lost its releases meanwhile.
-    fn take_for(&mut self, target: &Target) -> Vec<InputEvent> {
+    /// `now`: Windows' tick now.
+    fn take_for(&mut self, target: &Target, now: u32) -> Vec<InputEvent> {
         let events = self.queue.take();
         if self.target != *target {
             self.target = target.clone();
             self.pointer = None;
+            self.since = Some(now);
+            self.dropped = false;
             return if target.is_some() {
                 vec![InputEvent::Reset]
             } else {
@@ -147,8 +169,18 @@ pub fn armed() -> bool {
 
 /// One message leaving the game window's queue, while armed; `origin` is
 /// where its client area begins on the screen.
-pub fn record(message: u32, w: usize, l: isize, origin: (i32, i32)) {
-    with(|r| r.record(message, w, l, origin));
+/// `time` is when Windows posted it (`MSG::time`).
+pub fn record(message: u32, w: usize, l: isize, origin: (i32, i32), time: u32) {
+    with(|r| r.record(message, w, l, origin, time));
+}
+
+/// Windows' tick, the clock of `MSG::time`.
+fn tick() -> u32 {
+    #[cfg(windows)]
+    // SAFETY: no arguments, nothing kept.
+    return unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+    #[cfg(not(windows))]
+    0
 }
 
 /// Where the pointer is (in the frame's pixels), the window's client size
@@ -173,7 +205,7 @@ pub fn flush(measure: impl FnOnce() -> Placement) {
     ARMED.store(target.is_some(), Ordering::Release);
     let key = target.as_ref().map(|t| (t.0.clone(), t.1));
     let (recorded, events) = with(|r| {
-        let recorded = r.take_for(&key);
+        let recorded = r.take_for(&key, tick());
         let Some((_, _, keyboard, wants_pointer)) = target else {
             return (recorded, Vec::new());
         };
@@ -260,8 +292,8 @@ mod tests {
     #[test]
     fn a_character_typed_with_alt_is_kept_apart() {
         let mut r = Recorded::default();
-        r.record(0x0102, 'a' as usize, 0, (0, 0));
-        r.record(0x0106, 'b' as usize, 0, (0, 0));
+        r.record(0x0102, 'a' as usize, 0, (0, 0), 0);
+        r.record(0x0106, 'b' as usize, 0, (0, 0), 0);
         assert_eq!(
             r.queue.take(),
             vec![
@@ -279,21 +311,52 @@ mod tests {
         let mut r = Recorded::default();
         r.queue.push(key());
         assert_eq!(
-            r.take_for(&a),
+            r.take_for(&a, 0),
             vec![InputEvent::Reset],
             "what came before the page had the focus goes, and the page lets go"
         );
         r.queue.push(key());
-        assert_eq!(r.take_for(&a), vec![key()]);
+        assert_eq!(r.take_for(&a, 0), vec![key()]);
         r.queue.push(key());
         assert_eq!(
-            r.take_for(&b),
+            r.take_for(&b, 0),
             vec![InputEvent::Reset],
             "meant for the page before"
         );
         r.queue.push(key());
-        assert!(r.take_for(&None).is_empty());
+        assert!(r.take_for(&None, 0).is_empty());
         assert!(r.queue.take().is_empty());
+    }
+
+    #[test]
+    fn a_key_pressed_before_the_page_took_the_focus_is_not_given_to_it() {
+        let page = Some(("menu".to_owned(), 1));
+        let f8 = 0x77;
+        let mut r = Recorded::default();
+        assert_eq!(r.take_for(&page, 1000), vec![InputEvent::Reset]);
+        // The press that opened the menu, posted before 1000, leaves the queue only now.
+        r.record(WM_KEYDOWN, f8, 0, (0, 0), 990);
+        r.record(WM_KEYDOWN, 'A' as usize, 0, (0, 0), 995);
+        r.record(WM_CHAR, 'a' as usize, 0, (0, 0), 995);
+        assert!(
+            r.take_for(&page, 1010).is_empty(),
+            "neither key, nor the character of one"
+        );
+        // A press after the page had the focus is the player's, for the page.
+        r.record(WM_KEYDOWN, f8, 0, (0, 0), 1200);
+        assert!(matches!(
+            r.take_for(&page, 1210)[..],
+            [InputEvent::Key {
+                vk: 0x77,
+                down: true,
+                ..
+            }]
+        ));
+        // Windows' tick wraps after 49 days: a press just after the wrap is still later.
+        let mut r = Recorded::default();
+        r.take_for(&page, u32::MAX - 5);
+        r.record(WM_KEYDOWN, f8, 0, (0, 0), 3);
+        assert_eq!(r.take_for(&page, 10).len(), 1);
     }
 
     #[test]

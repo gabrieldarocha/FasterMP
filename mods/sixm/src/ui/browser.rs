@@ -130,6 +130,8 @@ pub enum Action {
     FluxerName,
     /// Open SixM's community on Fluxer in the player's web browser.
     FluxerCommunity,
+    /// Go back to the F8 page from this, the classic browser.
+    NewBrowser,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -484,9 +486,10 @@ impl State {
         }
     }
 
-    pub fn joined(&mut self, dir: &Path, visit: Visit) {
-        self.history = store::visited(std::mem::take(&mut self.history), visit);
-        let _ = store::save_history(dir, &self.history);
+    /// Favourites and history read again: the F8 page also changes them.
+    pub fn reload(&mut self, dir: &Path) {
+        self.favourites = store::favourites(dir);
+        self.history = store::history(dir);
     }
 
     /// The interface's size in percent.
@@ -639,6 +642,13 @@ impl State {
                 }
                 if ui.button("Settings").clicked() {
                     actions.push(Action::Settings);
+                }
+                if ui
+                    .button("New browser")
+                    .on_hover_text("The F8 browser with news and ping; this one stays as Classic view")
+                    .clicked()
+                {
+                    actions.push(Action::NewBrowser);
                 }
                 if ui.button("Change name").clicked() {
                     actions.push(Action::Rename);

@@ -867,15 +867,10 @@
 | 2A165B97AEDD7CE4 |  | slots `v` -> `-` |  | title+0x4c12450 |
 | 6A3EE91456A88ADE |  | slots `v x32 ? ? ? x32 ? ? ? x32 ? x32` -> `-` |  | title+0x4c124b0 |
 | 6DB0EED6AECC307E |  | slots `-` -> `q` | stub | title+0x4c12540 |
-| 6F1311684178A291 |  | slots `v i i` -> `q` |  | title+0x4c12590 |
 | 954E99E9B5AD21EC |  | slots `v` -> `q` |  | title+0x4c12600 |
-| C8FCA87ACD4A3FA2 |  | slots `v` -> `q` |  | title+0x4c12660 |
-| CA39FC3F1EE623A8 |  | slots `v` -> `q` |  | title+0x4c126c0 |
 | 6B3565F08B6C6D72 |  | slots `v` -> `q` |  | title+0x4c12720 |
 | 9969DAA0EF7B46F3 |  | slots `q q` -> `-` |  | title+0x4c12780 |
 | 765B9BD2CFF1E0E3 |  | slots `v` -> `-` |  | title+0x4c127f0 |
 | FCE6DF4CC56FA9C8 |  | slots `v f` -> `-` |  | title+0x4c12850 |
-| 540105F37D54FE21 |  | slots `v q` -> `-` |  | title+0x4c128e0 |
-| 2EFDEBB5CEDC5AA1 |  | slots `v ? i f i q i` -> `-` |  | title+0x4c12940 |
 | 5E25DF8A99A4AFA9 |  | slots `x32 ? ? ? x32 ? ? ? x32 ? x32 ? ? ? q i` -> `q` |  | title+0x4c12b10 |
 | 81F5674876E7FB8D |  | slots `i v v i i i i q i f v i` -> `v` |  | title+0x4c12ba0 |

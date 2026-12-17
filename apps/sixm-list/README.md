@@ -50,6 +50,65 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
   untrusted `X-Forwarded-For` hop (`TRUSTED_PROXY`); names up to 48 characters, descriptions up to
   300, 8 tags, 256 player names. All text a server sends is shown as text, never as markup.
 
+## Moderation
+
+`moderation.json` (checked by `lib/moderation.js`) is where maintainers keep servers off the list
+or change how a listing shows. It only affects the list: a blocked server still runs, and players
+who have its address can still join it directly. Edit it in a pull request; it takes effect when
+the site is redeployed, on the next read of the list (no need to wait for heartbeats).
+
+```json
+{
+  "blocked_ips": ["192.0.2.10", "198.51.100.0/24"],
+  "rules": [
+    { "match": { "key": "<server key, 64 hex digits>" }, "block": true, "note": "why, for maintainers" },
+    { "match": { "host": "*.example.net" }, "block": true },
+    { "match": { "name": "/free\\s*money/" }, "block": true },
+    { "match": { "description": "http" }, "set": { "description": "" } },
+    { "match": { "ip": "203.0.113.7", "name": "brawl" }, "set": { "name": "Beach brawl", "tags": ["fight"] } }
+  ]
+}
+```
+
+- `blocked_ips`: IPs or CIDR ranges (v4 or v6). Short for a rule `{ "match": { "ip": ... }, "block": true }`.
+- `match` takes one or more of these, and a rule applies when all of them hold. Each takes one
+  value or a list of values (any of them).
+  - `ip`: IP or range. Matches the address the heartbeats come from, and the listed address
+    (`--public`, or the host in `join`) when that is an IP. The sending address is never part
+    of the stored listing: the store keeps it apart, as the listing's owner (the same record
+    the per-IP limits use), so no version of `/api/servers` can show it.
+  - `key`: the server's public key (the `key` in `/api/servers`). It stays the same across
+    addresses until the host makes a new `sixm-server.key`.
+  - `host`: the listed host name (`--public`). `example.net` matches that name only;
+    `*.example.net` matches it and every name under it. Trailing dots are ignored.
+  - `name`, `description`, `tag`: text. A plain value matches anywhere in the text, ignoring
+    case; `/regex/flags` (flags `i`, `m`, `s`, `u`; any other is a mistake, reported like one)
+    is a regular expression. Both see the text
+    in one form (NFKC), with hidden characters removed, spaces collapsed and in lower case, so
+    look-alike letters and zero-width spaces don't get around a rule.
+- `"block": true`: the server's heartbeats are refused with 403 and
+  `{"error":"this server is not accepted on this list"}`, whatever the rule, so a host can't
+  find out which rule it hit. It is also hidden at once if it was listed. A sixm-server of any
+  version prints this as `not listed: the list said 403 Forbidden: ...` and keeps trying every
+  30 s, which the per-IP limits cover.
+- `"set"`: show another `name` (1-48), `description` (0-300, `""` removes it) or `tags` (up to 8).
+  What the host sent is kept; removing the rule shows it again. When several rules match, later
+  ones win per field; a block wins over any `set`.
+- `note`: for maintainers, never sent.
+- A wrong entry is skipped and logged (`moderation.json: ... (skipped)`), and the rest still
+  apply. A rule with any wrong part (an unknown field, a bad value) is skipped whole, never half
+  applied. `npm test` fails while the file has one.
+- Listings have no icon yet. When one is added it belongs in `set` next to the others.
+- Only documentation addresses (192.0.2.x, 198.51.100.x, 203.0.113.x, 2001:db8::/32) in examples,
+  tests and pull request text.
+
+What this can't do: an IP block is only as good as the address. A blocked host can list again from
+a new address (a dynamic IP, a VPN or a relay), and a tunnel's address (playit.gg and others) is
+shared by many hosts, so blocking it blocks them all. Blocking by `key` survives a new address
+until the host makes a new key; a name rule survives both until they change the name. The address
+is the one Vercel saw (`x-vercel-forwarded-for`); a self-hosted list behind another proxy needs
+`TRUSTED_PROXY` set right, or every listing looks like the proxy.
+
 ## Fluxer sign-in
 
 `POST /api/fluxer` finishes a game's Fluxer sign-in (`lib/fluxer.js`). The game signs in in the

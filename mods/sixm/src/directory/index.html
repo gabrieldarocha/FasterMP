@@ -1,34 +1,83 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SixM • Server browser</title><link rel="stylesheet" href="menu-kit.css"><link rel="stylesheet" href="night.css"><script defer src="menu-kit.js"></script><link rel="stylesheet" href="rebinds.css"><script defer src="directory.js"></script><script defer src="rebinds.js"></script></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>FasterMP • Server browser</title><link rel="stylesheet" href="menu-kit.css"><link rel="stylesheet" href="night.css"><script defer src="menu-kit.js"></script><link rel="stylesheet" href="rebinds.css"><script defer src="directory.js"></script><script defer src="rebinds.js"></script></head>
 <body><div id="app" class="shell" hidden>
-  <header class="mast"><div class="brand"><b>Six<span>M</span></b><i></i><span>Multiplayer</span></div><div class="headright"><span class="session"><i></i><span id="modeNow">Online</span></span><button id="settingsOpen" class="quiet" type="button">Settings</button><button id="guideOpen" class="quiet" type="button" aria-expanded="false" aria-controls="guide">Guide</button><button id="native" class="quiet" type="button">Classic view</button><button id="close" class="close" type="button" aria-label="Close server browser">×</button></div></header>
-  <section class="intro" id="directoryIntro" data-menu-screen="directory"><div><p class="eyebrow">SixM / Online</p><h1>Server browser<span>.</span></h1><p class="tagline">Pick a server and make the city yours.</p></div><span class="coordinate">25° 46′ N <span> / </span> 80° 12′ W</span></section>
-  <main class="split" id="directory" data-menu-screen="directory">
-    <section class="catalog" aria-label="Server directory">
-      <div class="tools"><div class="tabs" role="group" aria-label="Game mode"><button type="button" data-filter="all" aria-pressed="true">All servers</button><button type="button" data-filter="free" aria-pressed="false">Online</button><button type="button" data-filter="story" aria-pressed="false">Story</button></div><button class="refresh quiet" id="refresh" type="button">↻ <span>Refresh</span></button></div>
-      <div class="query"><label class="search"><span aria-hidden="true">⌕</span><input type="search" id="search" placeholder="Search servers or tags" aria-label="Search servers or tags"></label><label class="sort"><span class="sr">Sort servers</span><select id="sort"><option value="recommended">Recommended</option><option value="players">Most players</option><option value="name">Name A–Z</option></select></label></div>
-      <div class="list-label" aria-hidden="true"><span>Server</span><span>Players</span></div>
-      <div id="list" class="list" aria-label="Servers"></div><div id="empty" class="empty" hidden><strong id="emptyTitle"></strong><p id="emptyCopy"></p></div>
+  <header class="mast">
+    <div class="brand" aria-label="FasterMP"><svg class="logo" viewBox="0 0 44 36" aria-hidden="true"><path d="M11 2h33l-7 8H8zm-4 12h26l-7 8H15l-5 12H0z"/></svg><b>Faster<span>MP</span></b></div>
+    <nav class="sections" aria-label="Browser sections"><button type="button" data-tab="servers" aria-pressed="true">Servers</button><button type="button" data-tab="favourites" aria-pressed="false">Favourites</button><button type="button" data-tab="history" aria-pressed="false">History</button><button type="button" data-tab="direct" aria-pressed="false">Direct</button><button id="settingsOpen" type="button">Settings</button><button id="guideOpen" type="button" aria-expanded="false" aria-controls="guide">Guide</button></nav>
+    <div class="headright"><button id="fluxerCard" class="fluxer-card" type="button" title="Help, news, events and the official servers"><span class="fc-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg></span><span class="fc-text"><b>Join us on Fluxer!</b></span><svg class="fc-go" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button><button id="account" class="account" type="button" title="Your name and Fluxer account, in Settings"><span class="avatar" aria-hidden="true"><img id="accountPicture" alt="" hidden><span id="accountInitial"></span></span><span class="who"><b id="playerName">No name yet</b><small id="fluxerState">Sign in with Fluxer</small></span></button><button id="close" class="close" type="button" aria-label="Close server browser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  </header>
+  <main id="directory" class="browser" data-menu-screen="directory">
+    <section class="hero" aria-label="Selected server">
+      <div class="pick">
+        <p class="kicker" id="serverKicker"></p>
+        <h1 id="serverName">Select a server</h1>
+        <p id="serverDescription"></p>
+        <div class="pick-actions">
+          <button class="primary" id="join" type="button" disabled>Join <svg viewBox="0 0 16 18" aria-hidden="true"><path d="M0 0l16 9-16 9z"/></svg></button>
+          <button class="primary" id="switchMode" type="button" hidden>Switch and join</button>
+          <button class="star" id="favourite" type="button" aria-pressed="false" aria-label="Add to favourites" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg></button>
+          <span id="tags" class="tags"></span>
+          <span id="population" class="population"></span>
+          <span id="serverPing" class="ping"></span>
+        </div>
+        <p class="hint" id="switchHint" hidden>The game loads your last save in the new mode, then joins. Unsaved progress is lost.</p>
+        <p class="hint" id="fluxerHint" hidden>This server and its players see your Fluxer name and profile.</p>
+      </div>
+      <div class="side">
+      <aside class="popular" id="popularBox" aria-labelledby="popularTitle" hidden>
+        <div class="side-head"><h2 id="popularTitle">Most popular</h2><span id="popularDots" class="dots" aria-hidden="true"></span></div>
+        <div id="popular" class="popular-stage"></div>
+      </aside>
+      <aside class="recent" id="recentBox" aria-labelledby="recentTitle" hidden>
+        <h2 id="recentTitle">Recently played</h2>
+        <div id="recent" class="recent-list"></div>
+      </aside>
+      </div>
     </section>
-    <aside class="detail" aria-label="Selected server">
-      <div class="postcard"><div class="postcard-title"><span>SixM</span><p>After dark</p></div></div>
-      <div class="detail-body"><div class="detail-top"><span class="chip" id="serverMode">The directory</span><span class="connection" id="serverStatus"></span></div><h2 id="serverName">Select a server</h2><p id="serverDescription">See who’s online, check the mode and choose where to play.</p>
-      <div class="pop"><span id="population"></span><div class="meter"><div id="fill"></div></div></div><div id="tags" class="tags"></div>
-      <div class="actions"><button class="primary" id="join" type="button" disabled>Join server <span aria-hidden="true">↗</span></button><button class="secondary" id="switchMode" type="button" hidden>Switch and join</button><p class="switch-hint" id="switchHint" hidden>The game loads your last save in the new mode, then joins. Unsaved progress is lost.</p></div></div>
-    </aside>
+    <div class="lower">
+      <section class="catalog" aria-labelledby="listTitle">
+        <div class="tools">
+          <h2 id="listTitle"><span id="listName">All servers</span> <span id="listCount" class="count"></span></h2>
+          <div class="query"><div class="modes" role="group" aria-label="Game mode"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="free" aria-pressed="false">Online</button><button type="button" data-filter="story" aria-pressed="false">Story</button></div><label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input type="search" id="search" placeholder="Search servers or tags" aria-label="Search servers or tags"></label><button class="quiet refresh" id="refresh" type="button" aria-label="Refresh the list"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button></div>
+        </div>
+        <div class="list-label" id="listLabel" aria-hidden="true"><span></span><span>Server</span><span>Tags</span><span>Ping</span><span>Players</span></div>
+        <div id="list" class="list" aria-label="Servers"></div>
+        <div id="empty" class="empty" hidden><strong id="emptyTitle"></strong><p id="emptyCopy"></p></div>
+        <form id="directForm" class="direct" novalidate hidden>
+          <p>Join a server by its address, for one that isn&rsquo;t listed or is on your own network.</p>
+          <label for="address">Address</label>
+          <input id="address" autocomplete="off" spellcheck="false" maxlength="300" placeholder="host:port, e.g. 192.168.1.20:30120">
+          <label for="fingerprint">Fingerprint <small>(optional)</small></label>
+          <input id="fingerprint" autocomplete="off" spellcheck="false" maxlength="100" placeholder="64 letters and digits, from the server&rsquo;s owner">
+          <small>With a fingerprint, the game checks it is the server you meant.</small>
+          <p id="directError" class="direct-error" role="status" aria-live="polite"></p>
+          <div><button class="primary" id="directJoin" type="button">Join <svg viewBox="0 0 16 18" aria-hidden="true"><path d="M0 0l16 9-16 9z"/></svg></button></div>
+        </form>
+      </section>
+      <aside class="news" id="newsBox" aria-labelledby="newsTitle" hidden>
+        <h2 id="newsTitle">News</h2>
+        <div id="news" class="news-list"></div>
+      </aside>
+    </div>
   </main>
   <section class="welcome" id="welcome" data-menu-screen="welcome" aria-labelledby="welcomeTitle" hidden>
     <div class="welcome-form">
-      <p class="welcome-kicker">SixM &middot; First time here</p>
-      <h2 id="welcomeTitle">Welcome to SixM</h2>
-      <p id="welcomeCopy">Pick the name other players will see. SixM remembers it on this installation.</p>
+      <p class="welcome-kicker">FasterMP &middot; First time here</p>
+      <h2 id="welcomeTitle">Welcome to FasterMP</h2>
+      <p id="welcomeCopy">Pick the name other players will see. FasterMP remembers it on this installation.</p>
       <ol class="setup-steps" aria-label="First-join steps"><li aria-current="step">Choose a name</li><li>Pick a server</li></ol>
+      <div class="welcome-fluxer" id="welcomeFluxerBox">
+        <p class="recommend">We recommend signing in with Fluxer</p>
+        <div class="wf-row"><button class="primary wf-button" id="welcomeFluxer" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span id="welcomeFluxerText">Sign in with Fluxer</span></button><button class="secondary" id="welcomeFluxerCancel" type="button" hidden>Cancel</button></div>
+        <small id="welcomeFluxerNote">Your Fluxer name becomes your character name, and you can join servers that ask for Fluxer.</small>
+      </div>
+      <p class="welcome-or"><span>Or continue without Fluxer</span></p>
       <form id="nameForm" novalidate>
-        <label for="character">Character name</label>
+        <label for="character">Enter a character name <span class="optional">Fluxer is optional</span></label>
         <input id="character" name="character" autocomplete="off" spellcheck="false" maxlength="16" placeholder="e.g. Alex Rivera" aria-describedby="nameHint nameFeedback" required>
         <small id="nameHint">3&ndash;16 characters. Start and end with a letter or number. Spaces, hyphens and underscores are OK.</small>
         <p id="nameFeedback" class="name-feedback" role="status" aria-live="polite" aria-atomic="true"></p>
-        <div class="welcome-actions"><button class="primary" id="saveName" type="button">Save name and browse <span aria-hidden="true">&#8629;</span></button><button class="secondary" id="cancelName" type="button">Not now</button></div>
+        <div class="welcome-actions"><button class="secondary save" id="saveName" type="button">Save name and browse <span aria-hidden="true">&#8629;</span></button><button class="secondary" id="cancelName" type="button">Not now</button></div>
       </form>
     </div>
     <aside class="house" aria-label="Before you join">
@@ -38,45 +87,130 @@
       <dl><dt><kbd>F3</kbd></dt><dd>Spawn a car or change character</dd><dt><kbd data-talk-key>N</kbd></dt><dd>Hold to talk to players nearby</dd><dt><kbd>T</kbd></dt><dd>Open chat (default). See Settings &gt; Controls. <code>/help</code> lists commands</dd><dt><kbd>H</kbd></dt><dd>Get in as a passenger</dd><dt><kbd>`</kbd></dt><dd>See who&rsquo;s online (Backtick key)</dd><dt><kbd>F8</kbd></dt><dd>Servers, settings and the full guide</dd></dl>
       <h3>House rules</h3>
       <ul><li>Respect other players. No harassment or griefing.</li><li>No cheats or exploits. Follow your server&rsquo;s rules.</li></ul>
-      <p class="community">Help, bug reports and news: <strong>fluxer.gg/5G405E0X</strong></p>
+      <p class="community">Help, bug reports and news: <strong data-community>fluxer.gg/vqpUIvta</strong></p>
     </aside>
   </section>
   <main id="guide" class="menu-guide" data-menu-screen="guide" aria-labelledby="guideTitle" hidden>
-    <header><div><h1 id="guideTitle">Player guide</h1><p>From first spawn to your next session.</p></div>
+    <header><div><h1 id="guideTitle">Player guide</h1><p>Everything you need, from your first join.</p></div>
       <button class="quiet" id="guideBack" data-menu-focus type="button">Go back <kbd>Esc</kbd></button></header>
-    <div class="guide-grid">
-      <section><h2>Getting online</h2><p>Choose a character name, then pick a server. Online is one shared city. Story Mode uses your story session. Choose the server that matches your current mode.</p>
-      <h2>What you share</h2><p>Players, outfits, traffic, people, fights, time and weather. Police, car damage, explosions and fires still run separately in each player&rsquo;s game.</p>
-      <h2>Voice</h2><p>Hold <kbd data-talk-key>N</kbd> to talk. Hot mic is optional and off by default. <code>/voicerange</code> sets whisper, normal or shout. Volume and noise suppression are in Settings.</p>
-      <h2>Updates</h2><p>SixM updates itself when you leave a server or next start the game, never while you&rsquo;re connected.</p>
-      <h2>House rules</h2><p>Respect other players. No harassment, griefing, cheats or exploits. Check the rules on the server you join.</p>
-      <h2>Community</h2><p>Help, bug reports and news: <strong>fluxer.gg/5G405E0X</strong></p></section>
-      <section><h2>Controls</h2><dl><dt><kbd>F8</kbd></dt><dd>Server browser <small>RB + D-pad Up</small></dd><dt><kbd>F3</kbd></dt><dd>Spawn menu <small>LB + D-pad Left</small></dd><dt><kbd>T</kbd></dt><dd>Open chat (default) <small>LB + D-pad Right</small></dd><dt><kbd>`</kbd></dt><dd>Player list (Backtick) <small>RB + D-pad Down</small></dd><dt><kbd>H</kbd></dt><dd>Enter passenger seat <small>RB + D-pad Right</small></dd><dt><kbd data-talk-key>N</kbd></dt><dd>Hold to talk</dd><dt><kbd>F9</kbd></dt><dd>SixM console</dd></dl>
-      <p>These are the defaults. Change most of them in Settings, under Controls.</p>
-      <h2>Chat commands</h2><dl><dt><code>/help</code></dt><dd>List available commands</dd><dt><code>/l</code></dt><dd>Talk nearby</dd><dt><code>/w</code></dt><dd>Whisper to a player</dd><dt><code>/r</code></dt><dd>Reply to a whisper</dd><dt><code>/me</code></dt><dd>Describe an action</dd><dt><code>/car</code></dt><dd>Spawn a car. <code>/dv</code> removes it</dd><dt><code>/ped</code></dt><dd>Open the spawn menu. <code>/ped reset</code> restores your character</dd><dt><code>/blips</code></dt><dd>Show or hide player markers</dd><dt><code>/bug</code></dt><dd>Report a bug to the server</dd></dl>
-      <p>Each server chooses its own commands, so some may be missing.</p></section>
+    <div class="guide-body">
+      <nav class="guide-topics" aria-label="Guide topics">
+        <button type="button" data-topic="start" aria-pressed="true"><span>01</span>Getting started</button>
+        <button type="button" data-topic="servers" aria-pressed="false"><span>02</span>Official &amp; community servers</button>
+        <button type="button" data-topic="together" aria-pressed="false"><span>03</span>Playing together</button>
+        <button type="button" data-topic="controls" aria-pressed="false"><span>04</span>Controls</button>
+        <button type="button" data-topic="chat" aria-pressed="false"><span>05</span>Chat commands</button>
+        <button type="button" data-topic="help" aria-pressed="false"><span>06</span>Help &amp; community</button>
+      </nav>
+      <div class="guide-pages">
+        <article data-page="start">
+          <p class="guide-kicker">Getting started</p><h2>From the menu to the city in three steps</h2>
+          <p class="lead">FasterMP runs its own servers. It never connects to Rockstar&rsquo;s online services.</p>
+          <ol class="guide-steps">
+            <li><b>Choose a name</b><span>Other players see it over your head and in chat. Change it any time in Settings, under General.</span></li>
+            <li><b>Pick a server</b><span>Online servers share one city. Story servers play the story with others. Each row shows how full it is, and its ping if you turn that on in Settings.</span></li>
+            <li><b>Join</b><span>If the server is in the other mode, FasterMP switches first. That reloads your last save.</span></li>
+          </ol>
+          <p class="guide-note">Played somewhere before? It waits under <b>Continue</b> and in History. Star a server to keep it in Favourites.</p>
+        </article>
+        <article data-page="servers" hidden>
+          <p class="guide-kicker">Servers</p><h2>Official and community servers</h2>
+          <p class="lead">Anyone can host a FasterMP server. Here&rsquo;s who runs what.</p>
+          <div class="guide-pair">
+            <section class="guide-card official"><span class="badge">Official</span><h3>Run by the FasterMP team</h3>
+              <ul><li>Hosted and looked after by the people who make FasterMP.</li><li>FasterMP&rsquo;s house rules, enforced by our moderators.</li><li>Problems there? Tell us on our Fluxer.</li></ul></section>
+            <section class="guide-card"><span class="badge">Community</span><h3>Run by players</h3>
+              <ul><li>Their own rules, scripts and admins.</li><li>Bans, refunds and disputes are up to the owners, not FasterMP.</li><li>Report problems to that server&rsquo;s own staff.</li></ul></section>
+          </div>
+          <p class="guide-note"><b>A name proves nothing:</b> anyone can put &ldquo;Official&rdquo; in a server&rsquo;s name. Our Fluxer lists the real ones.</p>
+          <p class="guide-note">Every server you join can see your name and your internet address. So can every listed server when Show ping to servers is on. It gets your Fluxer account only if you join it with Fluxer. Never type a password into a server&rsquo;s chat.</p>
+        </article>
+        <article data-page="together" hidden>
+          <p class="guide-kicker">Playing together</p><h2>What you share with other players</h2>
+          <dl class="guide-facts">
+            <dt>Shared</dt><dd>Players, outfits, traffic, people, fights, time and weather.</dd>
+            <dt>Your own</dt><dd>Police, car damage, explosions and fires still run in each player&rsquo;s own game.</dd>
+            <dt>Voice</dt><dd>Hold <kbd data-talk-key>N</kbd> to talk to players near you. Hot mic is optional and off at first. <code>/voicerange</code> sets whisper, normal or shout.</dd>
+            <dt>Rules</dt><dd>Respect other players. No harassment, griefing, cheats or exploits. Each server can add its own rules on top.</dd>
+          </dl>
+        </article>
+        <article data-page="controls" hidden>
+          <p class="guide-kicker">Controls</p><h2>The keys you&rsquo;ll use most</h2>
+          <dl class="guide-keys"><dt><kbd>F8</kbd></dt><dd>Server browser <small>RB + D-pad Up</small></dd><dt><kbd>F3</kbd></dt><dd>Spawn menu <small>LB + D-pad Left</small></dd><dt><kbd>T</kbd></dt><dd>Open chat <small>LB + D-pad Right</small></dd><dt><kbd>`</kbd></dt><dd>Player list <small>RB + D-pad Down</small></dd><dt><kbd>H</kbd></dt><dd>Enter passenger seat <small>RB + D-pad Right</small></dd><dt><kbd data-talk-key>N</kbd></dt><dd>Hold to talk</dd><dt><kbd>F9</kbd></dt><dd>Console</dd></dl>
+          <p class="guide-note">These are the defaults. Change them in Settings, under Controls. A racing wheel is set up under Wheel.</p>
+        </article>
+        <article data-page="chat" hidden>
+          <p class="guide-kicker">Chat</p><h2>Chat commands</h2>
+          <dl class="guide-keys wide"><dt><code>/help</code></dt><dd>List the commands this server has</dd><dt><code>/l</code></dt><dd>Talk nearby</dd><dt><code>/w</code></dt><dd>Whisper to a player</dd><dt><code>/r</code></dt><dd>Reply to a whisper</dd><dt><code>/me</code></dt><dd>Describe an action</dd><dt><code>/car</code></dt><dd>Spawn a car. <code>/dv</code> removes it</dd><dt><code>/ped</code></dt><dd>Open the spawn menu. <code>/ped reset</code> restores your character</dd><dt><code>/blips</code></dt><dd>Show or hide player markers</dd><dt><code>/bug</code></dt><dd>Report a bug to the server</dd></dl>
+          <p class="guide-note">Each server chooses its own commands, so some may be missing.</p>
+        </article>
+        <article data-page="help" hidden>
+          <p class="guide-kicker">Help</p><h2>Help and community</h2>
+          <div class="guide-pair">
+            <section class="guide-card official"><span class="badge">Fluxer</span><h3>Join us on Fluxer</h3>
+              <p>Help, bug reports, news, and the list of official servers.</p>
+              <button id="guideFluxer" class="primary" type="button">Open our Fluxer</button><small data-community>fluxer.gg/vqpUIvta</small></section>
+            <section class="guide-card"><span class="badge">Fixes</span><h3>When something goes wrong</h3>
+              <ul><li><b>Stuck overlay:</b> Ctrl + Shift + F8 lets go of it.</li><li><b>Bug on a server:</b> type <code>/bug</code>, or tell us on Fluxer.</li><li><b>Updates:</b> FasterMP updates when you leave a server or start the game, never while you play.</li></ul></section>
+          </div>
+        </article>
+      </div>
     </div>
   </main>
   <section id="rebinds" class="binds" data-menu-screen="rebinds" aria-labelledby="bindTitle" hidden>
-    <header class="bindHero"><div><span class="bindBrand">SixM</span><h1 id="bindTitle">Settings</h1><p>Set how you sound and how you play. Changes stay on this PC.</p></div><div class="bindMotif" aria-hidden="true"></div></header>
-    <div class="settingsNav" role="group" aria-label="Settings section"><button id="voiceTab" type="button" aria-pressed="true" aria-controls="voicePanel">Voice</button><button id="controlsTab" type="button" aria-pressed="false" aria-controls="controlsPanel">Controls</button><button id="settingsClose" class="quiet" type="button">Close <kbd>Esc</kbd></button></div>
-    <section id="voicePanel" class="settingsVoice" aria-label="Voice settings">
+    <div class="bindBody">
+    <div class="bindTools"><h2 id="bindTitle">Settings</h2><span class="count">Changes stay on this PC</span>
+    <div class="settingsNav" role="group" aria-label="Settings section"><button id="generalTab" type="button" aria-pressed="true" aria-controls="generalPanel">General</button><button id="voiceTab" type="button" aria-pressed="false" aria-controls="voicePanel">Voice</button><button id="controlsTab" type="button" aria-pressed="false" aria-controls="controlsPanel">Controls</button><button id="wheelTab" type="button" aria-pressed="false" aria-controls="wheelPanel">Wheel</button></div>
+    <button id="settingsClose" class="quiet" type="button">Close <kbd>Esc</kbd></button></div>
+    <section id="generalPanel" class="settingsVoice" aria-label="General settings">
+      <div class="voiceList">
+      <h3 class="setGroup">You</h3>
+      <div class="voiceSetting"><div><label for="genRename">Name</label><small>The name other players see. Servers check it is free when you join.</small></div><div class="setValue"><b id="genName">No name yet</b><button id="genRename" type="button" class="quiet">Change name</button></div></div>
+      <div class="voiceSetting"><div><label id="genFluxerLabel">Fluxer account</label><small id="genFluxerNote">Some servers need it. Only servers you join with Fluxer get your account.</small></div><div class="setValue" id="genFluxer"></div></div>
+      <div class="voiceSetting"><div><label for="genCommunity">FasterMP community</label><small>Help, bug reports, news and the official servers, on Fluxer.</small></div><div class="setValue"><button id="genCommunity" type="button" class="quiet">Open our Fluxer</button></div></div>
+      <h3 class="setGroup">Name tags</h3>
+      <div class="voiceSetting"><div><label for="genTags">Show other players&rsquo; names</label><small>The names over other players&rsquo; heads.</small></div><input type="checkbox" id="genTags" class="toggle" role="switch"></div>
+      <div class="voiceSetting"><div><label for="genRange">Name distance</label><small id="genRangeHint">How far away names show.</small></div><div class="setRange"><input type="range" id="genRange"><output id="genRangeOut" for="genRange"></output></div></div>
+      <h3 class="setGroup">Joining</h3>
+      <div class="voiceSetting"><div><label for="genAutojoin">Join the last server at start</label><small>Once your world is up, FasterMP goes back to the server you were in last. Not in story mode.</small></div><input type="checkbox" id="genAutojoin" class="toggle" role="switch"></div>
+      <div class="voiceSetting"><div><label for="genPings">Show ping to servers</label><small>Asks each listed server how far it is while the browser is open. That shows them your internet address, as joining does.</small></div><input type="checkbox" id="genPings" class="toggle" role="switch"></div>
+      <div class="voiceSetting" id="genDiscordRow"><div><label for="genDiscord">Show FasterMP on Discord</label><small>Your Discord status shows you playing FasterMP, online or in story mode.</small></div><input type="checkbox" id="genDiscord" class="toggle" role="switch"></div>
+      <div class="voiceSetting"><div><label id="genModeLabel">Game mode</label><small id="genModeHint">Online is for servers. Story mode plays the story on your own, or on a story server with others. The game starts in the mode chosen here.</small></div><div class="setValue"><div class="segment" role="group" aria-labelledby="genModeLabel"><button id="genOnline" type="button" aria-pressed="true">Online</button><button id="genStory" type="button" aria-pressed="false">Story mode</button></div></div></div>
+      <div class="voiceSetting confirm" id="genModeAsk" hidden><div><label>Switch now?</label><small>Switching reloads your last save and leaves the server.</small></div><div class="setValue"><button id="genModeNo" type="button" class="quiet">No</button><button id="genModeYes" type="button" class="primary small">Yes, switch</button></div></div>
+      <h3 class="setGroup">Updates</h3>
+      <div class="voiceSetting"><div><label for="genUpdates">Update FasterMP automatically</label><small id="genUpdateNote">Updates come when you leave a server or start the game.</small></div><input type="checkbox" id="genUpdates" class="toggle" role="switch"></div>
+      <div class="voiceSetting"><div><label for="genCheck">This build</label><small id="genBuild"></small></div><div class="setValue"><button id="genCheck" type="button" class="quiet">Check for updates</button></div></div>
+      <h3 class="setGroup">Server browser</h3>
+      <div class="voiceSetting"><div><label for="genClassic">Classic view</label><small>The previous F8 menu. Its New browser button brings you back here.</small></div><div class="setValue"><button id="genClassic" type="button" class="quiet">Switch to Classic view</button></div></div>
+      </div>
+    </section>
+    <section id="wheelPanel" class="settingsVoice" aria-label="Wheel setup" hidden>
+      <div class="voiceList">
+      <p class="voiceLead">Wheel setup reads your wheel and pedals live while you turn and press them, so it opens in the classic menu. Back there brings you here again.</p>
+      <div class="voiceSetting"><div><label for="wheelOpen">Wheel and pedals</label><small>Preview controllers, calibrate separate pedals, and set your wheel&rsquo;s rotation.</small></div><div class="setValue"><button id="wheelOpen" type="button" class="primary small">Open wheel setup</button></div></div>
+      <div class="voiceSetting" id="playersRow" hidden><div><label for="playersOpen">Players on this server</label><small>Who is talking, their ping, muting them, and their IDs in chat.</small></div><div class="setValue"><button id="playersOpen" type="button" class="quiet">Open players</button></div></div>
+      </div>
+    </section>
+    <section id="voicePanel" class="settingsVoice" aria-label="Voice settings" hidden>
+      <div class="voiceList">
       <p class="voiceLead">Hold <kbd data-talk-key>N</kbd> to talk to players within 30 m. Hot mic needs the in-game indicator.</p>
+      <p class="voiceLead" id="voiceAway" hidden>You&rsquo;re not on a server with voice chat right now. These settings are saved on this PC and used on every server that has it.</p>
       <div class="voiceSetting"><div><label for="talkChange">Talk key</label><small>Hold it to talk. Use a key, a mouse side button or a controller button.</small></div><button id="talkChange" type="button"><kbd data-talk-key>N</kbd> Change</button></div>
       <div class="voiceSetting"><div><label for="voiceEnabled">Proximity voice</label><small>Turn nearby voice chat on or off.</small></div><select id="voiceEnabled"><option value="on">On</option><option value="off">Off</option></select></div>
-      <div class="voiceSetting"><div><label for="voiceHot">Hot mic (talk without a key)</label><small id="voiceHint"></small></div><input type="checkbox" id="voiceHot"></div>
+      <div class="voiceSetting"><div><label for="voiceHot">Hot mic (talk without a key)</label><small id="voiceHint"></small></div><input type="checkbox" id="voiceHot" class="toggle" role="switch"></div>
       <div class="voiceSetting"><div><label for="voiceNoise">Noise suppression</label><small>Reduce fan noise and keyboard sounds before sending your voice.</small></div><select id="voiceNoise"><option value="on">On</option><option value="off">Off</option></select></div>
       <div class="voiceSetting"><div><label for="voiceMic">Microphone boost</label><small>How loud you sound to others.</small></div><select id="voiceMic"></select></div>
       <div class="voiceSetting"><div><label for="voiceOutput">Voice playback</label><small>How loud nearby players sound to you.</small></div><select id="voiceOutput"></select></div>
+      </div>
       <div class="voiceFoot"><button id="voiceReset" type="button" class="quiet">Reset defaults</button><button id="voiceSave" type="button" class="primary">Save voice settings</button></div>
     </section>
     <section id="controlsPanel" class="settingsControls" aria-label="Control settings" hidden>
-    <div class="bindHead" aria-hidden="true"><span>Action</span><span>Keyboard</span><span>Controller</span><span>Wheel or joystick</span></div>
-    <div id="bindRows" class="bindRows"></div>
+    <div class="bindTable"><div class="bindHead" aria-hidden="true"><span>Action</span><span>Keyboard</span><span>Controller</span><span>Wheel or joystick</span></div>
+    <div id="bindRows" class="bindRows"></div></div>
     <footer class="bindFoot"><button type="button" class="quiet" id="bindReset">Reset defaults</button><button type="button" class="primary" id="bindCancel">Done</button></footer>
     </section>
-    <div id="bindStatus" class="bindStatus" role="status">Changes to your controls are saved at once.</div>
-    <p class="bindRecovery">Esc closes Settings. Ctrl + Shift + F8 releases a stuck overlay.</p>
+    </div>
+    <footer class="bindBar"><div id="bindStatus" class="bindStatus" role="status">Changes to your controls are saved at once.</div><p class="bindRecovery">Esc closes Settings. Ctrl + Shift + F8 releases a stuck overlay.</p></footer>
   </section>
-  <footer class="bar"><div id="status" role="status" aria-live="polite">Finding servers…</div><div class="keyboard"><span><kbd>D-pad</kbd> Move</span><span><kbd>A</kbd> Select</span><span><kbd>B</kbd> Back</span><span><kbd>X</kbd> Settings</span><span><kbd>Y</kbd> Guide</span></div></footer>
+  <footer class="bar"><div id="status" role="status" aria-live="polite">Finding servers…</div><div class="keyboard"><span><kbd>D-pad</kbd> Move</span><span><kbd>A</kbd> Select</span><span><kbd>B</kbd> Back</span><span><kbd>X</kbd> Settings</span><span><kbd>Y</kbd> Guide</span><span><kbd>LB</kbd> <kbd>RB</kbd> Tabs</span></div></footer>
 </div></body></html>

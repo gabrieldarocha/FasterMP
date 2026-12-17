@@ -73,6 +73,7 @@ stops.
 
 | Function | Arguments | Result and limits |
 |---|---|---|
+| `phone.state` | none | The phone in the player's hand: its state number and name (see [below](#the-phone-in-hand)). |
 | `phone.available` | none | Boolean: this build's phone can be changed. Check it first. |
 | `phone.app_add` | `name, words, icon?, screen?` | The new tile's id. `name` is your key for it; `words` its name on the home screen; `icon` a stock app whose icon it shows; `screen` the stock app whose screen it opens (without one, a launch opens nothing and comes as a `taken` event). Up to 12 apps. Shows from the next time the phone opens. |
 | `phone.app_remove` | `name` | Boolean: there was such an app. |
@@ -108,6 +109,47 @@ On a borrowed Settings screen the rows are: 0 and 1 the two rows (1 opens
 the list page when the app has one), 2 the section title (it cannot be
 chosen), 3 and 4 the extra rows.
 
+## The phone in hand
+
+The phone's screens are one half; the other is the phone as a thing in the
+player's hand. `phone.state()` gives its state, and the `phone_state` event
+comes each time it changes (once per change, before that frame's `tick`).
+Both work without the screen hook (`phone.available()` false) and only read:
+nothing here opens, closes or changes the phone.
+
+```lua
+on("phone_state", function(state, name)
+    if name == "camera" then
+        -- the player is taking a photo
+    elseif name == "away" then
+        -- the phone is put away
+    end
+end)
+```
+
+| State | Name | When |
+|---|---|---|
+| -1 | `away` | no phone in hand |
+| 9 | `home` | out, on the home screen or an app's screen |
+| 13 | `camera` | the Camera app |
+| 5 | `closing` | being put away after back |
+| 14 | `closing` | being put away from the camera |
+| 0 | `calling` | a contact was picked to call |
+| 4 | `call` | about 2 s later, until the call ends |
+
+These are from two runs on foot on build 194. The game has other states:
+their numbers come with a nil name. A call someone answers, the phone in a
+car and other apps have not been tried yet.
+
+Other players see it too. While the phone is out, each state the table
+names goes in the player's states (the `PHONE_HELD` capability, the `PH01`
+extension: one byte, nothing while the phone is away), and the copies of
+that player in the others' games take a phone out in the same state, change
+it with theirs and put it away. Only on foot: a copy in a vehicle has no
+phone. Games and servers from before it send and show nothing, and still
+play with those that do. Scripts cannot set it: it is the game's own
+phone, as the player uses it.
+
 ## Labels of the screens
 
 Find a screen's labels with the F9 console: `mod sixm gametext asked on`,
@@ -123,9 +165,25 @@ words). Pictures likewise: `mod sixm gamephone asked on|list`.
 | Gallery | `82ee0db3` | the head of an album ("Gallery") |
 | Gallery | `9530ab91`, `54f18f9a` | the full-screen viewer's two lines (the same for every photo) |
 
-Stock app ids in free roam: WhatUp `de4c1007`, Contacts `daaf4950`, Camera
-`25584db6`, Fitness `00945ad8`, Gallery `1a7e17bc`, Snapmatic `590c3b27`,
-News `6eaf6b7d`, Weather `5e18de2b`, Settings `a4feb6f7`.
+Stock app ids in free roam, in the order of the home grid (14 tiles on build
+194):
+
+| Tile | Id | App |
+|---|---|---|
+| 1 | `de4c1007` | WhatUp |
+| 2 | `bb08193c` | Scooter Bros |
+| 3 | `c703db5f` | RydeMe |
+| 4 | `daaf4950` | Contacts |
+| 5 | `25584db6` | Camera |
+| 6 | `0c727881` | BuckMe |
+| 7 | `00945ad8` | Fitness |
+| 8 | `1a7e17bc` | Gallery |
+| 9 | `590c3b27` | Snapmatic |
+| 10 | `6eaf6b7d` | News |
+| 11 | `5e18de2b` | Weather |
+| 12 | `67158214` | Vice City Real Estate (a list of eight rows) |
+| 13 | `c55f9698` | WAiNK (opening it puts the phone in state `0`, `calling`) |
+| 14 | `a4feb6f7` | Settings |
 
 ## Limits
 
@@ -161,7 +219,14 @@ events are sixm's own.
 F9 console, for finding labels, pictures and data of screens. They read the
 game's memory and some write it: for development only.
 
-Reading: `mod sixm gamephone status | log on|off | events | home | grid | objects | inventory on|off|save | asked on|off|list | appended on|off | deep <object> | dump <object> | dumpat <addr> | listat <addr> | fieldlog on|off`; `mod sixm gametext status | get <label> | asked on|off|list`.
+Reading: `mod sixm gamephone status | held [log on|off] | log on|off | events | home | grid | objects | inventory on|off|save | asked on|off|list | appended on|off | deep <object> | dump <object> | dumpat <addr> | listat <addr> | fieldlog on|off`; `mod sixm gametext status | get <label> | asked on|off|list`.
+
+The phone in the player's hand: `gamephone held` reads it once (state, active,
+mode, model, whether the ped can use the phone and its camera, the camera's
+lens and filter) from the MOBILE natives, and `gamephone held log on` writes a
+`phone held:` line to the log each time one of them changes. Nothing is
+written to the game. What the state numbers mean is still unchecked: see
+[the MOBILE natives](../../crates/larp-mod-api/natives/reference/MOBILE.md).
 
 Trying things without a resource: `gamephone add | borrow | texts | rows | picture | icon | remove | hide | show | take | give | capture | release | swap`; `gametext set | clear`.
 

@@ -4552,6 +4552,149 @@ pub mod draw {
     pub const IS_CONTROL_PRESSED: u64 = 0x6a8da5b50c5de432;
 }
 
+/// The `MOBILE` namespace.
+pub mod mobile {
+    /// `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)`
+    ///
+    /// title+0x4C135F0 -> 0x4C1FCD0. The state of the ped's phone: its phone component's +0x70, else a
+    /// phone task's +0x290; -1 when it has none. What each value means is not known yet. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (player, offline,
+    /// 2026-12-16): -1 no phone in hand; 9 out on the home screen or an app's screen; 13 the camera (Camera
+    /// launched); 5 putting it away after back; 14 between the camera and -1 (second run, 2026-12-17); 0
+    /// right after picking a contact to call, then 4 about 2 s later until the call ended (-1). Other
+    /// values not seen.
+    pub const _GET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xa0567ffc02a30d36;
+    /// `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)`
+    ///
+    /// Static only, title+0x4C16E80 -> 0x4C1A250. -1 takes the phone away (calls the destroy path with
+    /// false, false). A ped whose entity entry (title+0x4DA28F0) marks it kind 2 gets the state on its
+    /// phone component; any other ped is given a phone task with that state (title+0xD92EB0). Which values
+    /// are safe is not known. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    /// Live 194 (2026-12-17, on a clone and players' copies): does nothing on a ped with no phone; once
+    /// _CREATE_MOBILE_PHONE_FOR_PED made one, 9, 13, 14, 0, 4 and 5 each show (home, camera, call poses).
+    /// -1 does not put the phone away on a copy: use _DESTROY_MOBILE_PHONE_FOR_PED.
+    pub const _SET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xc0e4642e65478112;
+    /// `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)`
+    ///
+    /// title+0x4C18200 -> 0x5E90680. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true for 20 ms to 1 s at each change of state (a move between states under
+    /// way), false while the phone sits in one state or is away. Not 'the phone is out'.
+    pub const _IS_PED_MOBILE_PHONE_ACTIVE: u64 = 0x7030af245d52aa90;
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)`
+    ///
+    /// Static only, title+0x4C12940 -> 0x4C22140, which packs the arguments into the struct
+    /// _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS takes. The handler never reads slot 2. `model` goes through
+    /// the model store (title+0xBF810). Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194 (2026-12-17): (ped, 0, state, 0.0, false, the player's phone model
+    /// 27ff07a669b198f4, false) puts a phone in a clone's or a player copy's hand in that state.
+    /// _GET_MOBILE_PHONE_STATE_FOR_PED reads -1 on it for a frame or more after; a copy far off can read -1
+    /// for seconds.
+    pub const _CREATE_MOBILE_PHONE_FOR_PED: u64 = 0x2efdebb5cedc5aa1;
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS(Ped ped, Any params)`
+    ///
+    /// Static only, title+0x4C128E0 -> 0x4C221A0. `params` points at a struct: +0 state (int), +4 float, +8
+    /// bool, +10h phone model (u64), +18h bool; 0 does nothing. Name from NotHGM/gta6-hash-database (MIT;
+    /// sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS: u64 = 0x540105f37d54fe21;
+    /// `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)`
+    ///
+    /// Static only, title+0x4C12E30 -> 0x4C1A2F0. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage). Live 194 (2026-12-17): (ped, false, false) puts the phone away on a clone
+    /// or a player copy.
+    pub const _DESTROY_MOBILE_PHONE_FOR_PED: u64 = 0x90bbf18029130f9d;
+    /// `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)`
+    ///
+    /// Static only, title+0x4C18380 -> 0x4C18420. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage). Live 194 (2026-12-17): (ped, 9, false, 0.0) on a clone with a phone out
+    /// showed no difference.
+    pub const _SET_MOBILE_PHONE_TASK_STATE_FOR_PED: u64 = 0x5014cbd0304182e2;
+    /// `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)`
+    ///
+    /// title+0x4C13B90 -> 0x4C1F0F0. The phone component's +0x90; 0 for a ped without one or not of kind 2.
+    /// Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 until the
+    /// camera was first opened, 1 from then on (also after the phone was put away). Meaning not known.
+    pub const _GET_PLAYER_MOBILE_PHONE_MODE: u64 = 0xee08aeb317290c94;
+    /// `void _SET_PLAYER_MOBILE_PHONE_MODE(Ped ped, int mode)`
+    ///
+    /// Static only, title+0x4C17990 -> 0x4C190C0. Writes the phone component's +0x90, clamped to 0..2. Name
+    /// from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_PLAYER_MOBILE_PHONE_MODE: u64 = 0xfb2f78a04fc0c8ee;
+    /// `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)`
+    ///
+    /// title+0x4C18300 -> 0x4C18550. A 64-bit model hash, 0 for no ped. Name from NotHGM/gta6-hash-database
+    /// (MIT; sources onlymoisties, openrage). Live 194: 27ff07a669b198f4 for the player throughout, the
+    /// phone away or out.
+    pub const _GET_MOBILE_PHONE_MODEL_FOR_PED: u64 = 0xc9c4698b309482ae;
+    /// `Any _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE(Ped ped, int state)`
+    ///
+    /// Static only, title+0x4C18280 -> 0x4C18580. A 32-bit value (zero-extended), 0 for no ped. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE: u64 = 0x1dc671ca5dd91a31;
+    /// `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)`
+    ///
+    /// title+0x4C12660 -> 0x4C22CC0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true throughout on foot (in a car not tried).
+    pub const _CAN_PED_USE_MOBILE_PHONE: u64 = 0xc8fca87acd4a3fa2;
+    /// `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)`
+    ///
+    /// title+0x4C126C0 -> 0x4C22C80. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true throughout on foot.
+    pub const _CAN_PED_USE_PHONE_CAMERA: u64 = 0xca39fc3f1ee623a8;
+    /// `bool _CAN_PED_ENTER_MOBILE_PHONE_STATE(Ped ped, int state, bool p2)`
+    ///
+    /// Static only, title+0x4C12590 -> 0x18D5A00. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _CAN_PED_ENTER_MOBILE_PHONE_STATE: u64 = 0x6f1311684178a291;
+    /// `void _EXIT_CELL_CAM_FOR_PED(Ped ped)`
+    ///
+    /// Static only, title+0x4C13070 -> 0x4C202B0. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _EXIT_CELL_CAM_FOR_PED: u64 = 0x63f2cfdeda1dc8d3;
+    /// `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)`
+    ///
+    /// title+0x4C13170 -> 0x4C20210. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: 0 throughout, also with the camera open (whether the filter was changed is not
+    /// known).
+    pub const _GET_CELL_CAM_FILTER_INDEX: u64 = 0x19a0c5033bdc7ebe;
+    /// `int _GET_CELL_CAM_LENS_INDEX(Ped ped)`
+    ///
+    /// title+0x4C131D0 -> 0x4C201C0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: 0 throughout, also with the camera open (whether the lens was changed is not
+    /// known).
+    pub const _GET_CELL_CAM_LENS_INDEX: u64 = 0x94dee5e8b9daf941;
+    /// `int _GET_CELL_CAM_NUM_FILTERS(Ped ped)`
+    ///
+    /// Static only, title+0x4C13230 -> 0x4C20170. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_CELL_CAM_NUM_FILTERS: u64 = 0x82ed7fbc8826b3c3;
+    /// `int _GET_CELL_CAM_NUM_LENSES(Ped ped)`
+    ///
+    /// Static only, title+0x4C13290 -> 0x4C20110. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_CELL_CAM_NUM_LENSES: u64 = 0xed5232186b69fb6c;
+    /// `int _GET_MOBILE_PHONE_FILTER_COUNT()`
+    ///
+    /// Static only, title+0x4C135A0, a jump to title+0x24BC760. Takes nothing. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_MOBILE_PHONE_FILTER_COUNT: u64 = 0x7adc4412c0653115;
+}
+
 pub use audio::ACTIVATE_AUDIO_SLOWMO_MODE;
 pub use interior::ACTIVATE_INTERIOR_ENTITY_SET;
 pub use physics::ACTIVATE_PHYSICS;
@@ -5852,7 +5995,10 @@ pub use map::_BLIP_ADD_STYLE;
 pub use map::_BLIP_SET_STYLE;
 pub use graphics::_BLOCK_PICKUP_OBJECT_LIGHT;
 pub use hud::_BUSYSPINNER_SET_TEXT;
+pub use mobile::_CAN_PED_ENTER_MOBILE_PHONE_STATE;
 pub use ped::_CAN_PED_HEAR_TARGET_PED;
+pub use mobile::_CAN_PED_USE_MOBILE_PHONE;
+pub use mobile::_CAN_PED_USE_PHONE_CAMERA;
 pub use ped::_CHANGE_PED_STAMINA;
 pub use aitransport::_CLEAR_ALL_SEAT_PREFERENCE_SLOTS;
 pub use map::_CLEAR_BLIP;
@@ -5880,6 +6026,8 @@ pub use volume::_CREATE_ANTI_GRIEF_VOLUME;
 pub use entity::_CREATE_FOOTPATH_TRAIL;
 pub use law::_CREATE_GUARD_ZONE_FOR_ENTITY;
 pub use law::_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS;
+pub use mobile::_CREATE_MOBILE_PHONE_FOR_PED;
+pub use mobile::_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS;
 pub use audio::_CREATE_NEW_SCRIPTED_PED_AMBIENT_SPEECH;
 pub use ped::_CREATE_PED_2;
 pub use perschar::_CREATE_PERSISTENT_CHARACTER;
@@ -5908,6 +6056,7 @@ pub use entity::_DELETE_CARRIABLE;
 pub use perschar::_DELETE_PERSCHAR;
 pub use propset::_DELETE_PROP_SET;
 pub use task::_DELETE_SCENARIO_POINT;
+pub use mobile::_DESTROY_MOBILE_PHONE_FOR_PED;
 pub use ped::_DETACH_VOLUME_FROM_ENTITY;
 pub use graphics::_DISABLE_FAR_ARTIFICIAL_LIGHTS;
 pub use player::_DISABLE_PLAYER_INTERACTIVE_FOCUS_PRESET;
@@ -5920,6 +6069,7 @@ pub use law::_ENABLE_DISPATCH_LAW_2;
 pub use event::_EVENT_FLUSH_ALL_EVENT_TRACKERS;
 pub use event::_EVENT_GET_SOURCE_ENTITY_FROM_EVENT;
 pub use event::_EVENT_GET_TIME_SINCE_EVENT;
+pub use mobile::_EXIT_CELL_CAM_FOR_PED;
 pub use ped::_FAKE_SET_PED_LOCO_INJURED;
 pub use entity::_FIND_ENTITY_LOOTING_PED;
 pub use perschar::_FORCE_DESPAWN_PERSCHAR;
@@ -5936,6 +6086,10 @@ pub use weapon::_GET_BEST_PED_WEAPON_IN_INVENTORY;
 pub use ped::_GET_BLOCKING_OF_NON_TEMPORARY_EVENTS;
 pub use ped::_GET_CARRIER_AS_HUMAN;
 pub use ped::_GET_CARRIER_AS_PED;
+pub use mobile::_GET_CELL_CAM_FILTER_INDEX;
+pub use mobile::_GET_CELL_CAM_LENS_INDEX;
+pub use mobile::_GET_CELL_CAM_NUM_FILTERS;
+pub use mobile::_GET_CELL_CAM_NUM_LENSES;
 pub use entity::_GET_COLLISION_INTENSITY;
 pub use hud::_GET_COLOR_FROM_NAME;
 pub use player::_GET_CONSTRUCTED_DISCOVERED_CHARACTER_NAME;
@@ -5973,6 +6127,10 @@ pub use inventory::_GET_ITEM_ROLE_MAX_LEVEL_COUNT;
 pub use inventory::_GET_ITEM_SLOT_MAX_COUNT;
 pub use misc::_GET_ITEM_TYPE;
 pub use audio::_GET_LAST_PLAYED_SPEECH_FOR_PED;
+pub use mobile::_GET_MOBILE_PHONE_FILTER_COUNT;
+pub use mobile::_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE;
+pub use mobile::_GET_MOBILE_PHONE_MODEL_FOR_PED;
+pub use mobile::_GET_MOBILE_PHONE_STATE_FOR_PED;
 pub use misc::_GET_NEXT_WEATHER_TYPE_HASH_NAME;
 pub use misc::_GET_NUMBER_OF_BULLETS_IMPACTED_ENTITY;
 pub use vehicle::_GET_NUM_CARS_FROM_TRAIN_CONFIG;
@@ -6010,6 +6168,7 @@ pub use perschar::_GET_PERSCHAR_OUTFIT;
 pub use perschar::_GET_PERSCHAR_PED_INDEX;
 pub use entity::_GET_PINNED_MAP_ENTITY;
 pub use player::_GET_PLAYER_FREE_AIM_CLOSEST_ENTITY;
+pub use mobile::_GET_PLAYER_MOBILE_PHONE_MODE;
 pub use misc::_GET_PREV_WEATHER_TYPE_HASH_NAME;
 pub use task::_GET_SCENARIO_POINT_COORDS;
 pub use task::_GET_SCENARIO_POINT_ENTITY;
@@ -6092,6 +6251,7 @@ pub use ped::_IS_PED_IN_NAVIGABLE_WATER;
 pub use ped::_IS_PED_IN_POINT;
 pub use ped::_IS_PED_LEADING_ANY_GROUP;
 pub use task::_IS_PED_LOOKING_AT_COORD;
+pub use mobile::_IS_PED_MOBILE_PHONE_ACTIVE;
 pub use aitransport::_IS_PED_ON_TRANSPORT_ENTITY;
 pub use ped::_IS_PED_USING_ACTION_MODE_2;
 pub use ped::_IS_PED_VISIBILITY_TRACKED;
@@ -6267,6 +6427,8 @@ pub use player::_SET_MAX_WANTED_LEVEL_2;
 pub use clock::_SET_MILLISECONDS_PER_GAME_MINUTE;
 pub use map::_SET_MINIMAP_FOW_SHOULD_UPDATE;
 pub use map::_SET_MINIMAP_ZONE;
+pub use mobile::_SET_MOBILE_PHONE_STATE_FOR_PED;
+pub use mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED;
 pub use object::_SET_OBJECT_BREAK_SCALE;
 pub use object::_SET_OBJECT_BURN_LEVEL;
 pub use object::_SET_OBJECT_INTERACTION_PRESET;
@@ -6313,6 +6475,7 @@ pub use player::_SET_PLAYER_DEFENSE_TYPE_MODIFIER;
 pub use ped::_SET_PLAYER_GREET_DISABLED_FOR_PED;
 pub use player::_SET_PLAYER_HAS_DISCOVERED_CHARACTER_NAME_SP;
 pub use player::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER;
+pub use mobile::_SET_PLAYER_MOBILE_PHONE_MODE;
 pub use ped::_SET_REMOVE_PED_NETWORKED;
 pub use task::_SET_SCENARIO_GROUP_ENABLED_HASH;
 pub use task::_SET_SCENARIO_POINT_ACTIVE;
@@ -8299,6 +8462,26 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("DRAW", "DISABLE_CONTROL_ACTION", 0xf863094301664992),
     ("DRAW", "IS_CONTROL_JUST_PRESSED", 0xe224b6d0a7fbe8ef),
     ("DRAW", "IS_CONTROL_PRESSED", 0x6a8da5b50c5de432),
+    ("MOBILE", "_GET_MOBILE_PHONE_STATE_FOR_PED", 0xa0567ffc02a30d36),
+    ("MOBILE", "_SET_MOBILE_PHONE_STATE_FOR_PED", 0xc0e4642e65478112),
+    ("MOBILE", "_IS_PED_MOBILE_PHONE_ACTIVE", 0x7030af245d52aa90),
+    ("MOBILE", "_CREATE_MOBILE_PHONE_FOR_PED", 0x2efdebb5cedc5aa1),
+    ("MOBILE", "_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS", 0x540105f37d54fe21),
+    ("MOBILE", "_DESTROY_MOBILE_PHONE_FOR_PED", 0x90bbf18029130f9d),
+    ("MOBILE", "_SET_MOBILE_PHONE_TASK_STATE_FOR_PED", 0x5014cbd0304182e2),
+    ("MOBILE", "_GET_PLAYER_MOBILE_PHONE_MODE", 0xee08aeb317290c94),
+    ("MOBILE", "_SET_PLAYER_MOBILE_PHONE_MODE", 0xfb2f78a04fc0c8ee),
+    ("MOBILE", "_GET_MOBILE_PHONE_MODEL_FOR_PED", 0xc9c4698b309482ae),
+    ("MOBILE", "_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE", 0x1dc671ca5dd91a31),
+    ("MOBILE", "_CAN_PED_USE_MOBILE_PHONE", 0xc8fca87acd4a3fa2),
+    ("MOBILE", "_CAN_PED_USE_PHONE_CAMERA", 0xca39fc3f1ee623a8),
+    ("MOBILE", "_CAN_PED_ENTER_MOBILE_PHONE_STATE", 0x6f1311684178a291),
+    ("MOBILE", "_EXIT_CELL_CAM_FOR_PED", 0x63f2cfdeda1dc8d3),
+    ("MOBILE", "_GET_CELL_CAM_FILTER_INDEX", 0x19a0c5033bdc7ebe),
+    ("MOBILE", "_GET_CELL_CAM_LENS_INDEX", 0x94dee5e8b9daf941),
+    ("MOBILE", "_GET_CELL_CAM_NUM_FILTERS", 0x82ed7fbc8826b3c3),
+    ("MOBILE", "_GET_CELL_CAM_NUM_LENSES", 0xed5232186b69fb6c),
+    ("MOBILE", "_GET_MOBILE_PHONE_FILTER_COUNT", 0x7adc4412c0653115),
 ];
 
 /// A native's hash by its name (any case; `NAMESPACE::NAME` works too).

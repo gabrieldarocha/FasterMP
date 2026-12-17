@@ -307,7 +307,7 @@ mod win {
                 let msg = &*(message as *const MSG);
                 let mut origin = POINT { x: 0, y: 0 };
                 ClientToScreen(msg.hwnd, &mut origin);
-                crate::nui_input::record(msg.message, msg.wParam, msg.lParam, (origin.x, origin.y));
+                crate::nui_input::record(msg.message, msg.wParam, msg.lParam, (origin.x, origin.y), msg.time);
             }
             if code >= 0 && removed == PM_REMOVE && message != 0 && BLOCKED.load(Ordering::Acquire) {
                 let msg = &mut *(message as *mut MSG);

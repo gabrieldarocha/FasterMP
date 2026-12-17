@@ -5,6 +5,7 @@
 import * as store from "../lib/store.js";
 import { CLOCK_SLACK, KEEP_FOR, fromAddress, listingOf, signedBy } from "../lib/listing.js";
 import { readBoundedBody, readLimits } from "../lib/limits.js";
+import { REFUSED, current, verdict } from "../lib/moderation.js";
 
 const json = (status, body, extraHeaders = {}) =>
   new Response(JSON.stringify(body), {
@@ -58,6 +59,10 @@ export async function POST(request) {
   const listing = listingOf(p, ip);
   if (typeof listing === "string") return json(400, { error: listing });
   const entry = { ...listing, key: p.key, time: p.time, seen: now, since: before?.since ?? now };
+  // Blocked by moderation.json: one plain answer whatever the rule, which an
+  // old sixm-server already prints as "not listed: the list said 403 ...".
+  // `ip` is not stored in the listing: the store keeps it apart as `ownerIp`.
+  if (verdict(current(), entry, ip).block) return json(403, { error: REFUSED });
   const put = await store.put(p.key, entry, KEEP_FOR, {
     ownerIp: ip,
     maxServers: limits.maxServers,

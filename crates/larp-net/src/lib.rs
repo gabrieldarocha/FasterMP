@@ -30,6 +30,7 @@ pub mod list;
 pub mod names;
 pub mod meet;
 pub mod nearby;
+pub mod ping;
 mod outbox;
 pub mod portmap;
 pub mod socket;
@@ -253,6 +254,40 @@ mod tests {
         b.close();
         assert!(wait_for(&a, |v| v.players.is_empty()).players.is_empty(), "a saw b leave");
         drop(a);
+        drop(server);
+    }
+
+    /// The phone in a player's hand reaches the others while it is out; a
+    /// game from before the bit sends none, and its states still pass.
+    #[test]
+    fn the_phone_in_hand_reaches_others_and_an_old_game_sends_none() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+        let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
+        let addr = server.addr.to_string();
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        assert_ne!(wait_for(&a, |v| v.id.is_some()).mod_bits & world::PHONE_HELD, 0);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let bob = wait_for(&b, |v| v.id.is_some()).id.unwrap();
+        let old = Client::connect_without_phone(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let vo = wait_for(&old, |v| v.id.is_some());
+        assert_eq!(vo.mod_bits & world::PHONE_HELD, 0);
+        let old_id = vo.id.unwrap();
+
+        b.send_state(PlayerState { seq: 1, pos: [1.0, 0.0, 0.0], phone: Some(9), ..PlayerState::default() });
+        let va = wait_for(&a, |v| v.states.get(&bob).is_some_and(|s| s.0.phone == Some(9)));
+        assert_eq!(va.states[&bob].0.phone, Some(9));
+        // The old game hears the state; it reads no phone in it (it cannot).
+        assert!(wait_for(&old, |v| v.states.contains_key(&bob)).states.contains_key(&bob));
+        b.send_state(PlayerState { seq: 2, pos: [1.0, 0.0, 0.0], phone: None, ..PlayerState::default() });
+        let va = wait_for(&a, |v| v.states.get(&bob).is_some_and(|s| s.0.seq == 2));
+        assert_eq!(va.states[&bob].0.phone, None, "put away");
+
+        old.send_state(PlayerState { seq: 1, pos: [2.0, 0.0, 0.0], phone: Some(13), ..PlayerState::default() });
+        let va = wait_for(&a, |v| v.states.contains_key(&old_id));
+        assert_eq!(va.states[&old_id].0.pos, [2.0, 0.0, 0.0]);
+        assert_eq!(va.states[&old_id].0.phone, None, "not agreed, not sent");
+        drop((a, b, old));
         drop(server);
     }
 
@@ -2311,7 +2346,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false
@@ -3801,7 +3836,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_wanted_clamps_level_six_to_max_wanted_level_and_respects_quiet_zones() {
+    fn shared_wanted_supports_six_stars_respects_max_wanted_and_quiet_zones() {
         let (_rt, server, addr) = serve();
         let h = server.handle();
         let driver = Client::connect(&addr, "driver", Identity::generate().unwrap()).unwrap();
@@ -3831,7 +3866,7 @@ mod tests {
         });
         until(|| h.seat(a) == Some(Some((car, true))) && h.seat(b) == Some(Some((car, false))));
 
-        // Omitting World::max_wanted still caps shared stars at MAX_WANTED_LEVEL (5), never 6.
+        // Omitting World::max_wanted preserves full 6-star shared rides (MAX_WANTED_LEVEL == 6).
         driver.report_wanted(car, 6);
         driver.spawn_object(ObjectKind::Vehicle, 100, [0.0; 3], 0.0);
         wait_for(&rider, |v| v.objects.len() == 2);
@@ -3839,7 +3874,25 @@ mod tests {
         let v = wait_for(&rider, |v| v.shared_wanted.is_some());
         assert_eq!(
             v.shared_wanted.map(|(o, from, n, _)| (o, from, n)),
-            Some((car, a, MAX_WANTED_LEVEL)),
+            Some((car, a, 6)),
+        );
+
+        // Lowering World::max_wanted clamps shared stars to the new cap.
+        h.set_world(|w| w.max_wanted = Some(4));
+        wait_for(&rider, |v| {
+            v.world.is_some_and(|(w, _)| w.effective_max_wanted() == 4)
+        });
+        // Reset ride peak to 0, then report 6 again: passenger receives 4.
+        driver.report_wanted(car, 0);
+        rider.report_wanted(car, 0);
+        rider.report_wanted(car, 6);
+        rider.spawn_object(ObjectKind::Vehicle, 103, [0.0; 3], 0.0);
+        wait_for(&driver, |v| v.objects.len() == 3);
+        driver.report_wanted(car, 0);
+        let dv = wait_for(&driver, |v| v.shared_wanted.is_some());
+        assert_eq!(
+            dv.shared_wanted.map(|(o, from, n, _)| (o, from, n)),
+            Some((car, b, 4)),
         );
 
         // Turning zone 0 quiet stops shared stars too.
@@ -3849,11 +3902,14 @@ mod tests {
         });
         rider.report_wanted(car, 4);
         rider.spawn_object(ObjectKind::Vehicle, 101, [0.0; 3], 0.0);
-        wait_for(&driver, |v| v.objects.len() == 3);
+        wait_for(&driver, |v| v.objects.len() == 4);
         driver.report_wanted(car, 0);
         driver.spawn_object(ObjectKind::Vehicle, 102, [0.0; 3], 0.0);
-        wait_for(&rider, |v| v.objects.len() == 4);
-        assert!(driver.view().shared_wanted.is_none());
+        wait_for(&rider, |v| v.objects.len() == 5);
+        assert_eq!(
+            driver.view().shared_wanted.map(|(o, from, n, _)| (o, from, n)),
+            Some((car, b, 4)),
+        );
         drop((driver, rider, server));
     }
 

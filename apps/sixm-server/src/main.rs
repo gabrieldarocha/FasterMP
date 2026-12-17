@@ -148,11 +148,11 @@ struct Args {
     /// Free roam pedestrian cap, from 0 to 1.
     #[arg(long, default_value = "1")]
     people: larp_net::proto::Density,
-    /// Highest wanted level allowed when wanted is enabled, from 0 to 5.
+    /// Highest wanted level allowed when wanted is enabled, from 0 to 6.
     #[arg(
         long,
         default_value_t = larp_net::MAX_WANTED_LEVEL,
-        value_parser = clap::value_parser!(u8).range(0..=5),
+        value_parser = clap::value_parser!(u8).range(0..=6),
     )]
     max_wanted: u8,
     /// Players near each other each keep their own people instead of sharing one set.
@@ -313,6 +313,10 @@ enum Command {
         /// A path's driver opens two doors for S of every 2S seconds.
         #[arg(long, default_value_t = 0.0)]
         doors_every: f32,
+        /// On foot, the phone in hand: out on its home screen, then the
+        /// camera, then a call, then away, this many seconds each (0: never).
+        #[arg(long, default_value_t = 0.0)]
+        phone_every: f32,
         /// The weapon the bot carries (a hash in hex).
         #[arg(long, default_value = "0", value_parser = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16))]
         weapon: u64,
@@ -637,7 +641,7 @@ fn main() {
         Some(Command::Check) => host_check::before(args, &given),
         Some(Command::Open { link }) => links::open(&link),
         Some(Command::Bot {
-            rig, server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, event, event_args, event_every, people, people_churn, cars,
+            rig, server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, phone_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, event, event_args, event_every, people, people_churn, cars,
         }) => {
             if rig.requested() { return rig.run(&server); }
             let model = model.and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
@@ -648,7 +652,7 @@ fn main() {
                 },
                 None => None,
             };
-            let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, wait_rider };
+            let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, phone_every, weapon, wait_rider };
             let fight = Fight { hit, hit_every, shoot_npcs, damage, die_every, own_car };
             let event = match event_plan(event, event_args, event_every) {
                 Ok(e) => e,
@@ -949,7 +953,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
                 Some(n) if n <= larp_net::MAX_WANTED_LEVEL => {
                     wanted_status(&server.set_world(|w| w.max_wanted = Some(n)))
                 }
-                _ => "use: wanted [on|off|max 0..5]".into(),
+                _ => "use: wanted [on|off|max 0..6]".into(),
             },
         },
         "anticheat" => match rest {
@@ -989,7 +993,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..5] | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..6] | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -1549,6 +1553,7 @@ struct Moves {
     aim_every: f32,
     weapon: u64,
     doors_every: f32,
+    phone_every: f32,
     wait_rider: bool,
 }
 
@@ -1572,6 +1577,10 @@ impl Moves {
             }
         }
         if s.flags & f::IN_VEHICLE == 0 {
+            if self.phone_every > 0.0 {
+                // Home screen, camera, a call, away.
+                s.phone = [Some(9), Some(13), Some(4), None][(t / self.phone_every) as usize % 4];
+            }
             // A jump lasts about 0.8 s.
             if self.jump_every > 0.0 && t % self.jump_every < 0.8 {
                 s.flags |= f::JUMPING;
@@ -2424,18 +2433,24 @@ mod wanted_console_tests {
         };
         assert_eq!(
             admin(&server, &admins, "wanted").as_deref(),
-            Some("wanted: on (max 5)")
+            Some("wanted: on (max 6)")
         );
         assert!(
             admin(&server, &admins, "world")
                 .unwrap()
-                .contains("wanted on (max 5)")
+                .contains("wanted on (max 6)")
         );
         assert!(
             admin(&server, &admins, "help")
                 .unwrap()
-                .contains("wanted [on|off|max 0..5]")
+                .contains("wanted [on|off|max 0..6]")
         );
+
+        assert_eq!(
+            admin(&server, &admins, "wanted max 6").as_deref(),
+            Some("wanted: on (max 6)")
+        );
+        assert_eq!(server.world().max_wanted, Some(6));
 
         assert_eq!(
             admin(&server, &admins, "wanted max 3").as_deref(),
@@ -2468,14 +2483,14 @@ mod wanted_console_tests {
         assert_eq!(server.world().max_wanted, Some(3));
 
         for bad in [
-            "wanted max 6",
+            "wanted max 7",
             "wanted max -1",
             "wanted max",
             "wanted maybe",
         ] {
             assert_eq!(
                 admin(&server, &admins, bad).as_deref(),
-                Some("use: wanted [on|off|max 0..5]"),
+                Some("use: wanted [on|off|max 0..6]"),
                 "{bad}"
             );
         }

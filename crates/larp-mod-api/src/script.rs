@@ -7839,3 +7839,104 @@ pub mod draw {
     }
 }
 
+/// The `MOBILE` namespace.
+pub mod mobile {
+    use crate::{Args, Guid, Mod, Vector3};
+    /// `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)`
+    pub fn get_mobile_phone_state_for_ped(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_MOBILE_PHONE_STATE_FOR_PED, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)`
+    pub fn set_mobile_phone_state_for_ped(m: &Mod, ped: Guid, state: i32) -> Option<()> {
+        m.call(crate::natives::mobile::_SET_MOBILE_PHONE_STATE_FOR_PED, &Args::new().guid(ped).int(state)).map(|_| ())
+    }
+    /// `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)`
+    pub fn is_ped_mobile_phone_active(m: &Mod, ped: Guid) -> Option<bool> {
+        m.call(crate::natives::mobile::_IS_PED_MOBILE_PHONE_ACTIVE, &Args::new().guid(ped)).map(|r| r.bool())
+    }
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)`
+    pub fn create_mobile_phone_for_ped(m: &Mod, ped: Guid, unused: u64, state: i32, p3: f32, p4: bool, model: u64, p6: bool) -> Option<()> {
+        m.call(crate::natives::mobile::_CREATE_MOBILE_PHONE_FOR_PED, &Args::new().guid(ped).u64(unused).int(state).float(p3).bool(p4).u64(model).bool(p6)).map(|_| ())
+    }
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS(Ped ped, Any params)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn create_mobile_phone_for_ped_with_params(m: &Mod, ped: Guid, params: u64) -> Option<()> {
+        m.call(crate::natives::mobile::_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS, &Args::new().guid(ped).u64(params)).map(|_| ())
+    }
+    /// `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)`
+    pub fn destroy_mobile_phone_for_ped(m: &Mod, ped: Guid, p1: bool, p2: bool) -> Option<()> {
+        m.call(crate::natives::mobile::_DESTROY_MOBILE_PHONE_FOR_PED, &Args::new().guid(ped).bool(p1).bool(p2)).map(|_| ())
+    }
+    /// `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)`
+    pub fn set_mobile_phone_task_state_for_ped(m: &Mod, ped: Guid, state: i32, p2: bool, p3: f32) -> Option<()> {
+        m.call(crate::natives::mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED, &Args::new().guid(ped).int(state).bool(p2).float(p3)).map(|_| ())
+    }
+    /// `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)`
+    pub fn get_player_mobile_phone_mode(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_PLAYER_MOBILE_PHONE_MODE, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `void _SET_PLAYER_MOBILE_PHONE_MODE(Ped ped, int mode)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_player_mobile_phone_mode(m: &Mod, ped: Guid, mode: i32) -> Option<()> {
+        m.call(crate::natives::mobile::_SET_PLAYER_MOBILE_PHONE_MODE, &Args::new().guid(ped).int(mode)).map(|_| ())
+    }
+    /// `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)`
+    pub fn get_mobile_phone_model_for_ped(m: &Mod, ped: Guid) -> Option<u64> {
+        m.call(crate::natives::mobile::_GET_MOBILE_PHONE_MODEL_FOR_PED, &Args::new().guid(ped)).map(|r| r.0[0])
+    }
+    /// `Any _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE(Ped ped, int state)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_mobile_phone_item_interaction_for_state(m: &Mod, ped: Guid, state: i32) -> Option<u64> {
+        m.call(crate::natives::mobile::_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE, &Args::new().guid(ped).int(state)).map(|r| r.0[0])
+    }
+    /// `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)`
+    pub fn can_ped_use_mobile_phone(m: &Mod, ped: Guid) -> Option<bool> {
+        m.call(crate::natives::mobile::_CAN_PED_USE_MOBILE_PHONE, &Args::new().guid(ped)).map(|r| r.bool())
+    }
+    /// `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)`
+    pub fn can_ped_use_phone_camera(m: &Mod, ped: Guid) -> Option<bool> {
+        m.call(crate::natives::mobile::_CAN_PED_USE_PHONE_CAMERA, &Args::new().guid(ped)).map(|r| r.bool())
+    }
+    /// `bool _CAN_PED_ENTER_MOBILE_PHONE_STATE(Ped ped, int state, bool p2)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn can_ped_enter_mobile_phone_state(m: &Mod, ped: Guid, state: i32, p2: bool) -> Option<bool> {
+        m.call(crate::natives::mobile::_CAN_PED_ENTER_MOBILE_PHONE_STATE, &Args::new().guid(ped).int(state).bool(p2)).map(|r| r.bool())
+    }
+    /// `void _EXIT_CELL_CAM_FOR_PED(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn exit_cell_cam_for_ped(m: &Mod, ped: Guid) -> Option<()> {
+        m.call(crate::natives::mobile::_EXIT_CELL_CAM_FOR_PED, &Args::new().guid(ped)).map(|_| ())
+    }
+    /// `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)`
+    pub fn get_cell_cam_filter_index(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_CELL_CAM_FILTER_INDEX, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `int _GET_CELL_CAM_LENS_INDEX(Ped ped)`
+    pub fn get_cell_cam_lens_index(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_CELL_CAM_LENS_INDEX, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `int _GET_CELL_CAM_NUM_FILTERS(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_cell_cam_num_filters(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_CELL_CAM_NUM_FILTERS, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `int _GET_CELL_CAM_NUM_LENSES(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_cell_cam_num_lenses(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_CELL_CAM_NUM_LENSES, &Args::new().guid(ped)).map(|r| r.int())
+    }
+    /// `int _GET_MOBILE_PHONE_FILTER_COUNT()`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_mobile_phone_filter_count(m: &Mod) -> Option<i32> {
+        m.call(crate::natives::mobile::_GET_MOBILE_PHONE_FILTER_COUNT, &Args::new()).map(|r| r.int())
+    }
+}
+
