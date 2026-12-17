@@ -300,7 +300,7 @@
 | A6F550B006AEC831 |  | slots `v` -> `q` |  | title+0x4a8a660 |
 | 75184D8663916D1F |  | slots `v` -> `q` |  | title+0x4a8a6c0 |
 | 355B131B1FAD3E4E | IS_VEHICLE_SEAT_FREE | bool IS_VEHICLE_SEAT_FREE(Vehicle p0, int p1) | db | title+0x4a8a720 |
-| C32047AEEAF9E21B | IS_VEHICLE_SIREN_AUDIO_ON | bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle) | untested | title+0x4a8a780 (catalog.tsv: VEHICLE, real, slots v -> q), between IS_VEHICLE_SEAT_FREE and IS_VEHICLE_SIREN_ON in handler order. Queries whether the vehicle's siren audio is on. Not individually live-tested in isolation yet. |
+| C32047AEEAF9E21B |  | slots `v` -> `q` |  | title+0x4a8a780 |
 | 2BD8340A7E0612F6 | IS_VEHICLE_SIREN_ON | bool IS_VEHICLE_SIREN_ON(Vehicle vehicle) | ours | title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's emergency lights are on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran). |
 | 72A056E47F0055EC |  | slots `v` -> `q` |  | title+0x4a8a840 |
 | 14E9193CDDCCA2CF |  | slots `v` -> `q` |  | title+0x4a8a8a0 |
@@ -450,7 +450,7 @@
 | A6EC0A6FABFA920B |  | slots `v i` -> `-` |  | title+0x4a91910 |
 | F93F240A8AF21800 |  | slots `i i` -> `-` |  | title+0x4a91970 |
 | 0598EEF1F76C2504 | SET_VEHICLE_AI_CAN_USE_EXCLUSIVE_SEATS | void SET_VEHICLE_AI_CAN_USE_EXCLUSIVE_SEATS(Vehicle p0, bool p1) | db | title+0x4a919c0 |
-| 313396396BBC68B5 | SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON | void SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON(Vehicle vehicle, bool toggle) | untested | title+0x4a91a20 (catalog.tsv: VEHICLE, real, slots v i -> -), between SET_VEHICLE_AI_CAN_USE_EXCLUSIVE_SEATS and SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON in handler order. Toggles acting as if the vehicle has its siren on. Not individually live-tested in isolation yet. |
+| 313396396BBC68B5 |  | slots `v i` -> `-` |  | title+0x4a91a20 |
 | 17DF6BE4854EEE0A |  | slots `v i` -> `-` |  | title+0x4a91a80 |
 | CEE10C4718B0D4AD |  | slots `v i` -> `-` |  | title+0x4a91ae0 |
 | 10F7701F2CDFDC59 |  | slots `v i` -> `-` |  | title+0x4a91b40 |
@@ -524,7 +524,7 @@
 | 588ADBCC60B33179 |  | slots `v i` -> `-` |  | title+0x4a934e0 |
 | 3B1668EF6E41AE51 | SET_VEHICLE_HANDBRAKE | void SET_VEHICLE_HANDBRAKE(Vehicle p0, bool p1) | db | title+0x4a93540 |
 | 12C6863A44A5C057 | SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER | void SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(Vehicle p0, bool p1) | db | title+0x4a935a0 |
-| A8F21F3C1960BF50 | SET_VEHICLE_HAS_MUTED_SIRENS | void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool toggle) | untested | title+0x4a93600 (catalog.tsv: VEHICLE, real, slots v i -> -), between SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER and SET_VEHICLE_HAS_STRONG_AXLES in handler order. Toggles muted sirens on the vehicle. Not individually live-tested in isolation yet. |
+| A8F21F3C1960BF50 |  | slots `v i` -> `-` |  | title+0x4a93600 |
 | F407B85AD006F6F0 |  | slots `v` -> `-` |  | title+0x4a93660 |
 | 5BA55E03DADDAC37 | SET_VEHICLE_HAS_STRONG_AXLES | void SET_VEHICLE_HAS_STRONG_AXLES(Vehicle p0, bool p1) | db | title+0x4a936c0 |
 | FD75FA0D36FC7AA1 | SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS | void SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS(Vehicle p0, bool p1) | db | title+0x4a93720 |

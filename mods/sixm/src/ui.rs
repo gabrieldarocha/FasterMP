@@ -955,6 +955,7 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     }
     let points = points_per_pixel(size, u.browser.size());
     mouse::start(status.window);
+    crate::quit::window_is(status.window);
     let nui_pointer = crate::nui_input::pointer();
     let (raw, mut clipboard) = input(m, u, size, status.window, points, screen);
     let context = u.context.clone();

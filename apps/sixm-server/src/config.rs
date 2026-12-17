@@ -183,6 +183,7 @@ pub struct Config {
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
+    anticheat: Option<bool>,
     resources: Option<String>,
     update_resources: Option<bool>,
     #[serde(default)]
@@ -397,6 +398,7 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     take!(resources);
     take!(empty_world);
     take!(first_join);
+    take!(anticheat);
     take!(introduce);
     take!(key);
     take!(max_wanted);
@@ -801,6 +803,20 @@ mod tests {
                 .try_get_matches_from(["sixm-server", "--max-wanted", "6"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn anticheat_defaults_off_and_flags_win() {
+        let state = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.anticheat
+        };
+        assert!(!state(&["sixm-server"], ""));
+        assert!(!state(&["sixm-server"], TEMPLATE));
+        assert!(state(&["sixm-server"], "anticheat = true\n"));
+        assert!(state(&["sixm-server", "--anticheat"], "anticheat = false\n"));
+        assert!(toml::from_str::<Config>("anticheat = \"yes\"").is_err());
     }
 
     #[test]

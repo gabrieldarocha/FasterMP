@@ -240,6 +240,7 @@ The console itself can always run everything.
 | `players` | who is in |
 | `admin`, `admin add <player>`, `admin remove <player>` | admins |
 | `time 18:30`, `weather rain` (fades in over 30 s), `weather instant rain`, `weather none`, `ambient on\|off`, `world` | the world |
+| `anticheat`, `anticheat on\|off` | opt-in server-side god mode anticheat; admins and resource-exempt players bypass it (`anticheat = true` in `server.toml` or `--anticheat` at start) |
 | `objects`, `remove <id>` | the shared cars and objects |
 | `resources` | the resources and whether they run |
 | `start <name>`, `stop <name>`, `restart <name>`, `refresh` | run them; `restart` after editing one sends players the new version at once; `refresh` looks for new folders |

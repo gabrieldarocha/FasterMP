@@ -1,8 +1,12 @@
 # SixM commands
 
-Press **T** and start with a slash for chat. In **F9** type the command
+Press **T** and start with a slash for chat. In **F9** type SixM's own commands
 without a slash or prefix. For example, `/players` asks the server; `players`
-shows your client's view. In a runner console that routes mod commands,
+shows your client's view. While you're on a server, F9 takes its commands too:
+with a slash as in the chat (`/players`), or without one when SixM has no command of that
+name. The answer comes where the server sends it, usually the chat. Off a
+server a slash changes nothing. `tp` follows the server's rule for the console's movement tools, typed either way,
+unless a resource has a `/tp` of its own. In a runner console that routes mod commands,
 use `mod sixm players`. Square brackets below mean optional; replace words
 like `id` with a value. See [playing](playing.md) for the keys.
 
@@ -104,6 +108,7 @@ apply, including permissions on commands sent through `execute`.
 | `autojoin` | `[on/off]` | Show or change whether to rejoin at startup. |
 | `discord` | `on` or `off` | Shows SixM on your Discord profile, or stops. On unless you turn it off. |
 | `disconnect` | none | Leave and clear the remembered server. |
+| `quit` | none | Close the game, as the cross of its window does. The server is told you left. |
 | `story` | `[on/off]` | Check mode, switch to story (on) or free roam (off). Switching loads your last save. |
 | `save` | `[new/own]` | Check which save free roam started from. It starts afresh from the save SixM brings every time it loads, and keeps nothing it saves. `own` starts it from a copy of your story instead, each time; `new` goes back to the save SixM brings. |
 | `players` | none | Show your session and visible players, including round trips when measured. |

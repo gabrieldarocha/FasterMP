@@ -978,8 +978,6 @@ pub struct VehicleLightsApplied {
     touched_high_beams: bool,
     touched_indicators: bool,
     siren_no_driver_on: bool,
-    siren_bypass_mp_on: bool,
-    siren_act_as_if_on: bool,
 }
 
 impl VehicleLightsApplied {
@@ -1028,18 +1026,6 @@ impl VehicleLightsApplied {
         if self.siren_no_driver_on && m.native_exists(n::SET_SIREN_WITH_NO_DRIVER) {
             m.call(
                 n::SET_SIREN_WITH_NO_DRIVER,
-                &Args::new().guid(veh).bool(false),
-            );
-        }
-        if self.siren_bypass_mp_on && m.native_exists(n::SET_SIREN_BYPASS_MP_DRIVER_CHECK) {
-            m.call(
-                n::SET_SIREN_BYPASS_MP_DRIVER_CHECK,
-                &Args::new().guid(veh).bool(false),
-            );
-        }
-        if self.siren_act_as_if_on && m.native_exists(n::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON) {
-            m.call(
-                n::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON,
                 &Args::new().guid(veh).bool(false),
             );
         }
@@ -1359,52 +1345,19 @@ fn read_vehicle_lights_raw(m: &Mod, veh: Guid) -> VehicleLightsRaw {
     read_vehicle_lights_raw_with_comp(m, veh).0
 }
 
-fn combine_siren_readback(
-    exact: Option<u8>,
-    siren_on: Option<bool>,
-    siren_audio_on: Option<bool>,
-) -> Option<SirenReadback> {
-    if let Some(level) = exact
-        && level > 0
-    {
-        return Some(SirenReadback::Exact(level));
+fn read_siren_level(m: &Mod, veh: Guid, comp_state_byte: Option<u8>) -> Option<SirenReadback> {
+    if let Some(b) = comp_state_byte {
+        return Some(SirenReadback::Exact(siren_state_of(b)));
     }
-    if siren_on == Some(true) || siren_audio_on == Some(true) {
-        return Some(SirenReadback::Active(true));
+    if let Some((b, _)) = read_lights_component(veh) {
+        return Some(SirenReadback::Exact(siren_state_of(b)));
     }
-    if let Some(0) = exact {
-        return Some(SirenReadback::Exact(0));
-    }
-    if siren_on.is_some() || siren_audio_on.is_some() {
-        return Some(SirenReadback::Active(false));
+    if m.native_exists(IS_VEHICLE_SIREN_ON) {
+        return m
+            .call(IS_VEHICLE_SIREN_ON, &Args::new().guid(veh))
+            .map(|r| SirenReadback::Active(r.bool()));
     }
     None
-}
-
-fn read_siren_level(m: &Mod, veh: Guid, comp_state_byte: Option<u8>) -> Option<SirenReadback> {
-    let exact = comp_state_byte
-        .or_else(|| read_lights_component(veh).map(|(b, _)| b))
-        .map(siren_state_of);
-    if let Some(level) = exact
-        && level > 0
-    {
-        return Some(SirenReadback::Exact(level));
-    }
-    let siren_on = m
-        .native_exists(IS_VEHICLE_SIREN_ON)
-        .then(|| {
-            m.call(IS_VEHICLE_SIREN_ON, &Args::new().guid(veh))
-                .map(|r| r.bool())
-        })
-        .flatten();
-    let siren_audio_on = m
-        .native_exists(n::IS_VEHICLE_SIREN_AUDIO_ON)
-        .then(|| {
-            m.call(n::IS_VEHICLE_SIREN_AUDIO_ON, &Args::new().guid(veh))
-                .map(|r| r.bool())
-        })
-        .flatten();
-    combine_siren_readback(exact, siren_on, siren_audio_on)
 }
 
 fn read_ped_pressing_horn(m: &Mod, ped: Guid) -> bool {
@@ -1832,34 +1785,6 @@ pub(crate) fn apply(
         applied.siren_state.check_drift(live_siren, now_ms);
     }
     if let Some(want_state) = applied.siren_state.due(want_siren_state, now_ms) {
-        let active = want_state != 0;
-        if active && m.native_exists(n::SET_VEHICLE_HAS_MUTED_SIRENS) {
-            m.call(
-                n::SET_VEHICLE_HAS_MUTED_SIRENS,
-                &Args::new().guid(veh).bool(false),
-            );
-        }
-        if m.native_exists(n::SET_SIREN_BYPASS_MP_DRIVER_CHECK) {
-            m.call(
-                n::SET_SIREN_BYPASS_MP_DRIVER_CHECK,
-                &Args::new().guid(veh).bool(active),
-            );
-            applied.siren_bypass_mp_on = active;
-        }
-        if m.native_exists(n::SET_SIREN_WITH_NO_DRIVER) {
-            m.call(
-                n::SET_SIREN_WITH_NO_DRIVER,
-                &Args::new().guid(veh).bool(active),
-            );
-            applied.siren_no_driver_on = active;
-        }
-        if m.native_exists(n::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON) {
-            m.call(
-                n::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON,
-                &Args::new().guid(veh).bool(active),
-            );
-            applied.siren_act_as_if_on = active;
-        }
         if m.native_exists(SET_EMERGENCY_VEHICLE_SIREN_STATE) {
             m.call(
                 SET_EMERGENCY_VEHICLE_SIREN_STATE,
@@ -1869,14 +1794,28 @@ pub(crate) fn apply(
                     .int(0)
                     .int(0),
             );
+            if m.native_exists(n::SET_SIREN_WITH_NO_DRIVER) {
+                m.call(
+                    n::SET_SIREN_WITH_NO_DRIVER,
+                    &Args::new().guid(veh).bool(want_state != 0),
+                );
+                applied.siren_no_driver_on = want_state != 0;
+            }
+            applied
+                .siren_state
+                .record(want_state, read_siren_level(m, veh, None));
+        } else {
+            if m.native_exists(n::SET_SIREN_WITH_NO_DRIVER) {
+                m.call(
+                    n::SET_SIREN_WITH_NO_DRIVER,
+                    &Args::new().guid(veh).bool(want_state != 0),
+                );
+                applied.siren_no_driver_on = want_state != 0;
+            }
+            applied
+                .siren_state
+                .record(want_state, read_siren_level(m, veh, None));
         }
-        if m.native_exists(SET_VEHICLE_SIREN) {
-            m.call(SET_VEHICLE_SIREN, &Args::new().guid(veh).bool(active));
-            applied.siren.applied = Some(active);
-        }
-        applied
-            .siren_state
-            .record(want_state, read_siren_level(m, veh, None));
     }
 
     // 2. Headlights, high beams & indicators with shared 250 ms hold readback.
@@ -2951,107 +2890,5 @@ mod tests {
         let calls = fake_host::take_calls();
         assert!(calls.iter().any(|(h, a)| *h == SET_HEADLIGHT_STATE_OF_VEHICLE && a[2] == 1));
         assert!(calls.iter().any(|(h, a)| *h == n::SET_VEHICLE_LIGHTS && a[2] == 1));
-    }
-
-    #[test]
-    fn combine_siren_readback_catches_ai_siren_or_audio_even_when_comp_byte_is_zero() {
-        // Exact non-zero component level always wins (preserves pattern 1..=5).
-        assert_eq!(
-            combine_siren_readback(Some(3), Some(false), Some(false)),
-            Some(SirenReadback::Exact(3))
-        );
-        // AI police car whose comp byte reads 0 while IS_VEHICLE_SIREN_ON or AUDIO is true.
-        assert_eq!(
-            combine_siren_readback(Some(0), Some(true), Some(false)),
-            Some(SirenReadback::Active(true))
-        );
-        assert_eq!(
-            combine_siren_readback(Some(0), Some(false), Some(true)),
-            Some(SirenReadback::Active(true))
-        );
-        // All off reports Exact(0) when component byte was readable.
-        assert_eq!(
-            combine_siren_readback(Some(0), Some(false), Some(false)),
-            Some(SirenReadback::Exact(0))
-        );
-        // Unreadable component falls back to boolean natives.
-        assert_eq!(
-            combine_siren_readback(None, Some(false), Some(true)),
-            Some(SirenReadback::Active(true))
-        );
-        assert_eq!(
-            combine_siren_readback(None, Some(false), Some(false)),
-            Some(SirenReadback::Active(false))
-        );
-        assert_eq!(combine_siren_readback(None, None, None), None);
-    }
-
-    #[test]
-    fn siren_apply_enables_unmute_mp_bypass_and_cleans_up_on_takeover() {
-        let m = fake_host::test_mod();
-        let car = Guid { low: 81, high: 82 };
-        let t0 = Instant::now();
-        let mut app = VehicleLightsApplied::default();
-        fake_host::set_siren_on(true);
-
-        let on = VehicleLights {
-            flags: light_flags::SIREN,
-            siren: 2,
-        };
-        apply(&m, car, Some(on), true, &mut app, t0);
-        let calls = fake_host::take_calls();
-        assert!(
-            calls
-                .iter()
-                .any(|(h, a)| *h == n::SET_VEHICLE_HAS_MUTED_SIRENS && a[2] == 0)
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|(h, a)| *h == n::SET_SIREN_BYPASS_MP_DRIVER_CHECK && a[2] == 1)
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|(h, a)| *h == n::SET_SIREN_WITH_NO_DRIVER && a[2] == 1)
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|(h, a)| *h == n::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON && a[2] == 1)
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|(h, a)| *h == SET_EMERGENCY_VEHICLE_SIREN_STATE && a[2] == 2)
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|(h, a)| *h == SET_VEHICLE_SIREN && a[2] == 1)
-        );
-
-        app.stop_horn_and_reset(&m, car);
-        let cleanup = fake_host::take_calls();
-        assert!(
-            cleanup
-                .iter()
-                .any(|(h, a)| *h == n::SET_SIREN_BYPASS_MP_DRIVER_CHECK && a[2] == 0)
-        );
-        assert!(
-            cleanup
-                .iter()
-                .any(|(h, a)| *h == n::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON && a[2] == 0)
-        );
-        assert!(
-            cleanup
-                .iter()
-                .any(|(h, a)| *h == n::SET_SIREN_WITH_NO_DRIVER && a[2] == 0)
-        );
-        assert!(
-            cleanup
-                .iter()
-                .any(|(h, a)| *h == SET_EMERGENCY_VEHICLE_SIREN_STATE && a[2] == 0)
-        );
     }
 }

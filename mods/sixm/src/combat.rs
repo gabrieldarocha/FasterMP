@@ -443,14 +443,14 @@ impl WantedTracker {
         Some((prev, clamped))
     }
 
-    fn enter_suppression(&mut self, cluster_level_hint: u8) -> bool {
+    fn enter_suppression(&mut self) -> bool {
         if self.was_suppressed {
             return false;
         }
         self.was_suppressed = true;
-        self.suppressed_level = self
-            .last_level
-            .max(cluster_level_hint.min(larp_net::MAX_WANTED_LEVEL));
+        // Preserve only this player's own wanted level so 0-star bystanders
+        // attached to a nearby pursuit cluster never inherit another player's stars.
+        self.suppressed_level = self.last_level;
         self.unsuppress_grace_until = None;
         self.was_arresting = false;
         true
@@ -1836,12 +1836,6 @@ fn apply_wanted(
         );
     }
     let is_law_owner = view.id.is_some() && view.law_owner == view.id;
-    let is_involved = view.id.is_some_and(|me| view.law_involved.contains(&me));
-    let cluster_level_hint = if is_involved {
-        view.law_cluster_level
-    } else {
-        0
-    };
     let cluster_level_if_owner = if is_law_owner {
         view.law_cluster_level
     } else {
@@ -1868,7 +1862,7 @@ fn apply_wanted(
             }
             let (just_suppressed, changed) = {
                 let mut c = combat();
-                let entered = c.wanted.enter_suppression(cluster_level_hint);
+                let entered = c.wanted.enter_suppression();
                 let changed = c.wanted.drain_pending_while_suppressed(unsuppressed_max);
                 (entered, changed)
             };
@@ -2356,9 +2350,9 @@ mod wanted_tests {
 
         // Player reaches 3 stars, then becomes a LAW_SYNC follower.
         assert_eq!(tracker.observe_polled_level(t0, 3), Some((0, 3)));
-        assert!(tracker.enter_suppression(3));
+        assert!(tracker.enter_suppression());
         assert!(
-            !tracker.enter_suppression(3),
+            !tracker.enter_suppression(),
             "re-entering suppression is a no-op"
         );
         assert_eq!(tracker.suppressed_level, 3);
@@ -2398,14 +2392,17 @@ mod wanted_tests {
         let mut tracker = WantedTracker::new();
         let t0 = Instant::now();
 
-        // Bystander entering suppression with 0 stars and 0 hint restores nothing.
-        assert!(tracker.enter_suppression(0));
+        // Innocent 0-star bystander attached to a 4-star cluster (`law_involved`
+        // with `law_cluster_level == 4`) must NEVER inherit stars on entry or exit.
+        assert!(tracker.enter_suppression());
+        assert_eq!(tracker.suppressed_level, 0);
+        assert_eq!(tracker.last_level, 0);
         assert_eq!(tracker.exit_suppression(t0, 0, 5), None);
         assert_eq!(tracker.unsuppress_grace_until, None);
 
         // Wanted follower cleared by server while suppressed restores nothing on exit.
         assert_eq!(tracker.observe_polled_level(t0, 3), Some((0, 3)));
-        assert!(tracker.enter_suppression(3));
+        assert!(tracker.enter_suppression());
         tracker.pending_clear = true;
         assert_eq!(tracker.drain_pending_while_suppressed(5), Some((3, 0)));
         assert_eq!(tracker.suppressed_level, 0);
@@ -2419,7 +2416,7 @@ mod wanted_tests {
             tracker.observe_polled_level(t0 + Duration::from_secs(2), 2),
             Some((0, 2))
         );
-        assert!(tracker.enter_suppression(2));
+        assert!(tracker.enter_suppression());
         let t_exit = t0 + Duration::from_secs(3);
         assert_eq!(tracker.exit_suppression(t_exit, 3, 5), Some(3));
         assert_eq!(

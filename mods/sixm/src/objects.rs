@@ -1481,6 +1481,23 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     }
                     sample
                 });
+                let mut lights = switches.lights;
+                // Only for owned AI law vehicles: if CVehicleLightsComponent read siren=0,
+                // check the verified IS_VEHICLE_SIREN_ON native so AI cruisers still relay
+                // active emergency lights without touching civilian cars or silent patterns.
+                if net.is_law()
+                    && lights.is_none_or(|v| {
+                        v.siren == 0 && (v.flags & larp_net::light_flags::SIREN) == 0
+                    })
+                    && m.native_exists(n::IS_VEHICLE_SIREN_ON)
+                    && m.call(n::IS_VEHICLE_SIREN_ON, &Args::new().guid(veh))
+                        .is_some_and(|r| r.bool())
+                {
+                    let mut v = lights.unwrap_or_default();
+                    v.flags |= larp_net::light_flags::SIREN;
+                    v.siren = 1;
+                    lights = Some(v);
+                }
                 let vel = world::velocity(m, veh);
                 let mut s = PlayerState {
                     time: start.elapsed().as_millis() as u32,
@@ -1490,7 +1507,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     velocity: [vel.x, vel.y, vel.z],
                     vehicle: net.model,
                     doors: switches.doors,
-                    lights: switches.lights,
+                    lights,
                     ..PlayerState::default()
                 };
                 if switches.engine {

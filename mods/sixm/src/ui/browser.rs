@@ -11,11 +11,23 @@ use sixm_egui::egui::{self, Color32, RichText};
 use super::list::{self, Filter, Mode, Sort};
 use super::store::{self, Visit};
 
-pub(super) const PINK: Color32 = Color32::from_rgb(255, 105, 180);
-pub(super) const DIM: Color32 = Color32::from_rgb(150, 150, 160);
-pub(super) const GOOD: Color32 = Color32::from_rgb(120, 210, 140);
-pub(super) const WARN: Color32 = Color32::from_rgb(240, 190, 90);
-pub(super) const RED: Color32 = Color32::from_rgb(236, 96, 96);
+// FasterMP's colours, as the new F8 page has them (`directory/night.css`):
+// near-black panels, thin grey lines, one lime accent.
+pub(super) const LIME: Color32 = Color32::from_rgb(192, 250, 84);
+pub(super) const DIM: Color32 = Color32::from_rgb(171, 176, 186);
+pub(super) const GOOD: Color32 = Color32::from_rgb(101, 215, 160);
+pub(super) const WARN: Color32 = Color32::from_rgb(245, 196, 81);
+pub(super) const RED: Color32 = Color32::from_rgb(255, 122, 122);
+const BASE: Color32 = Color32::from_rgb(9, 11, 14);
+const PANEL: Color32 = Color32::from_rgb(17, 20, 24);
+pub(super) const PANEL2: Color32 = Color32::from_rgb(22, 26, 31);
+/// A row or button under the pointer: a step lighter than `PANEL2`.
+pub(super) const HOVER: Color32 = Color32::from_rgb(30, 35, 41);
+pub(super) const LINE: Color32 = Color32::from_rgb(41, 45, 50);
+pub(super) const LINE2: Color32 = Color32::from_rgb(58, 63, 70);
+pub(super) const INK: Color32 = Color32::from_rgb(246, 247, 243);
+pub(super) const SOFT: Color32 = Color32::from_rgb(214, 217, 222);
+pub(super) const MUTE: Color32 = Color32::from_rgb(125, 131, 141);
 
 /// The name being asked for.
 pub struct Naming<'a> {
@@ -157,10 +169,43 @@ pub struct State {
 }
 
 pub fn style(context: &egui::Context) {
+    use egui::Stroke;
     let mut visuals = egui::Visuals::dark();
-    visuals.selection.bg_fill = Color32::from_rgb(120, 50, 90);
-    visuals.selection.stroke = egui::Stroke::new(1.0, PINK);
-    visuals.hyperlink_color = PINK;
+    visuals.panel_fill = PANEL;
+    visuals.window_fill = PANEL;
+    visuals.window_stroke = Stroke::new(1.0, LINE);
+    visuals.extreme_bg_color = BASE;
+    visuals.faint_bg_color = PANEL2;
+    // Lime text on a dark lime: picked rows, chosen tabs, selected text.
+    visuals.selection.bg_fill = Color32::from_rgb(66, 84, 41);
+    visuals.selection.stroke = Stroke::new(1.0, LIME);
+    visuals.hyperlink_color = LIME;
+    visuals.text_cursor.stroke = Stroke::new(2.0, LIME);
+    visuals.warn_fg_color = WARN;
+    visuals.error_fg_color = RED;
+    let w = &mut visuals.widgets;
+    w.noninteractive.bg_fill = PANEL;
+    w.noninteractive.weak_bg_fill = PANEL;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, SOFT);
+    w.inactive.weak_bg_fill = PANEL2;
+    w.inactive.bg_fill = LINE;
+    w.inactive.bg_stroke = Stroke::new(1.0, LINE);
+    w.inactive.fg_stroke = Stroke::new(1.0, SOFT);
+    w.hovered.weak_bg_fill = HOVER;
+    w.hovered.bg_fill = LINE2;
+    w.hovered.bg_stroke = Stroke::new(1.0, LINE2);
+    w.hovered.fg_stroke = Stroke::new(1.5, INK);
+    // Pressed, or focused from the keyboard or a pad: lime-edged, as the
+    // page's focus ring is.
+    w.active.weak_bg_fill = HOVER;
+    w.active.bg_fill = LINE2;
+    w.active.bg_stroke = Stroke::new(1.0, LIME);
+    w.active.fg_stroke = Stroke::new(2.0, INK);
+    w.open.weak_bg_fill = PANEL2;
+    w.open.bg_fill = PANEL;
+    w.open.bg_stroke = Stroke::new(1.0, LINE);
+    w.open.fg_stroke = Stroke::new(1.0, SOFT);
     context.set_visuals(visuals);
     context.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -241,12 +286,12 @@ pub(super) fn panel(ui: &mut egui::Ui) -> egui::Rect {
     painter.rect_filled(
         panel,
         10.0,
-        Color32::from_rgba_unmultiplied(22, 22, 28, 245),
+        Color32::from_rgba_unmultiplied(17, 20, 24, 245),
     );
     painter.rect_stroke(
         panel,
         10.0,
-        egui::Stroke::new(1.0, Color32::from_gray(70)),
+        egui::Stroke::new(1.0, LINE2),
         egui::StrokeKind::Inside,
     );
     panel
@@ -336,10 +381,10 @@ fn server_row(
     if chosen {
         painter.rect_filled(rect, 5.0, ui.visuals().selection.bg_fill);
     } else if row.hovered() || star.hovered() {
-        painter.rect_filled(rect, 5.0, Color32::from_gray(38));
+        painter.rect_filled(rect, 5.0, HOVER);
     }
     let star_colour = if starred {
-        PINK
+        LIME
     } else if star.hovered() {
         text
     } else {
@@ -485,12 +530,12 @@ impl State {
             ui.add_space(40.0);
             ui.label(
                 RichText::new(if naming.required {
-                    "Welcome to SixM"
+                    "Welcome to FasterMP"
                 } else {
                     "Your name"
                 })
                 .heading()
-                .color(PINK),
+                .color(LIME),
             );
             ui.add_space(6.0);
             ui.label(match naming.server {
@@ -573,7 +618,7 @@ impl State {
             actions.push(Action::Refresh);
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("SixM").heading().color(PINK));
+            ui.label(RichText::new("FasterMP").heading().color(LIME));
             ui.label(RichText::new("servers").heading());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").clicked() {
@@ -865,7 +910,7 @@ impl State {
         ui.label(RichText::new(name).heading());
         ui.horizontal_wrapped(|ui| {
             if let Some(story) = story {
-                ui.label(RichText::new(if story { "Story mode" } else { "Online" }).color(PINK));
+                ui.label(RichText::new(if story { "Story mode" } else { "Online" }).color(LIME));
             }
             for tag in l.tags.iter().filter(|t| !t.starts_with("fluxer")).take(8) {
                 ui.label(RichText::new(tag).small().color(DIM));
@@ -873,7 +918,7 @@ impl State {
         });
         let fluxer_required = needs_fluxer(l);
         if fluxer_required {
-            let said = ui.colored_label(PINK, FLUXER_SHARED).rect;
+            let said = ui.colored_label(LIME, FLUXER_SHARED).rect;
             let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
             // Pushed out by a long name or many tags, it wasn't read.
             let whole = ui.clip_rect().expand(1.0).contains_rect(said);
@@ -901,7 +946,7 @@ impl State {
             ui.colored_label(
                 WARN,
                 format!("Runs protocol {} (yours is {}). {}", l.version, view.version,
-                    if l.version > view.version { "Update SixM and restart." } else { "Ask the host to update SixM." }),
+                    if l.version > view.version { "Update FasterMP and restart." } else { "Ask the host to update FasterMP." }),
             );
         }
         ui.label(
@@ -998,7 +1043,7 @@ impl State {
         let busy = view.joining.is_some() || view.fluxer.waiting || view.fluxer.finishing;
         if let Some(server) = asked {
             ui.add(egui::Label::new(RichText::new(list::mode(&server.listing.name).1).strong()).truncate());
-            ui.colored_label(PINK, FLUXER_SHARED);
+            ui.colored_label(LIME, FLUXER_SHARED);
             let mut done = false;
             ui.horizontal(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Join with Fluxer")).clicked() {
@@ -1466,7 +1511,7 @@ fn fluxer_status(ui: &mut egui::Ui, fluxer: &Fluxer, actions: &mut Vec<Action>) 
         {
             actions.push(Action::FluxerName);
         }
-        ui.label(RichText::new(account).color(PINK));
+        ui.label(RichText::new(account).color(LIME));
         ui.label(RichText::new("Fluxer:").color(DIM));
     } else if fluxer.waiting {
         if ui.small_button("Cancel").clicked() {
@@ -1481,7 +1526,7 @@ fn fluxer_status(ui: &mut egui::Ui, fluxer: &Fluxer, actions: &mut Vec<Action>) 
         ui.label(RichText::new("Signing in...").color(DIM));
         ui.spinner();
     } else if ui
-        .button(RichText::new("Sign in with Fluxer").color(PINK))
+        .button(RichText::new("Sign in with Fluxer").color(LIME))
         .on_hover_text(
             "Opens your browser. Only servers you join with Fluxer receive your account.",
         )

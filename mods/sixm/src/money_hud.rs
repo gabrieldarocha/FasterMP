@@ -132,6 +132,8 @@ fn install(m: &Mod) -> Option<(usize, &'static [AtomicUsize; 6])> {
 }
 
 pub(crate) fn update(m: &Mod, enabled: bool, unlimited: bool) {
+    // On every server: the hook that also sees the game's HUD come and go.
+    story_widgets::watch(m);
     if !enabled {
         clear();
         return;
@@ -156,6 +158,14 @@ pub(crate) fn update(m: &Mod, enabled: bool, unlimited: bool) {
     let focus = manager.and_then(|mgr| predicate(base, mgr, 60, 3, 2, 9));
     slots[4].store(stamina.unwrap_or(0), Ordering::Release);
     slots[5].store(focus.unwrap_or(0), Ordering::Release);
+}
+
+/// Whether the game's own HUD shows: the one its D-pad down (or the key a
+/// keyboard runner sends as it) toggles, and that hides itself about 11 s
+/// later. `None` where it can't be read: the hook is not in on this title
+/// build, or the game has not made that HUD yet since SixM loaded.
+pub(crate) fn hud_visible() -> Option<bool> {
+    story_widgets::hud_visible()
 }
 
 pub(crate) fn clear() {
@@ -222,12 +232,29 @@ mod story_widgets {
         0x32b03e86, // PRE_DefaultTickerFeed
         0x212bf62d, // SP_TickerFeedChannel
     ];
-    static STATE: OnceLock<Option<&'static AtomicUsize>> = OnceLock::new();
+    // The widget the game's HUD toggle shows and hides: on while its byte at
+    // 0x155 is 1, fading by its opacity at 0x157 (0 to 100). The byte goes to
+    // 0 only once a fade out has ended; a fast second press can even fade it
+    // out and in again with the byte left at 1. So it counts as going from
+    // the moment its opacity falls, and as coming while it rises.
+    const HUD: u32 = 0x0359e1e9;
+    const HUD_ON: usize = 0x155;
+    const OPACITY: usize = 0x157;
+    const NAME: usize = 0x134;
+    /// [filter: bit 0 on in an empty world, the rest what was suppressed;
+    /// the last widget named `HUD` that the game showed].
+    static STATE: OnceLock<Option<&'static [AtomicUsize; 2]>> = OnceLock::new();
 
     fn stub(base: usize, state: usize) -> Vec<u8> {
         // RAX and RDX are overwritten by the original function.
         let mut code = vec![0x48, 0xba]; // mov rdx, state
         code.extend(state.to_le_bytes());
+        // On every server: the HUD widget is remembered where the game shows it.
+        code.extend([0x81, 0xb9, 0x34, 1, 0, 0]); // cmp dword [rcx+0x134], HUD
+        code.extend(HUD.to_le_bytes());
+        code.extend([0x75, 4]); // jne past the store
+        code.extend([0x48, 0x89, 0x4a, 8]); // mov [rdx+8], rcx
+        // The rest only in an empty world.
         code.extend([0x48, 0xf7, 0x02, 1, 0, 0, 0, 0x0f, 0x84]);
         let inactive = code.len();
         code.extend([0; 4]);
@@ -265,7 +292,7 @@ mod story_widgets {
         code
     }
 
-    fn install(m: &Mod) -> Option<&'static AtomicUsize> {
+    fn install(m: &Mod) -> Option<&'static [AtomicUsize; 2]> {
         let base = crate::pool::title()?;
         // The stub begins with mov rdx, state.
         if let Some(state) = previous_state(base + SHOW, 2, |state| stub(base, state)) {
@@ -275,16 +302,59 @@ mod story_widgets {
             m.log("empty world: map tab visibility layout mismatch");
             return None;
         }
-        let state = Box::leak(Box::new(AtomicUsize::new(0)));
-        let code = stub(base, state as *const AtomicUsize as usize);
+        let state = Box::leak(Box::new([const { AtomicUsize::new(0) }; 2]));
+        let code = stub(base, state.as_ptr() as usize);
         let status =
             crate::crashfix::install("map tabs", base + SHOW, &PROLOGUE, PROLOGUE.len(), &code);
         m.log(&format!("empty world: map tabs: {status}"));
         (status == "the guard is in").then_some(state)
     }
 
+    /// The hook in, on every server, as soon as the title is there.
+    pub(super) fn watch(m: &Mod) {
+        STATE.get_or_init(|| install(m));
+    }
+
+    pub(super) fn hud_visible() -> Option<bool> {
+        let state = (*STATE.get()?)?;
+        let widget = state[1].load(Ordering::Acquire);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let (on, opacity) = read_widget(widget)?;
+        let before = last.filter(|l| l.0 == widget).map(|l| (l.1, l.2));
+        let visible = follow(before, on, opacity);
+        *last = Some((widget, opacity, visible));
+        Some(visible)
+    }
+
+    /// The widget, its opacity and what was said of it at the last read.
+    static LAST: std::sync::Mutex<Option<(usize, u8, bool)>> = std::sync::Mutex::new(None);
+
+    /// The HUD widget's on byte and opacity, when `widget` is still the one
+    /// named `HUD` (the game may have made it again elsewhere since).
+    pub(super) fn read_widget(widget: usize) -> Option<(bool, u8)> {
+        if widget == 0 || u32::from_le_bytes(read(widget + NAME)?) != HUD {
+            return None;
+        }
+        let b = read::<3>(widget + HUD_ON)?;
+        Some((b[0] != 0, b[OPACITY - HUD_ON]))
+    }
+
+    /// Whether the HUD shows, from its on byte and opacity and the last read
+    /// of the same widget (`(opacity, said)`): off, or fading out, is hidden;
+    /// fading in is shown; a steady opacity keeps what was said.
+    pub(super) fn follow(before: Option<(u8, bool)>, on: bool, opacity: u8) -> bool {
+        match before {
+            _ if !on => false,
+            None => true,
+            Some((was, _)) if opacity > was => true,
+            Some((was, _)) if opacity < was => false,
+            Some((_, said)) => said,
+        }
+    }
+
     pub(super) fn update(m: &Mod) {
         if let Some(state) = STATE.get_or_init(|| install(m)) {
+            let state = &state[0];
             let previous = state.fetch_or(1, Ordering::AcqRel);
             static REPORTED: AtomicUsize = AtomicUsize::new(0);
             if previous == 0 {
@@ -299,17 +369,18 @@ mod story_widgets {
         }
     }
 
+    /// The filter off; the HUD widget stays known.
     pub(super) fn clear() {
         if let Some(Some(state)) = STATE.get() {
-            state.store(0, Ordering::Release);
+            state[0].store(0, Ordering::Release);
         }
     }
 
     #[test]
     fn only_story_items_in_the_active_map_are_filtered() {
         use windows_sys::Win32::System::Memory::*;
-        let state = AtomicUsize::new(0);
-        let mut code = stub(0, &state as *const _ as usize);
+        let state = [const { AtomicUsize::new(0) }; 2];
+        let mut code = stub(0, state.as_ptr() as usize);
         let original = code
             .windows(PROLOGUE.len())
             .position(|w| w == PROLOGUE)
@@ -333,9 +404,9 @@ mod story_widgets {
             let run: extern "system" fn(*const u8) -> u32 = std::mem::transmute(page);
             for name in STORY {
                 widget[0x134..0x138].copy_from_slice(&name.to_le_bytes());
-                state.store(0, Ordering::Relaxed);
+                state[0].store(0, Ordering::Relaxed);
                 assert_eq!(run(widget.as_ptr()), 1);
-                state.store(1, Ordering::Relaxed);
+                state[0].store(1, Ordering::Relaxed);
                 assert_eq!(run(widget.as_ptr()), 0);
                 widget[0x80] ^= 1;
                 assert_eq!(run(widget.as_ptr()), 1);
@@ -349,13 +420,98 @@ mod story_widgets {
             widget[0] ^= 1;
             for name in FEEDS {
                 widget[0x134..0x138].copy_from_slice(&name.to_le_bytes());
-                state.store(0, Ordering::Relaxed);
+                state[0].store(0, Ordering::Relaxed);
                 assert_eq!(run(widget.as_ptr()), 1);
-                state.store(1, Ordering::Relaxed);
+                state[0].store(1, Ordering::Relaxed);
                 assert_eq!(run(widget.as_ptr()), 0);
-                assert_eq!(state.load(Ordering::Relaxed), 17);
+                assert_eq!(state[0].load(Ordering::Relaxed), 17);
             }
             assert_eq!(VirtualFree(page, 0, MEM_RELEASE), 1);
         }
+    }
+
+    #[test]
+    fn the_huds_widget_is_remembered_on_every_server_and_read_by_its_name() {
+        use windows_sys::Win32::System::Memory::*;
+        let state = [const { AtomicUsize::new(0) }; 2];
+        let mut code = stub(0, state.as_ptr() as usize);
+        let original = code
+            .windows(PROLOGUE.len())
+            .position(|w| w == PROLOGUE)
+            .unwrap();
+        code.truncate(original);
+        code.extend([0xb8, 1, 0, 0, 0, 0xc3]); // return true on normal dispatch
+        let mut hud = [0u8; 0x160];
+        hud[NAME..NAME + 4].copy_from_slice(&HUD.to_le_bytes());
+        let mut other = [0u8; 0x160];
+        other[NAME..NAME + 4].copy_from_slice(&0xd156a1b4u32.to_le_bytes());
+        // SAFETY: the synthetic widgets cover every read and the private
+        // test page returns before executing any title code.
+        unsafe {
+            let page = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            );
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+            let run: extern "system" fn(*const u8) -> u32 = std::mem::transmute(page);
+            // Not an empty world (filter off): another widget is shown and not kept.
+            assert_eq!(run(other.as_ptr()), 1);
+            assert_eq!(state[1].load(Ordering::Relaxed), 0);
+            // The HUD is shown, and kept, and nothing about it is filtered.
+            assert_eq!(run(hud.as_ptr()), 1);
+            assert_eq!(state[1].load(Ordering::Relaxed), hud.as_ptr() as usize);
+            assert_eq!(state[0].load(Ordering::Relaxed), 0);
+            // The same in an empty world.
+            state[1].store(0, Ordering::Relaxed);
+            state[0].store(1, Ordering::Relaxed);
+            assert_eq!(run(hud.as_ptr()), 1);
+            assert_eq!(state[1].load(Ordering::Relaxed), hud.as_ptr() as usize);
+            assert_eq!(VirtualFree(page, 0, MEM_RELEASE), 1);
+        }
+        // Read by its bytes, only while it still has the HUD's name.
+        let at = hud.as_ptr() as usize;
+        assert_eq!(read_widget(at), Some((false, 0)));
+        hud[HUD_ON] = 1;
+        hud[OPACITY] = 40;
+        std::hint::black_box(&hud); // read through `at`, which the compiler can't see
+        assert_eq!(read_widget(at), Some((true, 40)));
+        hud[NAME] ^= 1;
+        std::hint::black_box(&hud);
+        assert_eq!(read_widget(at), None, "made again elsewhere: not this one any more");
+        assert_eq!(read_widget(0), None);
+    }
+
+    #[test]
+    fn the_hud_goes_as_its_fade_out_starts_and_comes_as_it_fades_in() {
+        // Frame by frame, as the game did it: (on byte, opacity) -> shown.
+        let frames = [
+            ((false, 0), false),
+            ((true, 3), true),    // a press: fading in
+            ((true, 60), true),
+            ((true, 100), true),
+            ((true, 100), true),  // steady
+            ((true, 96), false),  // the fade out starts: gone already
+            ((true, 40), false),
+            ((true, 0), false),   // faded, the byte not yet 0
+            ((true, 0), false),
+            ((false, 0), false),
+            ((true, 5), true),    // pressed again
+            ((true, 100), true),
+            ((true, 94), false),  // a fast second press: out...
+            ((true, 0), false),
+            ((true, 5), true),    // ...and in again, the byte left at 1
+        ];
+        let mut before = None;
+        for (i, ((on, opacity), shown)) in frames.into_iter().enumerate() {
+            let said = follow(before, on, opacity);
+            assert_eq!(said, shown, "frame {i}");
+            before = Some((opacity, said));
+        }
+        // First seen already on (the game showed it before this was read).
+        assert!(follow(None, true, 100));
+        assert!(!follow(None, false, 100));
     }
 }

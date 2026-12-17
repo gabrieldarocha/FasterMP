@@ -1043,8 +1043,10 @@ fn tick_owner(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                 );
                 world::block_events(m, guid, false);
                 world::set_rel_group(m, guid, world::REL_GROUP_COP);
-                world::end_tasks(m, guid);
-                if world::vehicle_of(m, guid).is_none() && world::can_take_task(m, guid) {
+                if world::can_take_task(m, guid) {
+                    world::end_tasks(m, guid);
+                    // Re-task both on-foot and in-vehicle officers so a cruiser
+                    // handed off mid-pursuit resumes chasing/shooting instead of idling.
                     world::task_combat_hated_targets(m, guid, 120.0);
                 }
                 if let Some(car) = made {

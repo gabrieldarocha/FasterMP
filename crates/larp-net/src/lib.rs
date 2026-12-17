@@ -5309,7 +5309,7 @@ mod tests {
             })
         );
 
-        // 3. Far (>35 m) law cruiser & NaN aim -> unresolved parent, while in-zone target is preserved.
+        // 3. Far (>50 m at rest) law cruiser & NaN aim -> unresolved parent, while in-zone target is preserved.
         a.send_object_state(
             law_ped,
             PlayerState {
@@ -5341,11 +5341,31 @@ mod tests {
             })
         );
 
-        // 4. Valid near law cruiser, matching model, finite in-bounds aim -> preserved.
+        // 3b. At highway pursuit speed (65 m/s), 95 m UDP skew is within speed-scaled reach (115 m).
         a.send_object_state(
             law_ped,
             PlayerState {
                 seq: 4,
+                speed: 65.0,
+                vehicle: 0xC09_1000,
+                seat_parent: far_cruiser,
+                ..base
+            },
+        );
+        let s3b = wait_for(&b, |v| {
+            v.object_states
+                .get(&law_ped)
+                .is_some_and(|(s, _)| s.seq >= 4)
+        })
+        .object_states[&law_ped]
+            .0;
+        assert_eq!(s3b.seat_parent, far_cruiser);
+
+        // 4. Valid near law cruiser, matching model, finite in-bounds aim -> preserved.
+        a.send_object_state(
+            law_ped,
+            PlayerState {
+                seq: 5,
                 vehicle: 0xC09_1000,
                 seat_parent: near_cruiser,
                 aim: [10.0, 20.0, 30.0],
@@ -5359,7 +5379,7 @@ mod tests {
         let s4 = wait_for(&b, |v| {
             v.object_states
                 .get(&law_ped)
-                .is_some_and(|(s, _)| s.seq >= 4)
+                .is_some_and(|(s, _)| s.seq >= 5)
         })
         .object_states[&law_ped]
             .0;
@@ -5750,5 +5770,222 @@ mod tests {
         assert_eq!((va.law_owner, va.law_cluster_level), (None, 0));
         assert!(va.objects.is_empty());
         drop((a, b, server));
+    }
+
+    #[test]
+    fn occupied_law_cruiser_and_owner_hijack_survive_pursuit_end_and_zone_disable() {
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+
+        let owner = Client::connect(&addr, "owner", Identity::generate().unwrap()).unwrap();
+        let rider = Client::connect(&addr, "rider", Identity::generate().unwrap()).unwrap();
+        let (io, ir) = (id_of(&owner), id_of(&rider));
+
+        owner.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            health: 100,
+            ..Default::default()
+        });
+        rider.send_state(PlayerState {
+            seq: 1,
+            pos: [5.0, 0.0, 0.0],
+            health: 100,
+            ..Default::default()
+        });
+        owner.wanted_changed(3);
+        wait_for(&owner, |v| v.law_owner == Some(io));
+
+        let veh_unit = LawUnit {
+            level: 3,
+            flags: law_flags::DISPATCHED,
+            source: 0,
+            seat: -1,
+        };
+        // Two cruisers: #1 hijacked by the pursuit owner, #2 occupied by a follower when wanted turns off.
+        owner.share_law(ObjectKind::Vehicle, 0xC09_1001, [0.0, 0.0, 0.0], 0.0, LAW_TAG | 1, veh_unit);
+        owner.share_law(ObjectKind::Vehicle, 0xC09_1002, [5.0, 0.0, 0.0], 0.0, LAW_TAG | 2, veh_unit);
+        let vr = wait_for(&rider, |v| v.objects.len() == 2);
+        let c1 = vr.objects.values().find(|o| o.model == 0xC09_1001).unwrap().id;
+        let c2 = vr.objects.values().find(|o| o.model == 0xC09_1002).unwrap().id;
+        assert!(vr.objects[&c1].is_law() && vr.objects[&c2].is_law());
+
+        // Pursuit owner sits at the wheel of their own cruiser c1 -> converted to a regular vehicle.
+        owner.send_state(PlayerState {
+            seq: 2,
+            pos: [0.0, 0.0, 0.0],
+            health: 100,
+            vehicle: 0xC09_1001,
+            seat_parent: c1,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..Default::default()
+        });
+        wait_for(&owner, |v| v.objects.get(&c1).is_some_and(|o| !o.is_law()));
+
+        // Owner steps out of c1 and evades police -> stolen c1 MUST survive pursuit end.
+        owner.send_state(PlayerState {
+            seq: 3,
+            pos: [1.0, 0.0, 0.0],
+            health: 100,
+            ..Default::default()
+        });
+        // Follower sits in c2 as a passenger while wanted is disabled in zone 0 -> c2 converts and survives.
+        rider.send_state(PlayerState {
+            seq: 2,
+            pos: [5.0, 0.0, 0.0],
+            health: 100,
+            vehicle: 0xC09_1002,
+            seat_parent: c2,
+            seat: 0,
+            flags: flags::IN_VEHICLE,
+            ..Default::default()
+        });
+        until(|| handle.seat(ir) == Some(Some((c2, false))));
+
+        handle.set_zone_wanted(0, Some(false));
+        let final_view = wait_for(&owner, |v| {
+            v.world.is_some_and(|(w, _)| !w.effective_wanted())
+                && v.objects.get(&c2).is_some_and(|o| !o.is_law())
+        });
+        assert!(final_view.objects.contains_key(&c1), "owner's hijacked cruiser survived");
+        assert!(final_view.objects.contains_key(&c2), "occupied cruiser survived zone disable");
+        assert!(!final_view.objects[&c1].is_law());
+        assert!(!final_view.objects[&c2].is_law());
+        drop((owner, rider, server));
+    }
+
+    #[test]
+    fn anticheat_kicks_god_mode_and_can_be_disabled() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
+        let admin_id = Identity::generate().unwrap();
+        let admins = std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([admin_id.public_hex()])));
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, anticheat: true, ..Default::default() };
+        assert!(!server::ServerOptions::default().anticheat, "anticheat must be opt-in by default");
+        let server = rt.block_on(server::start_with_admins(options, None, admins, move |line| { let _ = log_tx.send(line); })).unwrap();
+        server.handle().start_resource(Bundle::new("chat", vec![], Default::default()));
+        let addr = server.addr.to_string();
+
+        // When enabled: a non-admin absorbing PvP damage without losing HP/armour is kicked;
+        // a legit player, an armoured player, a resource-exempt non-admin, and an admin all stay connected.
+        let attacker = Client::connect(&addr, "attacker", Identity::generate().unwrap()).unwrap();
+        let cheater = Client::connect(&addr, "cheater", Identity::generate().unwrap()).unwrap();
+        let legit = Client::connect(&addr, "legit", Identity::generate().unwrap()).unwrap();
+        let armoured = Client::connect(&addr, "armoured", Identity::generate().unwrap()).unwrap();
+        let protected = Client::connect(&addr, "protected", Identity::generate().unwrap()).unwrap();
+        let admin = Client::connect(&addr, "admin", admin_id).unwrap();
+        let ic = wait_for(&cheater, |v| v.players.len() == 5).id.unwrap();
+        let il = wait_for(&legit, |v| v.players.len() == 5).id.unwrap();
+        let iarm = wait_for(&armoured, |v| v.players.len() == 5).id.unwrap();
+        let iprot = wait_for(&protected, |v| v.players.len() == 5).id.unwrap();
+        let iadmin = wait_for(&admin, |v| v.players.len() == 5).id.unwrap();
+        wait_for(&attacker, |v| v.players.len() == 5);
+        let res_token = std::sync::Arc::new(());
+        assert!(server.handle().set_anticheat_exempt(&res_token, iprot, true));
+
+        // Wait past JOIN_GRACE (2s) while sending initial living states.
+        let mut seq = 1u32;
+        for _ in 0..5 {
+            attacker.send_state(PlayerState { seq, pos: [0.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(200.0), ..PlayerState::default() });
+            protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        // Hit all five targets: cheater (stays at 200 HP), legit (loses HP),
+        // armoured (loses armour while HP stays 200), protected (resource-exempt non-admin),
+        // and admin (god mode + 5000 HP).
+        let mut legit_hp = 200i16;
+        let mut arm_val = 200.0f32;
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ic, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(il, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iarm, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iprot, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iadmin, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            legit_hp = (legit_hp - 65).max(1);
+            arm_val = (arm_val - 65.0).max(0.0);
+            for _ in 0..9 {
+                cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: legit_hp, ..PlayerState::default() });
+                armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(arm_val), ..PlayerState::default() });
+                protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        // Keep streaming states until the 3rd hit settles and triggers the kick.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut kicked_reason = None;
+        while std::time::Instant::now() < deadline {
+            cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: legit_hp, ..PlayerState::default() });
+            armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(arm_val), ..PlayerState::default() });
+            protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+            seq += 1;
+            if let Some(why) = cheater.events().into_iter().find_map(|e| match e {
+                Event::Disconnected(why) => Some(why),
+                _ => None,
+            }) {
+                kicked_reason = Some(why);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            kicked_reason.as_deref().is_some_and(|w| w.contains("god mode detected")),
+            "expected god mode kick, got {kicked_reason:?}"
+        );
+        assert!(legit.view().status.starts_with("connected"), "legit player must stay connected: {}", legit.view().status);
+        assert!(armoured.view().status.starts_with("connected"), "armoured player must stay connected: {}", armoured.view().status);
+        assert!(protected.view().status.starts_with("connected"), "resource-exempt non-admin must stay connected: {}", protected.view().status);
+        assert!(admin.view().status.starts_with("connected"), "admin must bypass anticheat: {}", admin.view().status);
+        server.handle().stop_anticheat_exempt(&res_token);
+        let announced = event(&legit, |e| matches!(e, Event::Script { name, .. } if name == "chat:add"));
+        assert_eq!(
+            announced,
+            Some(Event::Script {
+                name: "chat:add".into(),
+                args: vec![serde_json::json!({ "kind": "server", "text": "cheater was kicked by anticheat for god mode" })],
+            }),
+            "other players must see the chat announcement"
+        );
+        let logs: Vec<String> = log_rx.try_iter().collect();
+        assert!(logs.iter().any(|l| l.contains("kicked by anticheat")), "server log must record anticheat kick: {logs:?}");
+
+        // Turning anticheat off lets a player stay connected even if HP never moves.
+        server.set_anticheat(false);
+        assert!(!server.anticheat());
+        let god2 = Client::connect(&addr, "god2", Identity::generate().unwrap()).unwrap();
+        let ig2 = wait_for(&god2, |v| v.players.len() >= 2).id.unwrap();
+        for _ in 0..5 {
+            god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ig2, ImpactKind::Bullet, 70, 0x1234, [2.0, 0.0, 0.0]));
+            for _ in 0..9 {
+                god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        for _ in 0..16 {
+            god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(god2.view().status.starts_with("connected"), "disabled anticheat must not kick: {}", god2.view().status);
+
+        drop((attacker, cheater, legit, armoured, protected, admin, god2, server));
     }
 }

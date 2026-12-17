@@ -60,7 +60,7 @@ fn fail<T>(why: u8) -> Option<T> {
 fn reason(why: u8) -> &'static str {
     match why {
         RUNAWAY => {
-            "The wheel ran to its end while SixM pulled it back, so force feedback was switched off. If the wheel pulls away from the centre, tick Reverse. Then press Try again."
+            "The wheel ran to its end while FasterMP pulled it back, so force feedback was switched off. If the wheel pulls away from the centre, tick Reverse. Then press Try again."
         }
         _ => {
             "Force feedback couldn't start. Check that the wheel's software allows it, that no other program holds the wheel, and that you are in the driver's seat with the game in front."
@@ -198,7 +198,7 @@ pub(crate) fn show(ui: &mut egui::Ui, f: &mut ForceFeedback) -> bool {
                 }
             }
             SPRING => {
-                ui.label("The wheel's own centring spring couldn't be switched off, so SixM leaves the wheel alone. Turn it off in the wheel's software.");
+                ui.label("The wheel's own centring spring couldn't be switched off, so FasterMP leaves the wheel alone. Turn it off in the wheel's software.");
             }
             RESTORE => {
                 ui.label("The wheel's own centring spring couldn't be put back. Restart the game and check the wheel's software.");
