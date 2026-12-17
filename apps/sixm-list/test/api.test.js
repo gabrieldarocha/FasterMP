@@ -66,6 +66,21 @@ test("a short roster's count is bounded by its names and capacity", async () => 
   }
 });
 
+test("a heartbeat payload must be a JSON object", async (t) => {
+  const before = await list();
+  for (const payload of ["null", "[]", "\"text\"", "42", "true", "false"]) {
+    await t.test(payload, async () => {
+      const r = await POST(new Request("http://list/api/heartbeat", {
+        method: "POST",
+        body: JSON.stringify({ payload, sig: "" }),
+      }));
+      assert.equal(r.status, 400);
+      assert.deepEqual(await r.json(), { error: "the payload is not an object" });
+    });
+  }
+  assert.deepEqual(await list(), before);
+});
+
 test("a heartbeat signed by another key is refused", async () => {
   const s = server();
   const other = server();
@@ -112,4 +127,22 @@ test("a given address is used; a bad one or a missing fingerprint is refused", a
   assert.equal((await POST(beat(t, { ...listing, address: "<script>" }))).status, 400);
   assert.equal((await POST(beat(t, { ...listing, fingerprint: "nope" }))).status, 400);
   assert.equal((await POST(beat(t, listing, 1000))).status, 400, "an old clock");
+});
+
+test("cutting a long name never leaves half an emoji, which strict JSON readers refuse", async () => {
+  const s = server();
+  const body = {
+    ...listing,
+    name: "a".repeat(47) + "🚗",
+    description: "fists\ud83d only " + "b".repeat(300),
+    tags: ["c".repeat(19) + "🚗", "eu\udc97"],
+    players: ["d".repeat(31) + "🚗", "e".repeat(30) + "🚗"],
+  };
+  assert.equal((await POST(beat(s, body))).status, 200);
+  const got = (await list()).find((x) => x.key === s.key);
+  for (const t of [got.name, got.description, ...got.tags, ...got.players]) assert.ok(t.isWellFormed(), JSON.stringify(t));
+  assert.equal(got.name, "a".repeat(47));
+  assert.equal(got.description, ("fists only " + "b".repeat(300)).slice(0, 300));
+  assert.deepEqual(got.tags, ["c".repeat(19), "eu"]);
+  assert.deepEqual(got.players, ["d".repeat(31), "e".repeat(30) + "🚗"]);
 });

@@ -628,6 +628,27 @@ impl Client {
         )
     }
 
+    /// As [`Client::connect_streaming`], for a game that takes textures alone.
+    #[cfg(test)]
+    pub(crate) fn connect_streaming_textures(addr: &str, name: &str, identity: Identity, cache: std::path::PathBuf) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::STREAM_SOUNDS),
+            },
+            Ways::usual(),
+            Some(crate::streams::Downloads::new(cache)),
+        )
+    }
+
     /// As [`Client::connect_pinned`], asking `ways` for the way in.
     #[cfg(test)]
     pub(crate) fn connect_ways(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, ways: Ways) -> Result<Client, Error> {
@@ -1292,11 +1313,14 @@ async fn run(
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
     // The relay can serve peers with playback support. Until the game can
     // render the held player, only the protocol tests opt in here.
+    // Servers can also offer FasterMP's own sounds; until the game plays them,
+    // only the protocol tests take them.
     #[cfg(not(test))]
-    let non_test_withheld = crate::world::GRAPPLE;
+    let non_test_withheld = crate::world::GRAPPLE | crate::world::STREAM_SOUNDS;
     #[cfg(test)]
     let non_test_withheld = 0;
     // What we left out of the offer stays off whatever the reply says.
+    let streams = crate::world::STREAM_FILES | crate::world::STREAM_SOUNDS;
     let offered_mod_v1 = offer
         .mod_v1
         .map(|bits| {
@@ -1304,7 +1328,7 @@ async fn run(
             if downloads.is_some() {
                 bits
             } else {
-                bits & !crate::world::STREAM_FILES
+                bits & !streams
             }
         })
         .filter(|&bits| bits != 0);

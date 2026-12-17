@@ -293,18 +293,53 @@ fn since_first_ms() -> u64 {
     // At least 1, so a miss is never stored as "never".
     (FIRST.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64).max(1)
 }
-/// The search's thread, joined before the mod unloads ([`join_search`]): a thread left running
+/// The search's thread, ended before the mod unloads ([`join_search`]): a thread left running
 /// would come back into this DLL's code after it is gone.
 static SEARCH: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
+/// How long unloading waits for the search to see its stop flag. The flag is read between
+/// regions, so this only runs out when one query of the address space is itself slow
+/// (see `pool`), and that is the case that must not hold up a reload.
+const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Before the mod unloads: stops a search still running (it looks at the flag between regions)
-/// and waits for its thread.
+/// and waits for its thread, but never long. A thread still inside one slow query after
+/// [`SEARCH_WAIT`] is left to finish on its own, and this copy of the DLL is pinned so its code
+/// stays mapped under it (larp loads every reload from a new copy, so the pin never blocks one).
 pub(super) fn join_search() {
     STOP_SEARCH.store(true, Ordering::Release);
     let handle = SEARCH.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(h) = handle {
-        let _ = h.join();
+    if let Some(h) = handle
+        && !join_within(h, SEARCH_WAIT)
+    {
+        pin_this_dll();
     }
+}
+
+/// Joins the thread if it ends within `limit`; false (thread left running) otherwise.
+fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while !h.is_finished() {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let _ = h.join();
+    true
+}
+
+/// Keeps this copy of the DLL loaded until the process ends.
+#[cfg(not(windows))]
+fn pin_this_dll() {}
+/// Keeps this copy of the DLL loaded until the process ends.
+#[cfg(windows)]
+fn pin_this_dll() {
+    use windows_sys::Win32::System::LibraryLoader as ll;
+    fn here() {}
+    let mut module = std::ptr::null_mut();
+    // SAFETY: an address inside this DLL and a handle out; nothing else is touched.
+    unsafe { ll::GetModuleHandleExW(ll::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | ll::GET_MODULE_HANDLE_EX_FLAG_PIN, here as fn() as *const u16, &mut module) };
 }
 
 /// The game, as found already: under larp's name for it, or by `pool`'s search at load (matched
@@ -670,5 +705,26 @@ mod tests {
         unsafe { *((at + 9) as *mut u8) = 0x90 };
         assert!(hook(at, to).is_err());
         assert_eq!(load(at, &mut stock(), 0), 3007);
+    }
+}
+
+#[cfg(test)]
+mod bounded_join {
+    use super::join_within;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_thread_stuck_in_one_call_does_not_hold_up_the_unload() {
+        // Stands for a search inside one slow query: it can't see the stop flag until it returns.
+        let h = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3)));
+        let start = Instant::now();
+        assert!(!join_within(h, Duration::from_millis(100)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_thread_that_ends_in_time_is_joined() {
+        let h = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20)));
+        assert!(join_within(h, Duration::from_secs(2)));
     }
 }

@@ -2516,7 +2516,7 @@ mod tests {
         let downloads = new.downloads.clone().unwrap();
         until(|| downloads.status(false).is_some_and(|s| s.contains("CODE")));
         let asked = downloads.status(false).unwrap();
-        assert!(asked.contains("game files, not scripts"), "{asked}");
+        assert!(asked.contains("files for its resources, not scripts"), "{asked}");
         let code = asked.rsplit("CODE ").next().unwrap().to_owned();
         assert!(downloads.answer("download", "not the code").is_err());
         downloads.answer("download", &code).unwrap();
@@ -2530,6 +2530,47 @@ mod tests {
         assert!(staged[0].file.starts_with(&cache));
         assert!(downloads.take_staged().is_empty(), "handed over once");
         drop((old, new));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sounds_go_only_to_a_game_that_takes_them() {
+        let dir = std::env::temp_dir().join(format!("sixm-stream-safe-{}", std::process::id()));
+        let res = dir.join("res");
+        std::fs::create_dir_all(res.join("stream").join("music")).unwrap();
+        let sound = streams::sound::tests::tone(2, 0.4);
+        std::fs::write(res.join("stream").join("blips.ztd"), little_ztd()).unwrap();
+        // A model file left in `stream/` (models go in the manifest's list): it stays on the
+        // server, and the rest is offered as before.
+        std::fs::write(res.join("stream").join("kiosk.s6mo"), b"S6MO\x01\x00\x01\x00").unwrap();
+        std::fs::write(res.join("stream").join("music").join("intro.opus"), &sound).unwrap();
+        let (_rt, server, addr) = serve();
+        let store = server.handle().streams();
+        let files = store.scan("shop", &res, true, false).unwrap();
+        store.publish(store.preflight("shop", files).unwrap()).unwrap();
+        let take = |c: &Client| {
+            let downloads = c.downloads.clone().unwrap();
+            until(|| downloads.status(false).is_some_and(|s| s.contains("CODE")));
+            let code = downloads.status(false).unwrap().rsplit("CODE ").next().unwrap().to_owned();
+            downloads.answer("download", &code).unwrap();
+            until(|| downloads.status(false).is_some_and(|s| s.contains("verified")));
+            let mut got: Vec<_> = downloads.take_staged().into_iter().map(|s| (s.path, std::fs::read(s.file).unwrap())).collect();
+            got.sort();
+            got
+        };
+        // A game from before: the texture alone, and in.
+        let older = Client::connect_streaming_textures(&addr, "older", Identity::generate().unwrap(), dir.join("older")).unwrap();
+        assert!(wait_for(&older, |v| v.id.is_some()).id.is_some());
+        assert_eq!(wait_for(&older, |v| v.id.is_some()).mod_bits & world::STREAM_SOUNDS, 0);
+        assert_eq!(take(&older), vec![("blips.ztd".to_owned(), little_ztd())]);
+        // A game that takes sounds: the texture and the sound, whole.
+        let newer = Client::connect_streaming(&addr, "newer", Identity::generate().unwrap(), None, None, false, dir.join("newer")).unwrap();
+        assert_ne!(wait_for(&newer, |v| v.id.is_some()).mod_bits & world::STREAM_SOUNDS, 0);
+        assert_eq!(take(&newer), vec![
+            ("blips.ztd".to_owned(), little_ztd()),
+            ("music/intro.opus".to_owned(), sound.clone()),
+        ]);
+        drop((older, newer));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2558,7 +2599,7 @@ mod tests {
             let result = store.scan("paint", &dir, true, false).and_then(|files| store.preflight("paint", files)).and_then(|p| store.publish(p));
             std::fs::remove_file(dir.join("stream").join(name)).unwrap();
             result.map(|()| {
-                let offer = store.offer(true);
+                let offer = store.offer(true, streams::Takes::ALL);
                 store.remove("paint");
                 offer.map_or(0, |o| serde_json::from_str::<Vec<serde_json::Value>>(&o.json).unwrap().len())
             })
@@ -2571,6 +2612,15 @@ mod tests {
         assert_eq!(offered("a.zdr", &little_ztd()), Ok(0), "a model stays on the server");
         assert_eq!(offered("a.yft", &[0, 255, 254]), Ok(0), "so do the cars of a resource made for another server");
         assert_eq!(offered("a.rpf", &little_ztd()), Ok(0), "an archive is never sent");
+        assert_eq!(offered("a.awc", &[1, 2, 3]), Ok(0), "nor a sound of the game's");
+        // A model file stays on the server, whatever is in it: models go in the manifest's list.
+        assert_eq!(offered("a.s6mo", b"S6MO\x01\x00\x01\x00"), Ok(0), "a model file stays on the server");
+        assert_eq!(offered("a.s6mo", &little_ztd()), Ok(0));
+        // FasterMP's own sounds are offered, whole and good, or the resource does not start.
+        let sound = streams::sound::tests::tone(1, 0.2);
+        assert_eq!(offered("a.opus", &sound), Ok(1));
+        assert!(offered("a.opus", &sound[..sound.len() - 1]).is_err(), "a sound cut short");
+        assert!(offered("a.opus", b"OggS but not really").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

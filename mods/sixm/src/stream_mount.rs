@@ -209,6 +209,11 @@ pub(crate) fn place(dir: &Path, staged: &Staged) -> std::io::Result<File> {
         .next()
         .unwrap_or(&staged.path)
         .to_owned();
+    // Only a texture dictionary goes to the game. FasterMP's own sounds are read by FasterMP,
+    // never by the game's parsers.
+    if larp_net::streams::kind(&staged.path) != Some(larp_net::streams::Kind::Ztd) {
+        return Err(std::io::Error::other("only a texture dictionary is given to the game"));
+    }
     // The server checked the file, but a server can be modified: the game parses
     // what it is given, so its header is checked again here, on the bytes it will read.
     larp_net::streams::check_file(&staged.path, &staged.file)?;
@@ -938,9 +943,14 @@ mod tests {
         // whatever the server said of them.
         let bad = "8".repeat(64);
         std::fs::write(cache.join(&bad), b"not a texture").unwrap();
-        let wrong = Staged { hash: bad.clone(), file: cache.join(&bad), ..staged };
+        let wrong = Staged { hash: bad.clone(), file: cache.join(&bad), ..staged.clone() };
         assert!(place(&dir.join("mount"), &wrong).is_err());
         assert!(!dir.join("mount").join(&bad).exists());
+        // Nothing but a texture dictionary reaches the game's parsers: not a sound, nor a model file.
+        for path in ["kiosk.s6mo", "music/intro.opus"] {
+            let ours = Staged { path: path.into(), ..staged.clone() };
+            assert!(place(&dir.join("mount"), &ours).is_err(), "{path}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

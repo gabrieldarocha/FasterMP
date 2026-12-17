@@ -336,7 +336,7 @@ impl Downloads {
                 let mut s=self.state.lock().unwrap();
                 let alternative=if required {"required to join"} else {"optional; Join without: streams without CODE"};
                 let short=&token[..12];
-                s.note=format!("This server sends game files, not scripts, that replace the game's own while you are on it: {group} of {total} bytes. Download: streams download CODE | {alternative} | Leave: disconnect. CODE {short}");
+                s.note=format!("This server sends files for its resources, not scripts: textures that replace the game's own and sounds its scripts play, while you are on it: {group} of {total} bytes. Download: streams download CODE | {alternative} | Leave: disconnect. CODE {short}");
                 s.prompt=Some((token[..12].to_owned(),required));
                 s.changed=true;
             }

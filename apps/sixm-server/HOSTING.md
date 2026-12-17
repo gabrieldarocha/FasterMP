@@ -180,7 +180,8 @@ or advertise a friends invite.
   public IPv4 address.
 - **If neither helps,** a tunnel that supports UDP, such as playit.gg's, can forward to
   `localhost:30120`. Put the endpoint it supplies under `[list]` in
-  `server.toml`, for example `public = "example.com:12345"`.
+  `server.toml`, for example `public = "example.com:12345"`. An IPv6 address
+  goes in brackets: `public = "[2001:db8::1]:12345"`.
 - **Still no connection:** check the firewall for the profile and UDP port
   you intend to serve.
 - **Only some friends can't:** check their exact refusal against the

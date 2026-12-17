@@ -2605,7 +2605,17 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
             let introduce = options.introduce.clone();
             let roles = admins.clone();
             let serving = serving.clone();
-            let waiting = door.wait(incoming.remote_address());
+            let waiting = door.wait(incoming.remote_address(), Instant::now());
+            if waiting.shut {
+                // Too many attempts from one address: nothing is started for this one.
+                if waiting.say {
+                    log2(format!(
+                        "{}: too many attempts to connect from one address; the rest are left unanswered until it slows down",
+                        incoming.remote_address()
+                    ));
+                }
+                continue;
+            }
             tokio::spawn(async move {
                 let _serving = serving;
                 let from = incoming.remote_address();
@@ -3622,6 +3632,21 @@ const JOINING_MOST: usize = 256;
 /// there that has been at it longest goes. This machine's own and private addresses are not
 /// counted ([`counted`]).
 const JOINING_PER_ADDRESS: usize = 16;
+/// How many handshakes one address may start at once, and how fast it gets one back: one more
+/// every [`STARTS_EVERY`]. Starting a handshake is work done for whoever asks, before the game has
+/// said a word: a signature, and a connection's state. The door holds at most
+/// [`JOINING_PER_ADDRESS`] from one address, but the one it sends away has cost that already. So
+/// an address that sends connection packets as fast as it can gets a handshake a few times a
+/// second, not one per packet. Players who arrive together from one address (a school, a phone
+/// network) get in a few at a time: a game whose first packet was left unanswered sends it again.
+/// Made-up addresses get a turn each. Fewer would take every player proving its address first (a
+/// QUIC Retry), which costs everyone a round trip.
+const STARTS_AT_ONCE: usize = 16;
+const STARTS_EVERY: Duration = Duration::from_millis(31);
+/// The addresses kept, so a flood from made-up addresses costs no more than this.
+const STARTS_KEPT: usize = 4096;
+/// How long before the server says again that one address is held back.
+const STARTS_SAID_EVERY: Duration = Duration::from_secs(10);
 /// The longest proof read: two signatures and a Fluxer pass.
 const MAX_PROOF: usize = 64 * 1024;
 /// Pings and answers passed on for one player. A game pings every player every
@@ -3632,17 +3657,39 @@ const PING_LIMIT: Limit = Limit { burst: 600.0, every: Duration::from_millis(5) 
 /// counted under, if it is (none: this machine's own, or a private address).
 type Places = VecDeque<(Option<IpAddr>, Arc<tokio::sync::Notify>)>;
 
+/// The door: who is joining ([`Places`]), and how often each address started a handshake lately.
 #[derive(Clone, Default)]
-struct Door(Arc<Mutex<Places>>);
+struct Door {
+    line: Arc<Mutex<Places>>,
+    starts: Arc<Mutex<Starts>>,
+}
 
 impl Door {
     fn line(&self) -> std::sync::MutexGuard<'_, Places> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn wait(&self, from: SocketAddr) -> Waiting {
-        let go = Arc::new(tokio::sync::Notify::new());
+    fn starts(&self) -> std::sync::MutexGuard<'_, Starts> {
+        self.starts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait(&self, from: SocketAddr, now: Instant) -> Waiting {
         let from = counted(from.ip()).then(|| crate::meet::one_address(from.ip()));
+        if let Some(at) = from {
+            let mut starts = self.starts();
+            if !starts.start(at, now) {
+                // No place, and no handshake: this address started too many lately.
+                let said = starts.unsaid(at, now);
+                return Waiting {
+                    door: self.clone(),
+                    go: Arc::new(tokio::sync::Notify::new()),
+                    till: tokio::time::Instant::now(),
+                    shut: true,
+                    say: said,
+                };
+            }
+        }
+        let go = Arc::new(tokio::sync::Notify::new());
         let mut line = self.line();
         let from_there = line.iter().filter(|(at, _)| from.is_some() && *at == from).count();
         // One more from there: the one that has been at it longest makes way.
@@ -3659,7 +3706,90 @@ impl Door {
             }
         }
         drop(line);
-        Waiting { door: self.clone(), go, till: tokio::time::Instant::now() + JOIN_IN }
+        Waiting {
+            door: self.clone(),
+            go,
+            till: tokio::time::Instant::now() + JOIN_IN,
+            shut: false,
+            say: false,
+        }
+    }
+}
+
+/// The handshakes each counted address started lately: how many it may start now, and when it
+/// last got one back. A game joins with one, so players never meet this; a script that sends
+/// connection packets in a loop does.
+#[derive(Default)]
+struct Starts {
+    kept: HashMap<IpAddr, Bucket>,
+    swept: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct Bucket {
+    left: u32,
+    at: Instant,
+    said: Option<Instant>,
+}
+
+impl Starts {
+    /// Whether `from` may start one more handshake at `now`; counts it.
+    fn start(&mut self, from: IpAddr, now: Instant) -> bool {
+        if self.kept.len() >= STARTS_KEPT && !self.kept.contains_key(&from) {
+            // Full: those with every handshake back are forgotten, at most once every
+            // [`STARTS_EVERY`]. Still full (thousands of made-up addresses in half a second), and
+            // a new one waits: it loses a moment, and no address is given back a turn it used.
+            if self
+                .swept
+                .is_none_or(|t| now.saturating_duration_since(t) >= STARTS_EVERY)
+            {
+                self.kept.retain(|_, b| {
+                    now.saturating_duration_since(b.at) < STARTS_EVERY * STARTS_AT_ONCE as u32
+                });
+                self.swept = Some(now);
+            }
+            if self.kept.len() >= STARTS_KEPT {
+                // Full of addresses still in their turn (thousands at once,
+                // most likely made up): a new one goes on uncounted, as before
+                // this limit, rather than every new player being shut out.
+                // The waiting line's own limits still hold.
+                return true;
+            }
+        }
+        let fresh = Bucket {
+            left: STARTS_AT_ONCE as u32,
+            at: now,
+            said: None,
+        };
+        let b = self.kept.entry(from).or_insert(fresh);
+        let waited = now.saturating_duration_since(b.at).as_nanos() / STARTS_EVERY.as_nanos();
+        let back = waited.min(u128::from(STARTS_AT_ONCE as u32 - b.left)) as u32;
+        b.left += back;
+        // A full turn takes the clock up to now: time waited beyond it is not kept.
+        b.at = if back as u128 == waited {
+            b.at + STARTS_EVERY * back
+        } else {
+            now
+        };
+        if b.left == 0 {
+            return false;
+        }
+        b.left -= 1;
+        true
+    }
+
+    /// Whether the server has not said for [`STARTS_SAID_EVERY`] that `from` is held back.
+    fn unsaid(&mut self, from: IpAddr, now: Instant) -> bool {
+        let Some(b) = self.kept.get_mut(&from) else {
+            return false;
+        };
+        if b.said
+            .is_some_and(|t| now.saturating_duration_since(t) < STARTS_SAID_EVERY)
+        {
+            return false;
+        }
+        b.said = Some(now);
+        true
     }
 }
 
@@ -3680,11 +3810,19 @@ struct Waiting {
     door: Door,
     go: Arc<tokio::sync::Notify>,
     till: tokio::time::Instant,
+    /// No place was given: the handshake is not started.
+    shut: bool,
+    /// Whether to say this address is held back: once in a while for each address.
+    say: bool,
 }
 
 impl Waiting {
-    /// What `f` gives, or `None` if time is up or others need the place.
+    /// What `f` gives, or `None` if time is up, others need the place, or no place was given.
     async fn until<F: std::future::Future>(&self, f: F) -> Option<F::Output> {
+        if self.shut {
+            // Held back at the door: `f` is never started.
+            return None;
+        }
         tokio::select! {
             biased;
             () = self.go.notified() => None,
@@ -3695,45 +3833,165 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.door.line().retain(|(_, w)| !Arc::ptr_eq(w, &self.go));
+        if !self.shut {
+            self.door.line().retain(|(_, w)| !Arc::ptr_eq(w, &self.go));
+        }
     }
 }
 
 /// One address has so many places at once: one more, and the one from there that has waited
 /// longest makes way. One IPv6 network is one address. This machine's own and private addresses
-/// are not counted; the rest of the loopback range is.
+/// are not counted; the rest of the loopback range is. Each here starts a moment apart, so the
+/// door's other rule, how often one may start, keeps out of this.
 #[test]
 fn the_door_holds_so_many_from_one_address() {
     let there = |s: &str| s.parse::<SocketAddr>().unwrap();
     let door = Door::default();
     let in_line = |w: &Waiting| door.line().iter().any(|(_, go)| Arc::ptr_eq(go, &w.go));
-    let from = |i: usize| door.wait(there(&format!("192.0.2.1:{}", 1000 + i)));
-    let first = from(0);
-    let held: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(from).collect();
-    let other = door.wait(there("192.0.2.2:9"));
+    let mut now = Instant::now();
+    let mut wait = |at: SocketAddr| {
+        now += STARTS_EVERY;
+        door.wait(at, now)
+    };
+    let first = wait(there("192.0.2.1:1000"));
+    let held: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(|i| wait(there(&format!("192.0.2.1:{}", 1000 + i)))).collect();
+    let other = wait(there("192.0.2.2:9"));
     // One more from there: the oldest makes way, and nobody else does.
-    let latest = door.wait(there("192.0.2.1:9"));
+    let latest = wait(there("192.0.2.1:9"));
     assert!(!in_line(&first) && in_line(&latest), "the oldest from there");
     assert!(held.iter().all(in_line) && in_line(&other), "the rest keep their places");
     // An IPv4 address written as IPv6 is that address.
-    let mapped = door.wait(there("[::ffff:192.0.2.1]:9"));
+    let mapped = wait(there("[::ffff:192.0.2.1]:9"));
     assert!(!in_line(&held[0]) && in_line(&mapped), "the next oldest from there");
     // One IPv6 network is one address; another is not.
-    let network = |i: usize| door.wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
+    let mut network = |i: usize| wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
     let first_net = network(0);
     let _rest: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(network).collect();
-    let latest_net = door.wait(there("[2001:db8:1:2:ffff::]:5"));
+    let latest_net = wait(there("[2001:db8:1:2:ffff::]:5"));
     assert!(!in_line(&first_net) && in_line(&latest_net), "one network is one address");
-    assert!(in_line(&door.wait(there("[2001:db8:1:3::1]:5"))), "another network");
+    assert!(in_line(&wait(there("[2001:db8:1:3::1]:5"))), "another network");
     // The rest of the loopback range is counted: a tunnel may bring every player in from an address of their own there.
-    let tunnel: Vec<Waiting> = (0..JOINING_PER_ADDRESS).map(|i| door.wait(there(&format!("127.0.0.2:{}", 2000 + i)))).collect();
-    let _one_more = door.wait(there("127.0.0.2:9"));
+    let tunnel: Vec<Waiting> = (0..JOINING_PER_ADDRESS).map(|i| wait(there(&format!("127.0.0.2:{}", 2000 + i)))).collect();
+    let _one_more = wait(there("127.0.0.2:9"));
     assert!(!in_line(&tunnel[0]), "the oldest from one loopback address makes way");
     // This machine's own (a server's bots) and private addresses are not counted: after a restart, more come back at once than the limit.
     for at in ["127.0.0.1:5", "[::1]:5", "10.1.2.3:5", "172.16.0.1:5", "172.31.9.9:5", "192.168.1.4:5", "[fd00::1]:5"] {
-        let back: Vec<Waiting> = (0..JOINING_PER_ADDRESS + 1).map(|_| door.wait(there(at))).collect();
+        let back: Vec<Waiting> = (0..JOINING_PER_ADDRESS + 1).map(|_| wait(there(at))).collect();
         assert!(back.iter().all(in_line), "{at} is not counted");
     }
+}
+
+/// One address starts so many handshakes at once, then gets one back every so often. One more is
+/// given no place and starts no handshake, and it is said, once in a while. Another address, this
+/// machine's own and private ones are not held back; one IPv6 network is one address.
+#[tokio::test]
+async fn the_door_starts_so_many_handshakes_for_one_address() {
+    let there = |s: &str| s.parse::<SocketAddr>().unwrap();
+    let door = Door::default();
+    let start = Instant::now();
+    let in_line = |w: &Waiting| door.line().iter().any(|(_, go)| Arc::ptr_eq(go, &w.go));
+    let first: Vec<Waiting> = (0..STARTS_AT_ONCE)
+        .map(|_| door.wait(there("192.0.2.1:1000"), start))
+        .collect();
+    assert!(first.iter().all(in_line), "a full turn at once");
+    // One more at the same moment: no place, no handshake, and it is said.
+    let one_more = door.wait(there("192.0.2.1:1001"), start);
+    assert!(!in_line(&one_more) && one_more.shut && one_more.say);
+    assert!(
+        one_more
+            .until(async {
+                panic!("a handshake was started");
+            })
+            .await
+            .is_none()
+    );
+    // Said once in a while, not for every packet.
+    let again = door.wait(there("192.0.2.1:1002"), start);
+    assert!(again.shut && !again.say);
+    // Nothing back a moment before one is due; one then, and not two.
+    let almost = start + STARTS_EVERY - Duration::from_millis(1);
+    assert!(door.wait(there("192.0.2.1:1003"), almost).shut);
+    let back = door.wait(there("192.0.2.1:1004"), start + STARTS_EVERY);
+    assert!(in_line(&back));
+    assert!(
+        door.wait(there("192.0.2.1:1005"), start + STARTS_EVERY)
+            .shut,
+        "one back, not two"
+    );
+    // Left alone, the address has its full turn again.
+    drop((first, one_more, again, back));
+    let rested = start + STARTS_EVERY * STARTS_AT_ONCE as u32 + STARTS_EVERY;
+    let rest: Vec<Waiting> = (0..STARTS_AT_ONCE)
+        .map(|_| door.wait(there("192.0.2.1:1006"), rested))
+        .collect();
+    assert!(rest.iter().all(in_line), "a full turn again");
+    assert!(door.wait(there("192.0.2.1:1007"), rested).shut);
+    // Another address is not held back, nor this machine's own and private ones.
+    assert!(in_line(&door.wait(there("192.0.2.2:9"), start)));
+    for at in ["127.0.0.1:5", "[::1]:5", "10.1.2.3:5"] {
+        let free: Vec<Waiting> = (0..STARTS_AT_ONCE + 1)
+            .map(|_| door.wait(there(at), start))
+            .collect();
+        assert!(free.iter().all(in_line), "{at} is not counted");
+    }
+    // One IPv6 network is one address; another is not held back.
+    let net = |i: usize| there(&format!("[2001:db8:1:2::{:x}]:5", i + 1));
+    let ones: Vec<Waiting> = (0..STARTS_AT_ONCE)
+        .map(|i| door.wait(net(i), start))
+        .collect();
+    assert!(ones.iter().all(in_line));
+    assert!(
+        door.wait(there("[2001:db8:1:2:ffff::]:5"), start).shut,
+        "one network is one address"
+    );
+    assert!(
+        in_line(&door.wait(there("[2001:db8:1:3::1]:5"), start)),
+        "another network"
+    );
+    // A while after it was said, it is said again.
+    let later = start + STARTS_SAID_EVERY;
+    let _turns: Vec<Waiting> = (0..STARTS_AT_ONCE)
+        .map(|_| door.wait(there("192.0.2.1:1008"), later))
+        .collect();
+    assert!(
+        door.wait(there("192.0.2.1:1009"), later).say,
+        "said again after a while"
+    );
+}
+
+/// However many addresses send connection packets, no more than so many are kept. Full: those
+/// with every handshake back are forgotten, at most once every so often. Still full, and a new
+/// address waits: no address is given back a turn it used.
+#[test]
+fn too_many_addresses_are_kept_down_to_so_many() {
+    let at = |i: u32| IpAddr::V4(Ipv4Addr::from(i));
+    let mut starts = Starts::default();
+    let now = Instant::now();
+    for i in 0..STARTS_KEPT as u32 {
+        assert!(starts.start(at(i), now));
+    }
+    // Full: a new address isn't shut out (a flood of made-up addresses must
+    // not keep real players away), and isn't kept either.
+    assert!(
+        starts.start(at(u32::MAX), now),
+        "full, and none has a handshake back: let in uncounted"
+    );
+    assert!(
+        starts.start(at(u32::MAX - 1), now + Duration::from_millis(1)),
+        "not swept again so soon, still let in"
+    );
+    assert_eq!(starts.kept.len(), STARTS_KEPT);
+    // What is kept keeps its count: a turn is the most.
+    for from in starts.kept.keys().copied().collect::<Vec<_>>() {
+        for _ in 1..STARTS_AT_ONCE {
+            assert!(starts.start(from, now));
+        }
+        assert!(!starts.start(from, now), "{from} had its turn");
+    }
+    // A full turn later all are forgotten, and a new one gets its turn.
+    let later = now + STARTS_EVERY * STARTS_AT_ONCE as u32 + STARTS_EVERY;
+    assert!(starts.start(at(u32::MAX), later));
+    assert_eq!(starts.kept.len(), 1);
 }
 
 /// What the door counts, address by address.
@@ -3799,8 +4057,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let required = hub(&shared).fluxer.clone().filter(|o| o.required);
     // Files are offered only to a game that offered to take them.
     let streams = crate::world::accepted(mod_v1).is_some_and(|b| b & crate::world::STREAM_FILES != 0);
+    // FasterMP's own sounds only to a game that said it uses them.
+    let takes = crate::streams::Takes::of(crate::world::accepted(mod_v1).unwrap_or(0));
     let store = hub(&shared).streams.clone();
-    let offer = store.offer(streams);
+    let offer = store.offer(streams, takes);
     let catalogue = offer.as_ref().map(|o| o.json.clone());
     waiting.until(write_msg(&mut send, &ServerMsg::Challenge {
         nonce: tls::hex(&nonce),
@@ -3877,7 +4137,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Serialize the snapshot comparison and ID allocation with stream publication.
         // No network or disk waits while either lock is held.
         let _catalogue = if streams {
-            Some(store.admission(&offer)?)
+            Some(store.admission(&offer, takes)?)
         } else { None };
         // The pre-proof check is only a fast rejection. Reserve under this
         // lock together with admission, after proving the player's identity.
@@ -5081,6 +5341,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | PHONE_HELD
                 | crate::world::LOCAL_POPULATION
                 | crate::world::GRAPPLE
+                | crate::world::STREAM_SOUNDS
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));

@@ -196,7 +196,7 @@ struct Args {
     /// A PNG the list shows for it: square, 128×128 recommended, at most 256×256 and 16 KiB.
     #[arg(long)]
     icon: Option<String>,
-    /// Where players reach it, `host[:port]`, when not where its heartbeats come from (a tunnel).
+    /// Where players reach it, `host[:port]` or `[ipv6]:port`, when not where its heartbeats come from (a tunnel).
     #[arg(long)]
     public: Option<String>,
     /// The server's key file, what the list knows it by (made if missing).
@@ -1219,12 +1219,36 @@ fn an_icon_is_read_only_when_the_list_would_take_it() {
 }
 
 fn public_address(args: &Args) -> Result<(Option<String>, u16), String> {
-    Ok(match &args.public {
-        None => (None, 0),
-        Some(p) => match p.rsplit_once(':') {
-            Some((h, port)) if !h.contains(':') => (Some(h.to_owned()), port.parse::<u16>().map_err(|_| format!("--public {p}: the port"))?),
-            _ => (Some(p.clone()), 0),
-        },
+    match &args.public {
+        None => Ok((None, 0)),
+        Some(p) => split_public(p).map(|(host, port)| (Some(host), port)),
+    }
+}
+
+/// `--public`'s host and port, 0 for the port it binds. An IPv6 address in
+/// brackets (`[2001:db8::1]:30120`, as players type it) loses its brackets:
+/// the list takes a host or an ip and writes them back in the join itself. A
+/// bare IPv6 address has no port.
+fn split_public(p: &str) -> Result<(String, u16), String> {
+    let bad_port = || format!("--public {p}: the port");
+    if let Some(rest) = p.strip_prefix('[') {
+        let (ip, after) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("--public {p}: no closing ]"))?;
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("--public {p}: brackets hold an IPv6 address"));
+        }
+        if after.is_empty() {
+            return Ok((ip.to_owned(), 0));
+        }
+        let port = after.strip_prefix(':').and_then(|t| t.parse::<u16>().ok());
+        return Ok((ip.to_owned(), port.ok_or_else(bad_port)?));
+    }
+    Ok(match p.rsplit_once(':') {
+        Some((h, text)) if !h.contains(':') => {
+            (h.to_owned(), text.parse::<u16>().map_err(|_| bad_port())?)
+        }
+        _ => (p.to_owned(), 0),
     })
 }
 
@@ -2483,6 +2507,51 @@ fn bot(
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod public_tests {
+    use super::*;
+
+    fn public(p: &str) -> Result<(Option<String>, u16), String> {
+        public_address(&Args::parse_from(["sixm-server", "--public", p]))
+    }
+
+    #[test]
+    fn a_public_address_is_split_into_host_and_port() {
+        assert_eq!(
+            public("example.com:12345"),
+            Ok((Some("example.com".into()), 12345))
+        );
+        assert_eq!(
+            public("203.0.113.10"),
+            Ok((Some("203.0.113.10".into()), 0)),
+            "no port: the one it binds"
+        );
+        assert!(public("example.com:port").is_err());
+        // A bare IPv6 address has no port: all of it is the host.
+        assert_eq!(public("2001:db8::1"), Ok((Some("2001:db8::1".into()), 0)));
+    }
+
+    #[test]
+    fn an_ipv6_address_in_brackets_keeps_its_port_and_loses_the_brackets() {
+        // The list takes a host or an ip, never brackets, and writes them back itself.
+        assert_eq!(
+            public("[2001:db8::1]:30121"),
+            Ok((Some("2001:db8::1".into()), 30121))
+        );
+        assert_eq!(public("[2001:db8::1]"), Ok((Some("2001:db8::1".into()), 0)));
+        assert!(public("[2001:db8::1]:port").is_err());
+        assert!(
+            public("[2001:db8::1]30121").is_err(),
+            "a port needs its colon"
+        );
+        assert!(public("[2001:db8::1").is_err(), "no closing bracket");
+        assert!(
+            public("[example.com]:30121").is_err(),
+            "brackets hold an IPv6 address"
+        );
     }
 }
 

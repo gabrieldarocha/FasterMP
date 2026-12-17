@@ -355,7 +355,7 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
 
 pub(super) fn stop() {
     UNLOADING.store(true, Release);
-    // No search thread may outlive this DLL.
+    // No search thread may run in this DLL after it is gone: joined, or the DLL is pinned.
     hook::join_search();
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Calling stop directly consumes the page even on timeout. First detach

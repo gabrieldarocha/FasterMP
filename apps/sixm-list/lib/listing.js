@@ -30,7 +30,13 @@ export function signedBy(keyHex, payload, sigHex) {
   }
 }
 
-const text = (v, most) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, most) : "");
+// Lengths count UTF-16 units, so the cut can split an emoji. Half an emoji
+// (a lone surrogate) is dropped: strict JSON readers like serde_json refuse
+// it, and one bad listing would break the whole list for them.
+const text = (v, most) =>
+  typeof v === "string"
+    ? v.replace(/[\u0000-\u001f\u007f]|\p{Cs}/gu, "").trim().slice(0, most).replace(/\p{Cs}$/u, "")
+    : "";
 const int = (v, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi ? v : null);
 // A host name: labels of letters, digits and inner dashes, 63 at most each,
 // joined by dots, with an optional dot at the end.

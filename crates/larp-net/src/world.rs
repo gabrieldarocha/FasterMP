@@ -41,6 +41,10 @@ pub const WANTED: u32 = 16384;
 pub const LOCAL_POPULATION: u32 = 32768;
 /// The held player's visual pose during a close-range grapple.
 pub const GRAPPLE: u32 = 524288;
+/// A game that also takes FasterMP's own sounds (`.opus`) from a server's files
+/// ([`crate::streams`]), on top of [`STREAM_FILES`]. Without it a game is not offered them.
+/// Servers accept it; a game withholds it until it plays them.
+pub const STREAM_SOUNDS: u32 = 2097152;
 
 /// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
 /// The separate leave distance keeps the source stable near the boundary.
@@ -74,9 +78,10 @@ const ENABLED: u32 = SHOVE
     | PHONE_HELD
     | WANTED
     | LOCAL_POPULATION
-    | GRAPPLE; // MAP stays off
+    | GRAPPLE
+    | STREAM_SOUNDS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 18] = [
+const FEATURES: [u32; 19] = [
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -95,6 +100,7 @@ const FEATURES: [u32; 18] = [
     PATROL_RETURN,
     EMERGENCY_VEHICLES,
     GRAPPLE,
+    STREAM_SOUNDS,
 ];
 
 /// The Police category also contains story characters. Only the dispatch
@@ -252,6 +258,7 @@ mod tests {
                     | WANTED
                     | LOCAL_POPULATION
                     | GRAPPLE
+                    | STREAM_SOUNDS
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -305,6 +312,7 @@ mod tests {
                     | WANTED
                     | LOCAL_POPULATION
                     | GRAPPLE
+                    | STREAM_SOUNDS
             )
         );
     }
