@@ -110,8 +110,8 @@ const INVINCIBLE_NEAR_HITS: usize = 2;
 const INVINCIBLE_NEAR_SPAN: Duration = Duration::from_millis(300);
 const INVINCIBLE_NEAR_DAMAGE: i32 = 20;
 
-/// Combat auto-heal / heal-spam thresholds (applies to combined HP + armour
-/// refills while the player stays alive).
+/// Combat auto-heal / heal-spam thresholds (evaluated separately for HP and
+/// armour refills while the player stays alive).
 const AUTO_HEAL_MIN_HITS: usize = 4;
 const AUTO_HEAL_MIN_SPAN: Duration = Duration::from_millis(1200);
 const AUTO_HEAL_MIN_DAMAGE: i32 = 160;
@@ -119,9 +119,18 @@ const AUTO_HEAL_MIN_GAIN: i32 = 120;
 /// Minimum single-tick upward jump counted as a discrete combat refill
 /// (filters out slow +1 HP natural regeneration ticks).
 const AUTO_HEAL_REFILL_STEP: i32 = 10;
-/// Require at least two refill ticks so a single legitimate armour vest
-/// pickup (0 -> 100) cannot trigger or near-miss AutoHeal.
-const AUTO_HEAL_MIN_REFILLS: usize = 2;
+/// Minimum HP/s gain rate required for a discrete HP jump to count as a
+/// combat refill (filters out natural regeneration coalesced across dropped
+/// or delayed state datagrams).
+const AUTO_HEAL_MIN_HP_RATE_PER_SEC: i64 = 100;
+/// Floor on the inter-state gap used in gain-rate checks so bursty UDP
+/// delivery does not divide by a near-zero interval.
+const AUTO_HEAL_RATE_MIN_GAP_MS: u64 = 50;
+/// Require at least three refills on the same track (HP alone or armour
+/// alone) to trigger, and two for near-miss telemetry, so a vest plus a
+/// health pickup (or two pickups) cannot false-kick an honest player.
+const AUTO_HEAL_MIN_REFILLS: usize = 3;
+const AUTO_HEAL_NEAR_REFILLS: usize = 2;
 /// GTA natural health regeneration stops at 50% (100 HP); gradual healing
 /// past this threshold cannot be natural regen.
 const AUTO_HEAL_REGEN_CAP_HEALTH: i16 = 105;
@@ -222,6 +231,11 @@ struct PendingHit {
 struct SettledHit {
     at: Instant,
     damage: i32,
+    /// True when this hit experienced a `> STALL_GAP` gap before or upon
+    /// settling. Post-stall hits only feed `NearMiss` logs, never `Trigger`
+    /// kicks, because a state packet after a gap does not prove queued
+    /// impacts were delivered and applied on a lagging client.
+    after_stall: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -234,7 +248,10 @@ struct LossChange {
 #[derive(Clone, Copy)]
 struct HealthChange {
     at: Instant,
-    amount: i32,
+    hp: i32,
+    hp_above_cap: i32,
+    armour: i32,
+    gap_ms: u64,
 }
 
 #[derive(Default)]
@@ -243,10 +260,19 @@ struct WindowMetrics {
     damage: i32,
     hp_lost: i32,
     armour_lost: i32,
-    healed: i32,
-    gain_ticks: usize,
-    big_gains: usize,
+    hp_healed: i32,
+    hp_fast_refills: usize,
+    hp_above_cap_healed: i32,
+    hp_above_cap_ticks: usize,
+    armour_healed: i32,
+    armour_refills: usize,
     span: Duration,
+}
+
+impl WindowMetrics {
+    fn total_healed(&self) -> i32 {
+        self.hp_healed.saturating_add(self.armour_healed)
+    }
 }
 
 /// Per-peer god mode detector.
@@ -465,10 +491,11 @@ impl GodModeGuard {
 
         // If the client stalled/froze for a while, give each pending impact
         // one fresh settlement window once states resume; deferring at most
-        // once prevents state-throttling clients from postponing settlement forever.
-        if let Some(prev_at) = prev_state_at
-            && now.saturating_duration_since(prev_at) > STALL_GAP
-        {
+        // once keeps settlement bounded, and hits that settle after a stall
+        // gap only count toward NearMiss telemetry (never Trigger kicks).
+        let stalled_now = prev_state_at
+            .is_some_and(|prev_at| now.saturating_duration_since(prev_at) > STALL_GAP);
+        if stalled_now {
             let defer_to = now + settle_delay(rtt);
             for hit in &mut self.pending {
                 if !hit.deferred && hit.settle_at < defer_to {
@@ -483,13 +510,18 @@ impl GodModeGuard {
         if now >= self.grace_until {
             let mut hp_loss = 0i32;
             let mut armour_loss = 0i32;
-            let mut gain = 0i32;
+            let mut hp_gain = 0i32;
+            let mut hp_above_cap = 0i32;
+            let mut armour_gain = 0i32;
             let heal_grace = self.heal_grace_until.is_some_and(|until| now < until);
             if let Some(prev_hp) = self.last_health {
                 if state.health < prev_hp {
                     hp_loss = i32::from(prev_hp) - i32::from(state.health);
                 } else if state.health > prev_hp && !heal_grace {
-                    gain = gain.saturating_add(i32::from(state.health) - i32::from(prev_hp));
+                    hp_gain = i32::from(state.health) - i32::from(prev_hp);
+                    if state.health > AUTO_HEAL_REGEN_CAP_HEALTH {
+                        hp_above_cap = (i32::from(state.health) - i32::from(AUTO_HEAL_REGEN_CAP_HEALTH)).min(hp_gain);
+                    }
                 }
             }
             if let (Some(prev_a), Some(cur_a)) = (self.last_armour, cur_armour) {
@@ -507,15 +539,21 @@ impl GodModeGuard {
                     let whole = self.armour_gain_carry.floor() as i32;
                     if whole > 0 {
                         self.armour_gain_carry = (self.armour_gain_carry - whole as f32).clamp(0.0, 1.0);
-                        gain = gain.saturating_add(whole);
+                        armour_gain = whole;
                     }
                 }
             }
             if hp_loss > 0 || armour_loss > 0 {
                 self.losses.push_back(LossChange { at: now, hp: hp_loss, armour: armour_loss });
             }
-            if gain > 0 {
-                self.gains.push_back(HealthChange { at: now, amount: gain });
+            if hp_gain > 0 || armour_gain > 0 {
+                self.gains.push_back(HealthChange {
+                    at: now,
+                    hp: hp_gain,
+                    hp_above_cap,
+                    armour: armour_gain,
+                    gap_ms: state_gap_ms,
+                });
             }
         }
         self.last_health = Some(state.health);
@@ -526,7 +564,11 @@ impl GodModeGuard {
         while let Some(&front) = self.pending.front() {
             if now >= front.settle_at {
                 self.pending.pop_front();
-                self.settled.push_back(SettledHit { at: front.at, damage: front.damage });
+                self.settled.push_back(SettledHit {
+                    at: front.at,
+                    damage: front.damage,
+                    after_stall: front.deferred || stalled_now,
+                });
             } else {
                 break;
             }
@@ -628,39 +670,57 @@ impl GodModeGuard {
         }
     }
 
-    fn window_metrics(&self) -> WindowMetrics {
-        let Some((first, last)) = self.settled.front().zip(self.settled.back()) else {
+    fn window_metrics(&self, include_stalled: bool) -> WindowMetrics {
+        let mut iter = self.settled.iter().filter(|h| include_stalled || !h.after_stall);
+        let Some(first) = iter.next() else {
             return WindowMetrics::default();
         };
-        let hits = self.settled.len();
+        let mut last = first;
+        let mut hits = 1usize;
+        let mut damage = first.damage;
+        for h in iter {
+            last = h;
+            hits += 1;
+            damage = damage.saturating_add(h.damage);
+        }
         let span = last.at.saturating_duration_since(first.at);
-        let damage = self.settled.iter().fold(0i32, |acc, h| acc.saturating_add(h.damage));
         let loss_since = first.at.checked_sub(LOSS_LEAD).unwrap_or(first.at);
         let (mut hp_lost, mut armour_lost) = (0i32, 0i32);
         for c in self.losses.iter().filter(|c| c.at >= loss_since) {
             hp_lost = hp_lost.saturating_add(c.hp);
             armour_lost = armour_lost.saturating_add(c.armour);
         }
-        let (mut healed, mut gain_ticks, mut big_gains) = (0i32, 0usize, 0usize);
+        let mut m = WindowMetrics { hits, damage, hp_lost, armour_lost, span, ..WindowMetrics::default() };
         for c in self.gains.iter().filter(|c| c.at >= first.at) {
-            healed = healed.saturating_add(c.amount);
-            gain_ticks += 1;
-            if c.amount >= AUTO_HEAL_REFILL_STEP {
-                big_gains += 1;
+            if c.hp > 0 {
+                m.hp_healed = m.hp_healed.saturating_add(c.hp);
+                if is_fast_hp_refill(c.hp, c.gap_ms) {
+                    m.hp_fast_refills += 1;
+                }
+                if c.hp_above_cap > 0 {
+                    m.hp_above_cap_healed = m.hp_above_cap_healed.saturating_add(c.hp_above_cap);
+                    m.hp_above_cap_ticks += 1;
+                }
+            }
+            if c.armour > 0 {
+                m.armour_healed = m.armour_healed.saturating_add(c.armour);
+                if c.armour >= AUTO_HEAL_REFILL_STEP {
+                    m.armour_refills += 1;
+                }
             }
         }
-        WindowMetrics { hits, damage, hp_lost, armour_lost, healed, gain_ticks, big_gains, span }
+        m
     }
 
     fn build_report(&self, kind: Detection, health: i16, armour: Option<i32>, ping_ms: u64, state_gap_ms: u64) -> Report {
-        let m = self.window_metrics();
+        let m = self.window_metrics(true);
         Report {
             kind,
             hits: m.hits,
             damage: m.damage,
             hp_lost: m.hp_lost,
             armour_lost: m.armour_lost,
-            healed: m.healed,
+            healed: m.total_healed(),
             health,
             armour,
             span_ms: m.span.as_millis() as u64,
@@ -670,18 +730,13 @@ impl GodModeGuard {
     }
 
     fn evaluate(&self, current_health: i16, armour: Option<i32>, ping_ms: u64, state_gap_ms: u64) -> Option<Outcome> {
-        let m = self.window_metrics();
-        if m.hits == 0 {
-            return None;
-        }
-        let total_lost = m.hp_lost.saturating_add(m.armour_lost);
-        let make = |kind| Report {
+        let make = |kind, m: &WindowMetrics| Report {
             kind,
             hits: m.hits,
             damage: m.damage,
             hp_lost: m.hp_lost,
             armour_lost: m.armour_lost,
-            healed: m.healed,
+            healed: m.total_healed(),
             health: current_health,
             armour,
             span_ms: m.span.as_millis() as u64,
@@ -689,48 +744,72 @@ impl GodModeGuard {
             state_gap_ms,
         };
 
-        if m.hits >= INVINCIBLE_MIN_HITS
-            && m.span >= INVINCIBLE_MIN_SPAN
-            && m.damage >= INVINCIBLE_MIN_DAMAGE
-            && total_lost.saturating_mul(4) < m.damage
-        {
-            return Some(Outcome::Trigger(make(Detection::Invincible)));
+        // Kick-eligible triggers only consider hits that settled without a
+        // >STALL_GAP freeze; post-stall hits can only emit NearMiss logs below.
+        let clean = self.window_metrics(false);
+        if clean.hits > 0 {
+            let clean_lost = clean.hp_lost.saturating_add(clean.armour_lost);
+            if clean.hits >= INVINCIBLE_MIN_HITS
+                && clean.span >= INVINCIBLE_MIN_SPAN
+                && clean.damage >= INVINCIBLE_MIN_DAMAGE
+                && clean_lost.saturating_mul(4) < clean.damage
+            {
+                return Some(Outcome::Trigger(make(Detection::Invincible, &clean)));
+            }
+
+            let hp_auto_heal = (clean.hp_healed >= AUTO_HEAL_MIN_GAIN
+                && clean.hp_fast_refills >= AUTO_HEAL_MIN_REFILLS)
+                || (clean.hp_above_cap_healed >= AUTO_HEAL_MIN_GAIN
+                    && clean.hp_above_cap_ticks >= AUTO_HEAL_MIN_REFILLS);
+            let armour_auto_heal = clean.armour_healed >= AUTO_HEAL_MIN_GAIN
+                && clean.armour_refills >= AUTO_HEAL_MIN_REFILLS;
+            if clean.hits >= AUTO_HEAL_MIN_HITS
+                && clean.span >= AUTO_HEAL_MIN_SPAN
+                && clean.damage >= AUTO_HEAL_MIN_DAMAGE
+                && (hp_auto_heal || armour_auto_heal)
+            {
+                return Some(Outcome::Trigger(make(Detection::AutoHeal, &clean)));
+            }
         }
 
-        let auto_heal_trigger = (m.healed >= AUTO_HEAL_MIN_GAIN && m.big_gains >= AUTO_HEAL_MIN_REFILLS)
-            || (m.healed >= AUTO_HEAL_MIN_GAIN
-                && m.gain_ticks >= AUTO_HEAL_MIN_REFILLS
-                && current_health > AUTO_HEAL_REGEN_CAP_HEALTH);
-        if m.hits >= AUTO_HEAL_MIN_HITS
-            && m.span >= AUTO_HEAL_MIN_SPAN
-            && m.damage >= AUTO_HEAL_MIN_DAMAGE
-            && auto_heal_trigger
+        let all = self.window_metrics(true);
+        if all.hits == 0 {
+            return None;
+        }
+        let all_lost = all.hp_lost.saturating_add(all.armour_lost);
+
+        if all.hits >= INVINCIBLE_NEAR_HITS
+            && all.span >= INVINCIBLE_NEAR_SPAN
+            && all.damage >= INVINCIBLE_NEAR_DAMAGE
+            && all_lost.saturating_mul(2) < all.damage
         {
-            return Some(Outcome::Trigger(make(Detection::AutoHeal)));
+            return Some(Outcome::NearMiss(make(Detection::Invincible, &all)));
         }
 
-        if m.hits >= INVINCIBLE_NEAR_HITS
-            && m.span >= INVINCIBLE_NEAR_SPAN
-            && m.damage >= INVINCIBLE_NEAR_DAMAGE
-            && total_lost.saturating_mul(2) < m.damage
+        let hp_auto_heal_near = (all.hp_healed >= AUTO_HEAL_NEAR_GAIN
+            && all.hp_fast_refills >= AUTO_HEAL_NEAR_REFILLS)
+            || (all.hp_above_cap_healed >= AUTO_HEAL_NEAR_SMOOTH_GAIN
+                && all.hp_above_cap_ticks >= AUTO_HEAL_MIN_REFILLS);
+        let armour_auto_heal_near = all.armour_healed >= AUTO_HEAL_NEAR_GAIN
+            && all.armour_refills >= AUTO_HEAL_NEAR_REFILLS;
+        if all.hits >= AUTO_HEAL_NEAR_HITS
+            && all.span >= AUTO_HEAL_NEAR_SPAN
+            && all.damage >= AUTO_HEAL_NEAR_DAMAGE
+            && (hp_auto_heal_near || armour_auto_heal_near)
         {
-            return Some(Outcome::NearMiss(make(Detection::Invincible)));
-        }
-
-        let auto_heal_near = (m.healed >= AUTO_HEAL_NEAR_GAIN && m.big_gains >= AUTO_HEAL_MIN_REFILLS)
-            || (m.healed >= AUTO_HEAL_NEAR_SMOOTH_GAIN
-                && m.gain_ticks >= AUTO_HEAL_MIN_REFILLS
-                && current_health > AUTO_HEAL_REGEN_CAP_HEALTH);
-        if m.hits >= AUTO_HEAL_NEAR_HITS
-            && m.span >= AUTO_HEAL_NEAR_SPAN
-            && m.damage >= AUTO_HEAL_NEAR_DAMAGE
-            && auto_heal_near
-        {
-            return Some(Outcome::NearMiss(make(Detection::AutoHeal)));
+            return Some(Outcome::NearMiss(make(Detection::AutoHeal, &all)));
         }
 
         None
     }
+}
+
+fn is_fast_hp_refill(hp: i32, gap_ms: u64) -> bool {
+    if hp < AUTO_HEAL_REFILL_STEP {
+        return false;
+    }
+    let eff_gap = gap_ms.max(AUTO_HEAL_RATE_MIN_GAP_MS);
+    i64::from(hp).saturating_mul(1000) >= AUTO_HEAL_MIN_HP_RATE_PER_SEC.saturating_mul(eff_gap as i64)
 }
 
 fn settle_delay(rtt: Duration) -> Duration {
@@ -1267,26 +1346,119 @@ mod tests {
     }
 
     #[test]
-    fn repeated_stall_gaps_cannot_defer_settlement_forever() {
+    fn vest_plus_health_pickup_does_not_trigger_or_near_miss() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(40);
+        for start_hp in [200i16, 150i16] {
+            let mut g = GodModeGuard::new(t0);
+            let t = t0 + Duration::from_secs(3);
+            assert_eq!(g.on_state(t, &alive_armoured(start_hp, 0.0), rtt, AnticheatMode::Kick), None);
+
+            // 4 settled hits (160 dmg): player takes 80 HP damage, equips ONE vest
+            // (0 -> 100 armour) AND grabs ONE health pickup (+25 HP), then soaks 80
+            // dmg on armour. Combined gain is 125 across 2 ticks, but HP and armour
+            // are tracked separately so neither triggers nor near-misses.
+            g.on_impact(t, 40, rtt);
+            assert_eq!(g.on_state(t + Duration::from_millis(200), &alive_armoured(start_hp - 40, 0.0), rtt, AnticheatMode::Kick), None);
+            g.on_impact(t + Duration::from_millis(600), 40, rtt);
+            assert_eq!(g.on_state(t + Duration::from_millis(800), &alive_armoured(start_hp - 80, 0.0), rtt, AnticheatMode::Kick), None);
+            assert_eq!(g.on_state(t + Duration::from_millis(1000), &alive_armoured(start_hp - 80, 100.0), rtt, AnticheatMode::Kick), None);
+            assert_eq!(g.on_state(t + Duration::from_millis(1100), &alive_armoured(start_hp - 55, 100.0), rtt, AnticheatMode::Kick), None);
+            g.on_impact(t + Duration::from_millis(1200), 40, rtt);
+            assert_eq!(g.on_state(t + Duration::from_millis(1400), &alive_armoured(start_hp - 55, 60.0), rtt, AnticheatMode::Kick), None);
+            g.on_impact(t + Duration::from_millis(1800), 40, rtt);
+            assert_eq!(g.on_state(t + Duration::from_millis(2000), &alive_armoured(start_hp - 55, 20.0), rtt, AnticheatMode::Kick), None);
+            assert_eq!(g.on_state(t + Duration::from_millis(3000), &alive_armoured(start_hp - 55, 20.0), rtt, AnticheatMode::Kick), None);
+        }
+
+        // Low-HP natural regen (60 -> 100) followed by ONE medkit (+80 -> 180, above 105)
+        // plus ONE vest (+100 armour) must not combine regen ticks with the medkit.
+        let mut g = GodModeGuard::new(t0);
+        let t = t0 + Duration::from_secs(3);
+        assert_eq!(g.on_state(t, &alive_armoured(100, 0.0), rtt, AnticheatMode::Kick), None);
+        g.on_impact(t, 40, rtt);
+        assert_eq!(g.on_state(t + Duration::from_millis(50), &alive_armoured(60, 0.0), rtt, AnticheatMode::Kick), None);
+        for step in 1..=40i16 {
+            let tick = t + Duration::from_millis(50 + (step as u64) * 20);
+            assert_eq!(g.on_state(tick, &alive_armoured(60 + step, 0.0), rtt, AnticheatMode::Kick), None);
+        }
+        // One medkit (+80 HP -> 180) and one vest (+100 armour), followed by 3 more 40-dmg hits.
+        assert_eq!(g.on_state(t + Duration::from_millis(950), &alive_armoured(180, 0.0), rtt, AnticheatMode::Kick), None);
+        assert_eq!(g.on_state(t + Duration::from_millis(1050), &alive_armoured(180, 100.0), rtt, AnticheatMode::Kick), None);
+        g.on_impact(t + Duration::from_millis(1100), 40, rtt);
+        assert_eq!(g.on_state(t + Duration::from_millis(1200), &alive_armoured(180, 60.0), rtt, AnticheatMode::Kick), None);
+        g.on_impact(t + Duration::from_millis(1600), 40, rtt);
+        assert_eq!(g.on_state(t + Duration::from_millis(1700), &alive_armoured(180, 20.0), rtt, AnticheatMode::Kick), None);
+        g.on_impact(t + Duration::from_millis(2100), 40, rtt);
+        assert_eq!(g.on_state(t + Duration::from_millis(2200), &alive_armoured(160, 0.0), rtt, AnticheatMode::Kick), None);
+        assert_eq!(g.on_state(t + Duration::from_millis(3200), &alive_armoured(160, 0.0), rtt, AnticheatMode::Kick), None);
+    }
+
+    #[test]
+    fn dropped_datagrams_during_natural_low_hp_regen_do_not_trigger() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(40);
+        let mut g = GodModeGuard::new(t0);
+        let t = t0 + Duration::from_secs(3);
+        assert_eq!(g.on_state(t, &alive(100), rtt, AnticheatMode::Kick), None);
+
+        // Same +1 HP / 20ms (50 HP/s) low-HP regen as natural_low_hp_regen, but
+        // with 200ms and 400ms UDP drops that coalesce gains into +10/+20 jumps
+        // across 4 cycles (160 HP regenerated total, never exceeding 100 HP).
+        for i in 0..4u64 {
+            let at = t + Duration::from_millis(i * 1000);
+            g.on_impact(at, 40, rtt);
+            assert_eq!(g.on_state(at + Duration::from_millis(50), &alive(60), rtt, AnticheatMode::Kick), None);
+            // 200ms gap -> +10 HP (50 HP/s)
+            assert_eq!(g.on_state(at + Duration::from_millis(250), &alive(70), rtt, AnticheatMode::Kick), None);
+            // 400ms gap -> +20 HP (50 HP/s)
+            assert_eq!(g.on_state(at + Duration::from_millis(650), &alive(90), rtt, AnticheatMode::Kick), None);
+            // 200ms gap -> +10 HP (50 HP/s)
+            assert_eq!(g.on_state(at + Duration::from_millis(850), &alive(100), rtt, AnticheatMode::Kick), None);
+        }
+        assert_eq!(g.on_state(t + Duration::from_secs(5), &alive(100), rtt, AnticheatMode::Kick), None);
+    }
+
+    #[test]
+    fn repeated_stall_gaps_only_log_near_miss_and_never_kick() {
         let t0 = Instant::now();
         let rtt = Duration::from_millis(50);
         let mut g = GodModeGuard::new(t0);
         let t = t0 + Duration::from_secs(3);
         assert_eq!(g.on_state(t, &alive(200), rtt, AnticheatMode::Kick), None);
 
-        // Three hits spread across 1s, while cheater throttles states to 2.5s gaps (> STALL_GAP).
+        // Three hits spread across 1s while client experiences back-to-back >STALL_GAP freezes.
         g.on_impact(t + Duration::from_millis(100), 50, rtt);
         g.on_impact(t + Duration::from_millis(600), 50, rtt);
         g.on_impact(t + Duration::from_millis(1100), 50, rtt);
 
-        // First >2s gap defers each hit once (protecting genuine freezes).
+        // First >2s gap defers each hit once without settling.
         assert_eq!(g.on_state(t + Duration::from_millis(2500), &alive(200), rtt, AnticheatMode::Kick), None);
-        // Second >2s gap past the deferred deadline must settle and catch the cheater.
-        let trigger = g.on_state(t + Duration::from_millis(5000), &alive(200), rtt, AnticheatMode::Kick);
+        // Second >2s gap settles the deferred hits, but post-stall hits only emit
+        // NearMiss telemetry and never Trigger a kick on a lagging/freezing player.
+        let second = g.on_state(t + Duration::from_millis(5000), &alive(200), rtt, AnticheatMode::Kick);
+        assert!(matches!(
+            second,
+            Some(Outcome::NearMiss(Report { kind: Detection::Invincible, hits: 3, damage: 150, hp_lost: 0, .. }))
+        ), "expected NearMiss (log-only) after back-to-back stalls, got {second:?}");
+
+        // A third >2s gap still cannot kick (cooldown suppresses duplicate NearMiss).
+        assert_eq!(g.on_state(t + Duration::from_millis(7500), &alive(200), rtt, AnticheatMode::Kick), None);
+
+        // Once the connection stabilizes and clean (non-stalled) hits are absorbed
+        // without health moving, Invincible still triggers normally.
+        let t2 = t + Duration::from_secs(8);
+        assert_eq!(g.on_state(t2, &alive(200), rtt, AnticheatMode::Kick), None);
+        g.on_impact(t2, 20, rtt);
+        assert_eq!(g.on_state(t2 + Duration::from_millis(500), &alive(200), rtt, AnticheatMode::Kick), None);
+        g.on_impact(t2 + Duration::from_millis(500), 20, rtt);
+        assert_eq!(g.on_state(t2 + Duration::from_secs(1), &alive(200), rtt, AnticheatMode::Kick), None);
+        g.on_impact(t2 + Duration::from_secs(1), 20, rtt);
+        let trigger = g.on_state(t2 + Duration::from_millis(1650), &alive(200), rtt, AnticheatMode::Kick);
         assert!(matches!(
             trigger,
-            Some(Outcome::Trigger(Report { kind: Detection::Invincible, hits: 3, damage: 150, hp_lost: 0, .. }))
-        ), "expected Invincible trigger after one stall deferral, got {trigger:?}");
+            Some(Outcome::Trigger(Report { kind: Detection::Invincible, hits: 3, damage: 60, hp_lost: 0, .. }))
+        ), "expected Invincible trigger once clean hits settle after stalls, got {trigger:?}");
     }
 
     #[test]
