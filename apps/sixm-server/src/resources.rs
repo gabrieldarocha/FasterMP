@@ -1116,7 +1116,11 @@ impl Host {
                 );
             }
             In::WantedReconcile(slot) => {
-                if let Some(coalesced) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                // Take and drop the slot guard before running script handlers:
+                // a `wanted_changed` callback can change wanted policy while
+                // the player's queue is still full and re-enter `ToThread`.
+                let coalesced = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(coalesced) = coalesced
                     && coalesced.level != coalesced.previous
                 {
                     let p = player_json(
@@ -2624,5 +2628,109 @@ end)
         assert!(rx.try_recv().is_err());
 
         assert_eq!(scripts.player_queue.charges().total, 0);
+    }
+
+    #[test]
+    fn wanted_reconcile_handler_can_change_policy_while_queue_is_full() {
+        let script = r#"
+local seen = {}
+on("wanted_changed", function(_p, info)
+    table.insert(seen, tostring(info.previous) .. "->" .. tostring(info.level))
+    if info.level == 3 then
+        world.set_wanted_ai(false)
+    end
+end)
+register_command("dump_reconcile", function()
+    print("RECONCILE:" .. table.concat(seen, ","))
+end)
+"#;
+        let root = temp_resource("wanted-reconcile-reentrant", script);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_sink = logs.clone();
+
+        let (tx, rx) = mpsc::channel();
+        let (player_queue, warnings) = PlayerQueueBudget::new();
+        server.set_scripts(Arc::new(ToThread {
+            tx: tx.clone(),
+            player_queue: player_queue.clone(),
+            pending_wanted: Mutex::default(),
+        }));
+        let handle = server.handle();
+        let dir = root.0.join("resources");
+        let thread = std::thread::Builder::new()
+            .name("test-reconcile-resources".into())
+            .spawn(move || {
+                Host::new(
+                    crate::database::Engine::new(dir.join("../data"), Default::default()),
+                    handle,
+                    dir,
+                    Admins::default(),
+                    Default::default(),
+                    false,
+                    Box::new(move |line| log_sink.lock().unwrap().push(line)),
+                )
+                .run(rx, warnings)
+            })
+            .expect("test resources thread");
+        let resources = Resources { tx };
+        assert!(resources.console("resources").contains("police"));
+
+        let addr = server.addr.to_string();
+        let client = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while server.players().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let player = server.players().into_iter().next().expect("player joined");
+
+        // Hold alice's entire queue budget so both the initial wanted raise (0->3)
+        // and the re-entrant policy clear (3->0) from inside the `wanted_changed`
+        // handler take the `In::WantedReconcile` path on the same thread.
+        let held = player_queue.reserve(player.id, PLAYER_SHARE).unwrap();
+        assert!(server.world().effective_wanted());
+        client.wanted_changed(3);
+
+        // `world.set_wanted_ai(false)` runs only inside the Luau handler for `0->3`,
+        // proving `In::WantedReconcile` fired and re-entered `ToThread` while `held`
+        // still occupied 100% of alice's queue budget.
+        let until = Instant::now() + Duration::from_secs(5);
+        while server.world().effective_wanted() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!server.world().effective_wanted());
+        assert_eq!(server.handle().wanted_level(player.id), Some(0));
+
+        // `dump_reconcile` queues behind `In::WantedReconcile(3->0)` on `tx`.
+        let _ = resources.console("dump_reconcile");
+        drop(held);
+        let until = Instant::now() + Duration::from_secs(5);
+        let line = loop {
+            if let Some(found) = logs
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|l| l.split_once("RECONCILE:").map(|(_, v)| v.to_owned()))
+            {
+                break found;
+            }
+            assert!(
+                Instant::now() < until,
+                "timed out waiting for reconcile output (deadlock?): {:?}",
+                logs.lock().unwrap(),
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(line, "0->3,3->0");
+
+        assert!(resources.settle(Duration::from_secs(2)));
+        drop((client, resources, server));
+        thread.join().unwrap();
     }
 }
