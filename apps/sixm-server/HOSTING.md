@@ -31,6 +31,10 @@ access, allow only the network profiles you intend to host on.
 Only have `sixm-server.exe`? Put it in a folder of its own and double-click
 it: it asks the same and writes the rest.
 
+**On Linux:** download `sixm-server-linux-x64.tar.gz` from the same release,
+then `tar -xzf sixm-server-linux-x64.tar.gz && cd sixm-server && ./sixm-server`.
+It asks the same questions. To run it in Docker instead, see section 9.
+
 The window is the server's **console**: type `help` there. Close the window
 or press Ctrl+C to stop it.
 

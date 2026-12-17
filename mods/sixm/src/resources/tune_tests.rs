@@ -163,10 +163,10 @@ impl Rig {
         let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
         let shared = Rc::new(RefCell::new(Shared::default()));
         car_functions(&vm, &shared, &m).unwrap();
-        shared.borrow_mut().view = Some(View {
+        shared.borrow_mut().view = Some(std::sync::Arc::new(View {
             id: Some(1),
             ..View::default()
-        });
+        }));
         Rig {
             vm,
             shared,
@@ -183,7 +183,11 @@ impl Rig {
     /// One tick of the game, `ms` after the start; the calls it made.
     fn tick(&self, ms: u64) -> Vec<(u64, f32)> {
         let view = self.shared.borrow().view.clone();
-        crate::car_tune::tick(&self.m, view.as_ref(), self.t0 + Duration::from_millis(ms));
+        crate::car_tune::tick(
+            &self.m,
+            view.as_deref(),
+            self.t0 + Duration::from_millis(ms),
+        );
         GAME.with_borrow_mut(|g| {
             std::mem::take(&mut g.calls)
                 .into_iter()
@@ -360,16 +364,16 @@ fn only_the_driver_of_a_living_car_in_a_server_is_tuned() {
     GAME.with_borrow_mut(|g| g.in_car = true);
     rig.shared.borrow_mut().view = None;
     assert!(rig.tick(64).is_empty());
-    rig.shared.borrow_mut().view = Some(View {
+    rig.shared.borrow_mut().view = Some(std::sync::Arc::new(View {
         id: None,
         ..View::default()
-    });
+    }));
     assert!(rig.tick(80).is_empty());
     // And once we do drive it, it goes on.
-    rig.shared.borrow_mut().view = Some(View {
+    rig.shared.borrow_mut().view = Some(std::sync::Arc::new(View {
         id: Some(1),
         ..View::default()
-    });
+    }));
     assert_eq!(rig.tick(96), vec![(POWER, 1.0), (TOP, 10.0)]);
     // The car is taken from us mid-drive: what was given is put back.
     GAME.with_borrow_mut(|g| g.driver = OTHER);
@@ -452,11 +456,11 @@ fn given() -> Vec<(u64, f32)> {
     })
 }
 
-fn in_server() -> Option<View> {
-    Some(View {
+fn in_server() -> Option<std::sync::Arc<View>> {
+    Some(std::sync::Arc::new(View {
         id: Some(1),
         ..View::default()
-    })
+    }))
 }
 
 #[test]
@@ -521,7 +525,7 @@ fn a_car_another_player_drives_is_not_tuned() {
     // this same shared car.
     {
         let mut s = rig.shared.borrow_mut();
-        let view = s.view.as_mut().unwrap();
+        let view = std::sync::Arc::make_mut(s.view.as_mut().unwrap());
         view.players.insert(
             2,
             PlayerInfo {
@@ -550,6 +554,7 @@ fn a_car_another_player_drives_is_not_tuned() {
         .borrow_mut()
         .view
         .as_mut()
+        .map(std::sync::Arc::make_mut)
         .unwrap()
         .states
         .clear();

@@ -1015,6 +1015,19 @@ pub fn set_health(m: &Mod, health: i32) -> Option<i32> {
     game::health(m, ped)
 }
 
+/// Our player's `ped` to its full health, as god mode gives when switched
+/// on. A dead one is left as it is: bringing it back is a revive. None when
+/// its state or maximum could not be read, or the set failed: try again.
+pub(crate) fn heal_full(m: &Mod, ped: Guid) -> Option<()> {
+    if life_sample(m, ped, game::health(m, ped))? {
+        return Some(());
+    }
+    let max = world::max_health(m, ped).filter(|h| *h > 0)?;
+    world::set_health(m, ped, max)?;
+    m.log(&format!("god: healed to {max}"));
+    Some(())
+}
+
 /// `health.revive(at?)`: brings our player back from a death, where we lie
 /// or at `at`, with full health. The next tick sees us alive and tells the
 /// server once, as it does for any respawn. False when refused or it did

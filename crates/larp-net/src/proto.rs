@@ -231,6 +231,9 @@ pub struct World {
     /// Highest wanted level allowed while `wanted` is enabled (`0..=MAX_WANTED_LEVEL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wanted: Option<u8>,
+    /// The game's own police on the streets in free roam: `Some(false)` asks every game that reads this to make no new ones (older games still do). `None` leaves each game's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cops: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool { !value }
@@ -290,6 +293,7 @@ impl Default for World {
             nameplates: None,
             wanted: None,
             max_wanted: None,
+            cops: None,
         }
     }
 }
@@ -3237,6 +3241,22 @@ mod weather_compat {
         let welcome = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true,"nameplates":false},"objects":[]}"#;
         let ServerMsg::Welcome { world, .. } = serde_json::from_str(welcome).unwrap() else { panic!("not a welcome") };
         assert_eq!(world.nameplates, Some(false));
+    }
+
+    #[test]
+    fn street_police_are_one_optional_field_both_ways() {
+        let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":true}"#;
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.cops, None, "an older server says nothing");
+        assert!(serde_json::to_value(w).unwrap().get("cops").is_none(), "nothing new is sent unless set");
+        w.cops = Some(false);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["cops"], false);
+        assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        #[derive(Deserialize)]
+        struct Legacy { hour: u8, ambient: bool }
+        let l: Legacy = serde_json::from_value(v).unwrap();
+        assert_eq!((l.hour, l.ambient), (9, true), "an older game skips it");
     }
 }
 

@@ -14,6 +14,14 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
 - **Keeps:** the stock colours and materials, and its collision. The stock shape's collision
   stays, so your shape can't be walked through differently.
 - **Can't yet:** larger shapes, new models (a new name), and pictures.
+- **Runners:** works on any runner that runs this build of the game, not only larp. FasterMP finds
+  the game by its own code, whatever the runner calls it. Nothing is changed if:
+  - `models` says "the game isn't found": the runner loads it where FasterMP can't see it.
+    FasterMP looks again on `models on` or when a resource changes, at most every 30 seconds. If it
+    says "not found yet", FasterMP is still looking: the server's models go on by themselves once
+    it's found, and for your own run `models on` again.
+  - `models` says "the game is found, but its code here is not the build own models are for": it's
+    another version of the game.
 
 ## Steps
 
@@ -21,7 +29,8 @@ All commands go in the F9 console, in free roam.
 
 1. **Find the stock part.** Run `models watch 60`, then go where the model loads for the first
    time. After a minute the game writes `watch-<time>.txt` in
-   `%LOCALAPPDATA%\larp\mods-data\sixm\models`. Each line is one block the game loaded: time,
+   the `models` folder of FasterMP's data folder (on larp:
+   `%LOCALAPPDATA%\larp\mods-data\sixm\models`). Each line is one block the game loaded: time,
    length, corner count, layout, SHA-256, and for corner blocks `box low high`. A model's
    triangle block is the line after its corner block. The box is in the model's own space: a
    street kiosk is `-0.418,-0.418,0.000 0.418,0.418,2.234`.

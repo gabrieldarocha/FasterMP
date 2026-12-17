@@ -15,6 +15,7 @@
 #[allow(dead_code)]
 mod ambient_registry;
 pub mod client;
+pub mod sharded;
 mod compact_pose;
 mod compact_state;
 mod feed;

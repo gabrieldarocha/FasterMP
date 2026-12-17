@@ -6,6 +6,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 
 import { POST } from "../routes/heartbeat.js";
 import { GET } from "../routes/servers.js";
+import { listingOf } from "../lib/listing.js";
 
 function server() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -84,6 +85,23 @@ test("a replayed or too quick heartbeat is refused; gone removes it", async () =
   assert.equal((await POST(beat(s, listing, t + 1))).status, 429, "within 10 s");
   assert.equal((await POST(beat(s, { gone: true }, t + 2))).status, 200);
   assert.equal((await list()).find((x) => x.key === s.key), undefined);
+});
+
+test("an address is a host name or an ip, so its join works", () => {
+  const join = (address) => {
+    const l = listingOf({ ...listing, address }, "203.0.113.7");
+    return typeof l === "string" ? null : l.join;
+  };
+  assert.equal(join("abc.example.net"), "abc.example.net:30120");
+  assert.equal(join("tunnel-1.example.net."), "tunnel-1.example.net.:30120");
+  assert.equal(join("localhost"), "localhost:30120");
+  assert.equal(join("203.0.113.10"), "203.0.113.10:30120");
+  assert.equal(join("2001:db8::1"), "[2001:db8::1]:30120");
+  assert.equal(join("::ffff:192.0.2.1"), "[::ffff:192.0.2.1]:30120");
+  // Each of these was taken and listed with a join no game can reach.
+  for (const bad of ["example.com:1234", "a:b", "...", "-", "-abc.example.net", "abc-.example.net", "a..b", `${"a".repeat(64)}.example.net`, "fe80::1%eth0"]) {
+    assert.equal(join(bad), null, bad);
+  }
 });
 
 test("a given address is used; a bad one or a missing fingerprint is refused", async () => {

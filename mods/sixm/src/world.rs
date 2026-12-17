@@ -450,9 +450,9 @@ const CRIMINAL: u32 = 0xB94F_C338;
 /// (relationship 0) they lock on and land (2026-12-07: 30, 30, 19 and a
 /// knockout relayed). The game's AI then fights the player (melee combat,
 /// 40 health off): the puppets clear that every tick ([`in_combat`]).
-pub fn make_fightable(m: &Mod, ped: Guid) {
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(false));
-    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(CRIMINAL));
+pub fn make_fightable(m: &Mod, ped: Guid) -> bool {
+    let flag = m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(false)).is_some();
+    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(CRIMINAL)).is_some() && flag
 }
 
 /// `IS_PED_IN_COMBAT(ped, nobody)` or `IS_PED_IN_MELEE_COMBAT(ped)`.
@@ -503,10 +503,34 @@ const FLAG_HOSTILE_464: i32 = 464;
 /// seat in a vehicle `ped` drives instead of carjacking seat -1, even when
 /// `ped` uses a non-story NPC model.
 pub fn make_liked(m: &Mod, ped: Guid) {
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_IS_ENEMY).bool(false));
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(true));
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_HOSTILE_464).bool(false));
-    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(REL_GROUP_FRIEND));
+    set_occupant(m, ped, OccupantRelation::Entry);
+}
+
+/// Both profiles are local to the already-owned replica; never change a
+/// relationship table or the local player's group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OccupantRelation {
+    #[default]
+    Entry,
+    Shootable,
+}
+
+impl OccupantRelation {
+    fn values(self) -> [u32; 4] {
+        match self {
+            Self::Entry => [REL_GROUP_FRIEND, 0, 1, 0],
+            Self::Shootable => [CRIMINAL, 0, 0, 0],
+        }
+    }
+}
+
+pub(crate) fn set_occupant(m: &Mod, ped: Guid, relation: OccupantRelation) -> bool {
+    let want = relation.values();
+    let mut ok = true;
+    for (id, value) in FRIEND_FLAGS.into_iter().zip(want[1..].iter().copied()) {
+        ok &= m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(id).bool(value != 0)).is_some();
+    }
+    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(want[0])).is_some() && ok
 }
 
 const FRIEND_FLAGS: [i32; 3] = [FLAG_IS_ENEMY, FLAG_COMPANION_FRIENDLY, FLAG_HOSTILE_464];
@@ -519,8 +543,8 @@ pub(crate) fn friend_state(m: &Mod, ped: Guid) -> [Option<u32>; 4] {
 }
 
 /// Only write known mismatches, and only count confirmed repairs.
-pub(crate) fn repair_friend(m: &Mod, ped: Guid) -> u8 {
-    let want = [REL_GROUP_FRIEND, 0, 1, 0];
+pub(crate) fn repair_friend(m: &Mod, ped: Guid, relation: OccupantRelation) -> u8 {
+    let want = relation.values();
     let before = friend_state(m, ped);
     let mut changed = 0u8;
     for i in [1usize, 2, 3, 0] {

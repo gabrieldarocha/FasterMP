@@ -296,11 +296,26 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     BUSY.store(true, Release);
     Ok(msg.into())
 }
+/// The game was found, by a thread of its own ([`hook`]): the next tick tries again. Flags only:
+/// the state is the game thread's.
+pub(super) fn wake() {
+    WOKEN.store(true, Release);
+    DIRTY.store(true, Release);
+    BUSY.store(true, Release);
+}
+static WOKEN: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn unloading() -> bool {
+    UNLOADING.load(Acquire)
+}
 pub(super) fn tick(m: &larp_mod_api::Mod) {
     if !BUSY.load(Acquire) {
         return;
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if WOKEN.swap(false, AcqRel) {
+        s.stuck = false;
+    }
     let dirty = DIRTY.swap(false, AcqRel);
     if (dirty || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off && !s.stuck))
         && !refresh(m, &mut s)
@@ -340,6 +355,8 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
 
 pub(super) fn stop() {
     UNLOADING.store(true, Release);
+    // No search thread may outlive this DLL.
+    hook::join_search();
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Calling stop directly consumes the page even on timeout. First detach
     // using the retryable API: the only failure for an active page is a drain

@@ -48,7 +48,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/roster` | none | Toggle the session player list. |
 | `/goto` | `#id` | **Admin:** visit a non-admin in main Free Roam. |
 | `/bring` | `#id` | **Admin:** invite a non-admin over. Use only on trusted hosts: scripts can accept for you. |
-| `/god` | `[on/off]` | **Admin:** god mode for yourself: your character can't be hurt. `/god` alone switches it; chat says whether it is on. It goes off when you leave or stop being an admin. |
+| `/god` | `[on/off]` | **Admin:** god mode for yourself: your character can't be hurt, and switching it on heals you to full health. `/god` alone switches it; chat says whether it is on. It goes off when you leave or stop being an admin. |
 | `/acceptbring` | `#id code` | Accept the exact invitation in chat. Travel on foot or as a solo driver. |
 | `/zone` | `[#id] [number]` | **Admin:** show your zone or move yourself or a player by number (0–999). Main is 0; 1 is reserved for story players, who cannot switch to other zones here. |
 | `/tp` | nothing, `#id`, `name`, `@p` or `@r` | Nothing: go to your waypoint on the pause map (see [map marker and meeting friends](#map-marker-and-meeting-friends)). Otherwise teleport near a visible player: `@p` is the nearest, `@r` anyone. A server can turn either off. |
@@ -110,6 +110,7 @@ apply, including permissions on commands sent through `execute`.
 | `autojoin` | `[on/off]` | Show or change whether to rejoin at startup. |
 | `discord` | `on` or `off` | Shows FasterMP on your Discord profile, or stops. On unless you turn it off. |
 | `disconnect` | none | Leave and clear the remembered server. |
+| `reconnect` | none | Leave and join the same server again, with the same certificate pin. After a dropped connection, the server joined last. Nothing of the old session is kept, as when joining another server. |
 | `quit` | none | Close the game, as the cross of its window does. The server is told you left. |
 | `story` | `[on/off]` | Check mode, switch to story (on) or free roam (off). Switching loads your last save. |
 | `save` | `[new/own]` | Check which save free roam started from. It starts afresh from the save FasterMP brings every time it loads, and keeps nothing it saves. `own` starts it from a copy of your story instead, each time; `new` goes back to the save FasterMP brings. |
@@ -160,12 +161,14 @@ commands you don't understand.
 | `boats` | none | Show boat diagnostics. |
 | `fight` | `falls on`, `falls off`, `react on`, `react off`, `pair on` or `pair off` | `falls`: whether a blow from another player can knock you over (on at first). The others are for tests: how reactions to a hit end, and labels for a two-player fight check. |
 | `fights` | none | Show combat state. |
+| `costs` | none | How fast FasterMP's own work runs, joined or not: ticks a second over the last 5 s, how long each tick of ours took and its biggest parts, and how many repeat ticks in one game frame were skipped. Use it when the frame rate drops on a server. A runner that ticks more than once a frame is run once a frame; the environment variable `SIXM_EVERY_TICK=1` turns that off. |
 | `pvplog` | `[on/off]` | For developers: a log of how other players' movement, shots and blows arrive and are shown on your screen, next to your own, for work on how fights look. `on` starts it and keeps it on over restarts; `off` stops it; without a word it says whether it is on. It writes `sixm-pvp-<time>.txt` in `%LOCALAPPDATA%\larp\logs` on your computer and sends nothing: positions, weapons and health of you and of the players your game is sent, by player number: no names and no chat. `python tools/pvplog.py <file>` sums one up. |
 | `damage` | none | Show damage diagnostics. |
 | `spawnpoint` | `[here/clear]` | Set your respawn point here; clear to respawn where you die. |
 | `outfit` | `[numeric-player-id]` | Inspect clothing data, not change clothes. |
 | `blips` | none | Report player and race marker state, not toggle it. |
 | `doorprobe` | `[metres]` | Lists nearby registered doors on the supported title build. Defaults to 50 metres and accepts 1?250. |
+| `copprobe` | `[metres]` | Lists the people near you (80 metres unless given, 1-300), nearest first, with model, relationship group, population type and the car they sit in, then how many there are of each group. Also written to the log. Reads only. |
 | `dooropen` | `[ratio]` | Tests the nearest unlocked registered door in empty-world Free Roam. Ratio defaults to 1 and accepts -1 to 1. |
 | `iplnear` | `[metres]` | Lists IPL hashes near the player by cached chunk bounds. Defaults to 100 metres and accepts 1?500. |
 | `blipstyle` | `<style>[:<sprite>] ...`, `clear`, `remove <handle> ...`, `list [n]`, `dump <handle>` | For testing: make blips of a style (a name or `0x` hash, with a sprite after a colon) ahead of you, or list the game's blips nearest you with their style and sprite. |

@@ -332,6 +332,16 @@ pub(crate) fn timed<R>(m: &Mod, what: &'static str, f: impl FnOnce() -> R) -> R 
     r
 }
 
+/// Forgets the presses carried from ticks let pass once the tick that read
+/// them ends, however it ends.
+struct PressesRead<'a>(&'a Mod);
+
+impl Drop for PressesRead<'_> {
+    fn drop(&mut self) {
+        self.0.drop_carried();
+    }
+}
+
 fn main(m: Mod, provider: *const ()) {
     // First: a watcher thread an older copy left behind wakes in freed code.
     let ended = titlecrash::end_old_watchers();
@@ -383,6 +393,18 @@ fn main(m: Mod, provider: *const ()) {
     let ticker = m.clone();
     let mut checked = false;
     m.on_tick(move || {
+        // Once a game frame: a runner that ticks more often (larp, once per
+        // script collection) would have the whole of sixm run twice a frame.
+        let game_frame = ticker.call(larp_mod_api::natives::GET_FRAME_COUNT, &larp_mod_api::Args::new()).map(|r| r.uint());
+        if !low_fps::first_in_frame(game_frame) {
+            // The runner forgets presses every tick: one pressed on this
+            // tick is kept for the frame's tick that runs (F8, F3 and the
+            // player list's key were missed now and then).
+            ticker.carry_presses();
+            return;
+        }
+        let _presses = PressesRead(&ticker);
+        net::begin_frame();
         let frame = low_fps::begin();
         let _working = crash_place::Working::now();
         // Not while the mod loads: it asks for the title, which may not be
@@ -809,6 +831,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "join" => browse::join(m, &w.collect::<Vec<_>>()),
         "streams" => net::streams(w.next(),w.next()),
         "disconnect" => Ok(if net::disconnect_and_clear(m) { "disconnected".into() } else { "was not connected".into() }),
+        "reconnect" => net::reconnect(m),
         "players" => Ok(net::players()),
         "serverradio" => server_radio::command(m, w.next()),
         "voice" if resources::voice_running() => voice::command(m, w.next(), w.next()),
@@ -897,15 +920,17 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "ui" => ui::command(m, w.next(), w.next()),
         "update" => Ok(update::command(m, w.next())),
         "nameplates" => Ok(nameplates::command(w.next())),
-        "objects" => Ok(objects::report(net::view().as_ref())),
+        "costs" => Ok(low_fps::command()),
+        "objects" => Ok(objects::report(net::view().as_deref())),
         "slowtime" => slow_time::command(m),
         "crashcam" => crash_cam::command(m),
-        "npcs" => Ok(npcs::report(net::view().as_ref())),
+        "npcs" => Ok(npcs::report(net::view().as_deref())),
         "traffic" => Ok(npcs::traffic_report(m)),
         "ghosts" => Ok(npcs::set_ghosts(w.next() != Some("off"))),
         "handover" => Ok(npcs::set_handover(w.next() != Some("off"))),
         "peds" => Ok(parked::peds_report(m)),
         "riders" => Ok(npcs::riders(m)),
+        "copprobe" => npcs::cop_probe(m, w.next()),
         "flightlog" => {
             let on = w.next() != Some("off");
             puppets::FLIGHTLOG.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -921,7 +946,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             Some("flow") => pose::playback::flow(w.next() == Some("clear")),
             Some("off") => pose::set_on(false),
             Some("on") => pose::set_on(true),
-            _ => pose::report(m, net::view().as_ref()),
+            _ => pose::report(m, net::view().as_deref()),
         }),
         "damage" => Ok(damage::report()),
         "maps" => Ok(map_objects::status()),
@@ -943,7 +968,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "doorprobe" => door_probe::report(m, w.next()),
         "dooropen" => door_probe::open_command(m, w.map(str::to_owned)),
         "iplnear" => ipl_probe::report(m, w.next()),
-        "fights" => Ok(combat::report(net::view().as_ref())),
+        "fights" => Ok(combat::report(net::view().as_deref())),
         "spawnpoint" => combat::set_spawn_point(m, w.next().unwrap_or("here")),
         "ping" => net::ping(w.next().unwrap_or("all")),
         "resources" => Ok(resources::report()),

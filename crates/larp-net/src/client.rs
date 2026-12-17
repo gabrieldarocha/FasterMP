@@ -185,7 +185,7 @@ pub struct View {
     pub weather_clock_offset_ms: i64,
     pub weather_origin: Option<Instant>,
     /// The shared objects, by id.
-    pub objects: BTreeMap<u32, NetObject>,
+    pub objects: crate::sharded::ShardedMap<NetObject>,
     /// Officer to parked car, only on the game asked to take both.
     pub patrol_returns: BTreeMap<u32, u32>,
     /// Original dispatch driver to parked vehicle. This does not grant control.

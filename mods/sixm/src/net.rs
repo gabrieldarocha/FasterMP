@@ -17,8 +17,8 @@
 //! the same connection: fights and the world ([`crate::combat`]) and shared
 //! objects ([`crate::objects`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use std::io::Write;
@@ -387,6 +387,43 @@ fn only_an_accepted_join_replaces_the_last_destination_and_pin() {
     assert_eq!(last.as_deref(), Some("B second"));
     assert_eq!(joined_note(&accepted, Some("C"), None).as_deref(), Some("C"));
     assert_eq!(joined_note(&accepted, None, None), None);
+}
+
+/// `mod sixm reconnect`: leave and join again the server in use, or else the
+/// one joined last, with the same certificate pin and Fluxer choice. The same
+/// path as joining another server, so nothing of the old session is kept.
+pub fn reconnect(m: &Mod) -> Result<String, String> {
+    let (server, pin, share) = {
+        let n = net();
+        (n.server.clone(), n.pin.clone(), n.share_fluxer)
+    };
+    let (addr, pin, share) = match server {
+        Some(addr) => (addr, pin, share),
+        None => {
+            let last = std::fs::read_to_string(m.data_dir().join(LAST_FILE)).unwrap_or_default();
+            let (addr, pin) = last_parts(&last).ok_or("no server to reconnect to: join one first")?;
+            (addr, pin, false)
+        }
+    };
+    connect_listed(m, &addr, pin.as_deref(), share).map(|said| format!("reconnecting: {said}"))
+}
+
+/// The address and pin `joined_note` kept, if any.
+fn last_parts(note: &str) -> Option<(String, Option<String>)> {
+    let mut parts = note.split_whitespace();
+    let addr = parts.next()?.to_owned();
+    Some((addr, parts.next().map(str::to_owned)))
+}
+
+#[test]
+fn reconnect_reads_back_what_a_join_kept() {
+    let accepted = Event::Connected { id: 1, players: 0 };
+    let kept = joined_note(&accepted, Some("192.0.2.1:30120"), Some("ab12")).unwrap();
+    assert_eq!(last_parts(&kept), Some(("192.0.2.1:30120".into(), Some("ab12".into()))));
+    let kept = joined_note(&accepted, Some("192.0.2.1:30120"), None).unwrap();
+    assert_eq!(last_parts(&kept), Some(("192.0.2.1:30120".into(), None)));
+    assert_eq!(last_parts(""), None);
+    assert_eq!(last_parts("  \n"), None);
 }
 
 /// A new client to `addr`, kept as the one in use.
@@ -1013,9 +1050,11 @@ fn vehicle_sample(m: &Mod, v: larp_mod_api::Guid, time: u32) -> Option<PlayerSta
     Some(s)
 }
 
-fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
+fn loopback(m: &Mod, view: Arc<larp_net::View>) -> Arc<larp_net::View> {
     let mut guard = LOOP.lock().unwrap();
     let Some(l) = guard.as_mut().filter(|l| l.on) else { return view };
+    // The test player is added to this tick's own copy, not the frame's.
+    let mut view = Arc::unwrap_or_clone(view);
     let now = Instant::now();
     let due = l.last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
     let bypass = !due && !l.auto && crate::takeoff::probe_local_takeoff_bypass(m, l.last_sent.as_ref(), combat::dead());
@@ -1090,7 +1129,7 @@ fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
             }
         }
     }
-    view
+    Arc::new(view)
 }
 
 /// How often the shared objects that came and went are said in the log.
@@ -1202,7 +1241,7 @@ pub fn tick(m: &Mod) {
             crate::stream_mount::tick(m,d,n.server.as_deref().unwrap_or("this server"));
         }
         let events = client.events();
-        let view_now = client.view();
+        let view_now = frame_view(client);
         let empty_world = empty_world(&view_now);
         if empty_world && crate::story::must_switch(m, false)
         {
@@ -1618,7 +1657,7 @@ pub fn tick(m: &Mod) {
         crate::timed(m, "net/tp", || crate::tp::underway(m, client));
         return;
     }
-    let view = loopback(m, client.view());
+    let view = loopback(m, frame_view(client));
     // Before any puppet is taken away for being far off: our driver's is not.
     crate::tp::watch(m, &view);
     if crate::tp::busy() {
@@ -1757,11 +1796,58 @@ pub(crate) fn tick_resources(m: &Mod) {
         .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
         .is_some_and(|address| address.ip().is_loopback());
     let client = network.client.as_ref();
-    resources::tick(m, client, client.map(Client::view), loopback);
+    resources::tick(m, client, client.map(frame_view), loopback);
 }
 
-pub fn view() -> Option<larp_net::View> {
-    net().client.as_ref().map(Client::view)
+/// The shared world as this frame read it (see [`frame_view`]).
+pub fn view() -> Option<Arc<larp_net::View>> {
+    net().client.as_ref().map(frame_view)
+}
+
+/// SixM's frames, counted at the top of each tick ([`begin_frame`]).
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// The one copy of the shared world this frame reads.
+static FRAME_VIEW: Mutex<Once<larp_net::View>> = Mutex::new(Once {
+    at: (0, 0),
+    value: None,
+});
+/// How long a copy serves when no frame comes (a loading screen, a console
+/// command between frames).
+const FRAME_VIEW_KEPT: Duration = Duration::from_millis(100);
+
+/// A new frame: the next reader of the shared world takes a new copy.
+pub fn begin_frame() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The shared world, copied once a frame for every reader. A copy is the
+/// whole world (players, cars, objects and their recent states): at 1.3 to
+/// 1.5 ms each, four a frame were about 40% of SixM's tick online. Only the
+/// network thread changes the view (the game side only drains voice, which
+/// is never read from a copy), so readers later in the frame lose nothing.
+/// A new connection takes a new copy too.
+fn frame_view(client: &Client) -> Arc<larp_net::View> {
+    let at = (FRAMES.load(Ordering::Relaxed), CONNECTION.load(Ordering::Relaxed));
+    FRAME_VIEW.lock().unwrap_or_else(|e| e.into_inner()).get(at, Instant::now(), FRAME_VIEW_KEPT, || client.view())
+}
+
+/// A value made once for each key (here a frame and a connection), shared
+/// after, for at most `kept`.
+struct Once<T> {
+    at: (u64, u32),
+    value: Option<(Arc<T>, Instant)>,
+}
+impl<T> Once<T> {
+    fn get(&mut self, at: (u64, u32), now: Instant, kept: Duration, make: impl FnOnce() -> T) -> Arc<T> {
+        match &self.value {
+            Some((value, made)) if self.at == at && now.saturating_duration_since(*made) < kept => Arc::clone(value),
+            _ => {
+                let value = Arc::new(make());
+                (self.at, self.value) = (at, Some((Arc::clone(&value), now)));
+                value
+            }
+        }
+    }
 }
 
 pub fn players() -> String {
@@ -2000,6 +2086,33 @@ pub fn report_now(m: &Mod) -> Result<String, String> {
 #[test]
 fn server_and_mod_ship_the_same_build() {
     assert_eq!(larp_net::BUILD, crate::update::BUILD);
+}
+
+#[cfg(test)]
+mod frame_view_tests {
+    use super::Once;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_world_is_copied_once_a_frame() {
+        let mut once = Once { at: (0, 0), value: None };
+        let (t, kept) = (Instant::now(), Duration::from_millis(100));
+        let mut copies = 0;
+        let mut copy = || {
+            copies += 1;
+            copies
+        };
+        // Four readers in one frame share the first copy.
+        for _ in 0..4 {
+            assert_eq!(*once.get((1, 1), t, kept, &mut copy), 1);
+        }
+        // The next frame, or a new connection, copies again.
+        assert_eq!(*once.get((2, 1), t, kept, &mut copy), 2);
+        assert_eq!(*once.get((2, 2), t, kept, &mut copy), 3);
+        // With no new frame, a copy grows no older than `kept`.
+        assert_eq!(*once.get((2, 2), t + Duration::from_millis(99), kept, &mut copy), 3);
+        assert_eq!(*once.get((2, 2), t + kept, kept, &mut copy), 4);
+    }
 }
 
 #[cfg(test)]

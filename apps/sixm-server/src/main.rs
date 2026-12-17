@@ -22,7 +22,7 @@
 //! (a weather type, hashed as the game hashes names) and `--no-ambient` (no
 //! game people or traffic). Lines typed into a running server change it:
 //! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`,
-//! `nameplates on|off`, `players`, `objects`, `remove <object id>`, `world`.
+//! `nameplates on|off`, `cops on|off`, `players`, `objects`, `remove <object id>`, `world`.
 //!
 //! Resources make the server's game (chat and the rest): folders in
 //! `--resources` (default `resources/`), started with the server; their
@@ -142,6 +142,9 @@ struct Args {
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
+    /// No new police of the game's own on the streets in free roam (cars and officers), in every game that can.
+    #[arg(long)]
+    no_cops: bool,
     /// Send a still player's poses and states 20 times a second, as before, not 4-5.
     #[arg(long)]
     no_idle_heartbeat: bool,
@@ -584,6 +587,7 @@ fn main() {
                 nameplates: args.no_nameplates.then_some(false),
                 wanted: Some(!args.no_wanted),
                 max_wanted: Some(args.max_wanted),
+                cops: args.no_cops.then_some(false),
                 ..World::default()
             };
             if let Err(e) = set_time(&mut world, &args.time) {
@@ -840,13 +844,14 @@ fn show(w: &World) -> String {
         "wanted off".to_owned()
     };
     format!(
-        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, {wanted}{mode}",
+        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}, {wanted}{mode}",
         w.hour,
         w.minute,
         if w.ambient { "on" } else { "off" },
         w.traffic.map_or(1.0, |v| v.value()),
         w.people.map_or(1.0, |v| v.value()),
         if w.nameplates == Some(false) { "off" } else { "on" },
+        if w.cops == Some(false) { "off" } else { "on" },
     )
 }
 
@@ -1006,6 +1011,10 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
                 _ => "use: wanted [on|off|max 0..6]".into(),
             },
         },
+        "cops" => match rest {
+            "on" | "off" => show(&server.set_world(|w| w.cops = Some(rest == "on"))),
+            _ => "cops on|off".into(),
+        },
         "anticheat" => match rest {
             "" => format!("anticheat: {}", server.anticheat().as_str()),
             "off" | "log" | "on" | "kick" => {
@@ -1043,7 +1052,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..6] | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | cops on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..6] | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -1400,9 +1409,10 @@ fn serve(
             println!("{} games in your home won't see it by themselves (too many servers on this PC)", stamp());
         }
         let mut near_beat = tokio::time::interval(Duration::from_secs(3));
-        // On the list: a heartbeat now and every 30 s (a request of its own,
-        // off the server's threads).
-        let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_EVERY);
+        // On the list: a heartbeat now, then as often as the list's answer
+        // asks (`beat_every`: every 90 s on today's list, 30 s on one that
+        // doesn't say); a request of its own, off the server's threads.
+        let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_OLD);
         let mut last_beat: Option<tokio::time::Instant> = None;
         // The last thing said about the icon.
         let mut icon_said: Option<String> = None;
@@ -1492,6 +1502,8 @@ fn serve(
                 }
                 _ = beats.tick(), if reach.on_list() && !reach.waiting() => {
                     last_beat = Some(tokio::time::Instant::now());
+                    // The slowest rate every list that answered allows.
+                    let mut every: Option<Duration> = None;
                     for (to, last, mode) in &mut entries {
                         let mut listing = entry(to, *mode);
                         // Seen on the list before it goes.
@@ -1532,6 +1544,8 @@ fn serve(
                         // Said when it changes: listed, or why not.
                         let now = match said {
                             Ok(body) => {
+                                let e = larp_net::list::beat_every(&body);
+                                every = Some(every.map_or(e, |x| x.min(e)));
                                 // Where it is listed is kept, not shown.
                                 if let Some(at) = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["join"].as_str().map(str::to_owned)) {
                                     reach.listed(&at);
@@ -1544,6 +1558,14 @@ fn serve(
                             println!("{} {now}", stamp());
                             *last = Some(now);
                         }
+                    }
+                    // Failed beats keep the rate; a list that answers sets it.
+                    if let Some(every) = every
+                        && every != beats.period()
+                    {
+                        // From when this beat started, not when its answers came back.
+                        let from = last_beat.unwrap_or_else(tokio::time::Instant::now);
+                        beats = tokio::time::interval_at(from + every, every);
                     }
                 }
                 line = lines.recv(), if console => match line {

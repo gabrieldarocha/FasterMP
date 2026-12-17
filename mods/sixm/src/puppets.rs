@@ -1348,7 +1348,7 @@ struct Puppet {
     /// since the last report, flat and vertical (sum, sum, count).
     shake: (Option<Vector3>, f32, f32, u32),
     /// In the relationship group the player likes (it is in a vehicle).
-    liked: bool,
+    occupant_relation: Option<(world::OccupantRelation, bool)>,
     friend_check: Option<(Guid, Instant, Instant)>,
     /// The car it is getting into by the door, and since when.
     boarding: Option<(Guid, Instant)>,
@@ -1548,7 +1548,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -1750,6 +1750,15 @@ fn one_sender(history: &VecDeque<(PlayerState, Instant)>) -> VecDeque<(PlayerSta
         from -= 1;
     }
     history.iter().skip(from).copied().collect()
+}
+
+/// A local explicit Ride temporarily writes the legacy entry profile. Forget
+/// our cached write for that exact player body, not for any ambient driver.
+pub(crate) fn entry_profile_written(ped: Guid) {
+    if let Some(p) = puppets().by_player.values_mut().find(|p| p.ped.guid() == Some(ped)) {
+        p.occupant_relation = Some((world::OccupantRelation::Entry, false));
+        p.friend_check = None;
+    }
 }
 
 /// The player whose puppet `ped` is.
@@ -2719,6 +2728,111 @@ fn v3(p: [f32; 3]) -> Vector3 {
     Vector3::new(p[0], p[1], p[2])
 }
 
+const INPUT_ENTER: u32 = 0xCEFD_9220;
+
+fn occupant_intent(gun_drawn: bool, enter: Option<bool>, boarding: Option<bool>, seat: Option<i32>) -> world::OccupantRelation {
+    let trying = seat.is_some_and(|i| (-2..world::MAX_PASSENGERS).contains(&i));
+    if !gun_drawn || enter == Some(true) || boarding == Some(true) || trying
+        || (enter.is_none() && boarding.is_none() && seat.is_none())
+    {
+        world::OccupantRelation::Entry
+    } else {
+        world::OccupantRelation::Shootable
+    }
+}
+
+fn read_occupant_intent(m: &Mod, local: Option<Guid>) -> world::OccupantRelation {
+    use larp_mod_api::{Args, natives as n, script::pad};
+    if !crate::story::free(m) || crate::combat::dead() { return world::OccupantRelation::Entry; }
+    let Some(local) = local else { return world::OccupantRelation::Entry };
+    let weapon = world::weapon(m, local);
+    if weapon == 0 || weapon == world::UNARMED
+        || !m.call(n::IS_WEAPON_A_GUN, &Args::new().uint(weapon as u32)).is_some_and(|r| r.bool())
+    { return world::OccupantRelation::Entry; }
+    // A drawn firearm selects the shooting profile BEFORE we see aim or
+    // firing. Waiting for those reads left the old friend state in the reticle.
+    let enter = if crate::console::is_open() || crate::menu::is_open() || crate::nui::captures_game_input() {
+        // A key in an open UI isn't proof of entry. Keep honoring a live task.
+        Some(false)
+    } else {
+        let player = crate::control_actions::PLAYER;
+        let action = INPUT_ENTER as i32;
+        let down = pad::is_control_pressed(m, player, action);
+        if down == Some(true) || pad::is_control_just_pressed(m, player, action) == Some(true) {
+            return world::OccupantRelation::Entry;
+        }
+        down
+    };
+    let boarding = m.call(n::IS_PED_GETTING_INTO_A_VEHICLE, &Args::new().guid(local)).map(|r| r.bool());
+    let seat = if boarding == Some(true) { None } else {
+        m.call(n::GET_SEAT_PED_IS_TRYING_TO_ENTER, &Args::new().guid(local)).map(|r| r.int())
+    };
+    occupant_intent(true, enter, boarding, seat)
+}
+
+fn occupant_writes(
+    players: &BTreeMap<u32, Puppet>, local: Option<Guid>, relation: world::OccupantRelation,
+) -> Vec<(u32, Guid, u64)> {
+    players.iter().filter_map(|(&id, p)| {
+        let Slot::Have { guid, model } = p.ped else { return None };
+        let state = p.occupant_relation?;
+        (p.owner == Some(id) && !p.dead && p.died_at.is_none() && Some(guid) != local
+            && model != 0 && state != (relation, true)).then_some((id, guid, model))
+    }).collect()
+}
+
+fn set_existing_occupant_profiles(m: &Mod, local: Option<Guid>, relation: world::OccupantRelation) {
+    let batch = occupant_writes(&puppets().by_player, local, relation);
+    // Batch the writes before any of these copies are simulated this tick,
+    // including held snapshots. This does not order them before game input,
+    // flush the game's caches, or make several native writes atomic.
+    for (id, ped, expected) in batch {
+        if world::existence(m, ped) != Some(true) || world::model_of(m, ped) != Some(expected) { continue; }
+        let applied = world::set_occupant(m, ped, relation);
+        if let Some(p) = puppets().by_player.get_mut(&id) && p.ped.guid() == Some(ped) {
+            p.occupant_relation = Some((relation, applied));
+            p.friend_check = None;
+        }
+    }
+}
+
+#[test]
+fn drawn_is_shootable_without_waiting_for_aim_and_entry_wins() {
+    use world::OccupantRelation::{Entry, Shootable};
+    let no = Some(false);
+    let yes = Some(true);
+    assert_eq!(occupant_intent(true, no, no, Some(-3)), Shootable);
+    assert_eq!(occupant_intent(true, None, None, Some(-3)), Shootable);
+    assert_eq!(occupant_intent(false, no, no, Some(-3)), Entry);
+    assert_eq!(occupant_intent(true, yes, no, Some(-3)), Entry);
+    assert_eq!(occupant_intent(true, no, yes, Some(-3)), Entry);
+    for seat in [-2, -1, 0, 2] { assert_eq!(occupant_intent(true, no, no, Some(seat)), Entry); }
+    assert_eq!(occupant_intent(true, None, None, None), Entry);
+}
+
+#[test]
+fn existing_remote_occupants_share_one_profile_without_touching_other_bodies() {
+    use world::OccupantRelation::{Entry, Shootable};
+    let make = |id: u32, vehicle: bool, dead: bool| {
+        let ped = Guid { low: u64::from(id), high: 1 };
+        let mut p = Puppet::new();
+        p.ped = Slot::Have { guid: ped, model: 7 };
+        p.owner = Some(id);
+        p.dead = dead;
+        p.occupant_relation = vehicle.then_some((Entry, true));
+        (id, p)
+    };
+    let players = BTreeMap::from([
+        make(1, true, false), make(2, true, false), make(3, false, false),
+        make(4, true, true), make(5, true, false),
+    ]);
+    let local = Some(Guid { low: 5, high: 1 });
+    let mut ids: Vec<_> = occupant_writes(&players, local, Shootable).into_iter().map(|w| w.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2]);
+    assert!(occupant_writes(&players, local, Entry).is_empty());
+}
+
 /// Spawns, steers and removes puppets to match `view`; `shared` are the
 /// shared objects' vehicles here (owner, vehicle, model). Gives back the
 /// impacts the player gave puppets, for their players.
@@ -2776,6 +2890,13 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     }
     let local_frame = game::player_ped(m);
     let here = local_frame.and_then(|me| game::coords(m, me));
+    // Use the same local intent for the existing batch and any new bodies.
+    // Sample lazily when the first occupant streams in, not every idle frame.
+    let already_occupied = puppets().by_player.values().any(|p| p.occupant_relation.is_some());
+    let mut occupant_intent = already_occupied.then(|| read_occupant_intent(m, local_frame));
+    if let Some(relation) = occupant_intent {
+        set_existing_occupant_profiles(m, local_frame, relation);
+    }
     let unbound=crate::objects::unbound_cars(view);
     // Nearest first: the next ped the game makes goes to the player beside us.
     let order = nearest_first(
@@ -2951,7 +3072,10 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let previous_block = p.bullet_block;
         if let Slot::Asked { since, .. } = p.ped && p.wanted.is_some() { p.asked.get_or_insert(since); }
         p.shots = due_shots(&mut p.shot_seen, history, s.time);
-        step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now));
+        let relation = if s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0 {
+            *occupant_intent.get_or_insert_with(|| read_occupant_intent(m, local_frame))
+        } else { occupant_intent.unwrap_or_default() };
+        step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now), relation);
         pvp_trace(m, view, *id, &p, &s, newest, *received, here, compensation);
         if p.ped.guid().is_some() { crate::low_fps::shown(); }
         if p.ped.guid().is_some() && let Some(wanted) = p.wanted.take() { shown(m, *id, wanted, p.asked.take(), now); }
@@ -3446,7 +3570,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             crate::vehtrace::note(*id, crate::vehtrace::Role::Npc, car, history, cursor, at, s.pos, rtt, here);
         }
         p.air.ingest_history(history);
-        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)));
+        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry);
         if let Some(i) = p.impact.take() {
             hits.push(i);
         }
@@ -3465,7 +3589,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
 /// A player replica measures local hit deltas with a health reserve: its NPC
 /// injury threshold must not decide that a living player is dead. NPC replicas
 /// retain their original health behavior; only player replicas use the reserve.
-fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot: bool) -> bool {
+fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot: bool, occupant: Option<world::OccupantRelation>) -> bool {
     let local = if npc { game::player_ped(m) } else { p.local_frame };
     let owner_hp = i32::from(s.health).max(1);
     let want = replica_health(owner_hp, npc);
@@ -3590,10 +3714,10 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         }
     }
     let Some(base) = p.base else {
-        world::make_fightable(m, ped);
-        // Another model punches and aims like the story character it stands
-        // for, as its player's game has it (`crate::moves`).
-        p.liked = false;
+        // Initial spawn or recreation takes this frame's profile too. An
+        // armed shooter's replacement must not briefly re-enter as liked.
+        p.occupant_relation = occupant.map(|r| (r, world::set_occupant(m, ped, r)));
+        if occupant.is_none() { world::make_fightable(m, ped); }
         // A player's puppet has our player's max (the same kind of
         // character); an NPC its own health, as its owner's game has it.
         let max = if npc { want } else { replica_health(local.and_then(|me| world::max_health(m, me)).unwrap_or(200).max(owner_hp), false) };
@@ -4264,7 +4388,7 @@ fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
     }
 }
 
-fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>) {
+fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>, relation: world::OccupantRelation) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
     let player_replica = matches!(entity, EntityRef::Player(_));
@@ -4308,7 +4432,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 // replica disappear on vehicle exit. Dress it in place; use a
                 // creation-only preset on its next natural spawn.
                 ped_identity::Bound::Keep => {
-                    model_swap::on_keep(m, p, guid, had, model, target, s, in_vehicle, player);
+                    model_swap::on_keep(m, p, guid, had, model, target, s, in_vehicle, player, relation);
                 }
                 ped_identity::Bound::Wait => {
                     p.doing = "waiting to verify player ped model";
@@ -4321,14 +4445,14 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                     p.model_swap.reset();
                 }
                 ped_identity::Bound::Retire => {
-                    model_swap::step_model_swap(m, p, guid, had, model, target, s, in_vehicle, player);
+                    model_swap::step_model_swap(m, p, guid, had, model, target, s, in_vehicle, player, relation);
                 }
             },
         }
     } else {
         p.ped_missing_since = None;
         if player_replica {
-            if !model_swap::drive_pending_without_old(m, p, model, target, s, player) {
+            if !model_swap::drive_pending_without_old(m, p, model, target, s, player, relation) {
                 let proof = Some((&mut p.player_spawn,p.look_preset));
                 drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None,proof,false);
             }
@@ -4356,6 +4480,13 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.struck_at = None;
         p.stale_knockdown = None;
         p.events_open = false;
+        // These timers and retries belonged to the previous body, not the seat.
+        p.seat_miss = None;
+        p.seated_check = None;
+        p.boarding = None;
+        p.seat_fails = (None, 0);
+        p.occupant_relation = None;
+        p.friend_check = None;
         // A new body has no phone.
         p.phone = None;
         p.phone_remade = 0;
@@ -4377,7 +4508,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         // Forget the old task without clearing the new seat task.
         p.aiming = None;
     }
-    if !fight(m, p, ped, s, matches!(entity, EntityRef::Object(_)), on_foot) {
+    let occupant = (player_replica && in_vehicle).then_some(relation);
+    if !fight(m, p, ped, s, !player_replica, on_foot, occupant) {
         if let EntityRef::Player(id) = entity { crate::ride::release_driver(m, id); }
         p.air.reset_active(s.time);
         // Down or dead: the phone goes away at once, as on its player's screen.
@@ -4391,25 +4523,28 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.doing = "waiting for consistent seat state";
         return;
     }
-    // A player in a vehicle is liked, so that others get in beside them; on
-    // foot they can be fought.
-    if !matches!(entity, EntityRef::Object(_)) && p.liked != in_vehicle {
-        if in_vehicle {
-            world::make_liked(m, ped);
-        } else {
-            world::make_fightable(m, ped);
+    if player_replica {
+        if in_vehicle && p.occupant_relation != Some((relation, true)) {
+            // Retry refused calls; remember a partial write so even a failed
+            // seating transition still restores normal on-foot behavior.
+            p.occupant_relation = Some((relation, world::set_occupant(m, ped, relation)));
+            p.friend_check = None;
+        } else if !in_vehicle && p.occupant_relation.is_some() && world::make_fightable(m, ped) {
+            p.occupant_relation = None;
+            p.friend_check = None;
         }
-        p.liked = in_vehicle;
-        p.friend_check = None;
     }
-    if !in_vehicle || s.seat != -1 {
+    let repair_driver = s.seat == -1;
+    if !in_vehicle || !player_replica || (!repair_driver && !crate::story::free(m)) {
         p.friend_check = None;
-    } else if player_replica && bound == model {
+    } else if bound == model {
         let now = Instant::now();
-        let (_, start, last) = p.friend_check.filter(|(g,_,_)| *g == ped).unwrap_or((ped, now, now));
-        if now.duration_since(start) < Duration::from_secs(2) || now.duration_since(last) >= Duration::from_millis(300) {
+        let previous = p.friend_check.filter(|(g,_,_)| *g == ped);
+        let (_, start, last) = previous.unwrap_or((ped, now, now));
+        let new_driver = repair_driver && now.duration_since(start) < Duration::from_secs(2);
+        if previous.is_none() || new_driver || now.duration_since(last) >= Duration::from_millis(300) {
             p.friend_check = Some((ped, start, now));
-            let mask = world::repair_friend(m, ped);
+            let mask = world::repair_friend(m, ped, relation);
             if mask != 0 { crate::stats::event(format!("ev=ride_repaired mask={mask}")); }
         }
     }
@@ -4539,7 +4674,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         }
         p.riding = Some(host.vehicle);
         let _ = host.player;
-        if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, (!passenger).then_some(host.vehicle)); }
+        if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, (!passenger).then_some(host.vehicle), relation); }
         keep_aboard(m, p, ped, host.vehicle);
         p.air.reset_active(s.time);
         p.doing=p.ride_status;
@@ -4619,14 +4754,14 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             _ => ("player_copy", 0),
         };
         steer_vehicle(m, None, p, veh, s, authority_parked, fresh_owner, false, source, object_id, Some((entity, player, if player_replica { crate::far_cars::Tier::Player } else { crate::far_cars::Tier::Traffic })), motion);
-        if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, Some(veh)); }
+        if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, Some(veh), relation); }
         keep_aboard(m, p, ped, veh);
         p.air.reset_active(s.time);
         // No phone on a copy in a vehicle (on foot only, for now).
         phone_on_copy(m, p, ped, None);
         return;
     }
-    if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, None); }
+    if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, None, relation); }
     if p.vehicle.guid().is_none() && seated == Some(true) {
         // Was riding, now on foot: out where the player is.
         world::set_coords(m, ped, target);

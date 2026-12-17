@@ -1755,6 +1755,7 @@ impl Host {
                 "wanted": w.effective_wanted(),
                 "wanted_ai": w.effective_wanted(),
                 "max_wanted": w.max_wanted.unwrap_or(larp_net::MAX_WANTED_LEVEL).min(larp_net::MAX_WANTED_LEVEL),
+                "cops": w.cops != Some(false),
             }))
         })?;
         // The setters answer true, or false and why.
@@ -1766,6 +1767,11 @@ impl Host {
         let h = self.handle.clone();
         vm.function("world", "set_nameplates", move |_, on: bool| {
             h.set_world(|w| w.nameplates = Some(on));
+            Ok(true)
+        })?;
+        let h = self.handle.clone();
+        vm.function("world", "set_cops", move |_, on: bool| {
+            h.set_world(|w| w.cops = Some(on));
             Ok(true)
         })?;
         let h = self.handle.clone();

@@ -13,7 +13,7 @@
 //! passes on. Unloading clears that and waits until nobody is in it, and a new
 //! copy of sixm finds the hook again.
 
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,7 +49,6 @@ pub(super) struct Counts {
     pub absent: u64,
 }
 
-const IMAGE: &[u8] = b"larp-image-b99f876b74d4a77f.dll\0";
 const SITE_AT: usize = 0x4EC_54F0;
 const MAKE_AT: usize = 0x6_DC20;
 /// No stock buffer comes near this; a larger one is not read.
@@ -82,7 +81,6 @@ struct Work {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetModuleHandleA(name: *const u8) -> usize;
     fn VirtualAlloc(at: *const core::ffi::c_void, len: usize, kind: u32, protect: u32) -> *mut u8;
     fn RtlAddFunctionTable(table: usize, count: u32, base: usize) -> u8;
     fn RtlDeleteFunctionTable(table: usize) -> u8;
@@ -281,6 +279,69 @@ fn drained(page: usize, within: Duration) -> bool {
     true
 }
 
+/// A search of memory for the game is running (off the game's threads).
+static LOOKING: AtomicBool = AtomicBool::new(false);
+/// When a search last ran to its end without finding it (ms since the first search, 0 for never).
+/// Another may run after [`RETRY_MS`]: a runner can map the game after this mod loads.
+static MISSED_AT: AtomicU64 = AtomicU64::new(0);
+const RETRY_MS: u64 = 30_000;
+/// Asks a running search to stop between regions ([`join_search`]).
+static STOP_SEARCH: AtomicBool = AtomicBool::new(false);
+static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn since_first_ms() -> u64 {
+    // At least 1, so a miss is never stored as "never".
+    (FIRST.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64).max(1)
+}
+/// The search's thread, joined before the mod unloads ([`join_search`]): a thread left running
+/// would come back into this DLL's code after it is gone.
+static SEARCH: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Before the mod unloads: stops a search still running (it looks at the flag between regions)
+/// and waits for its thread.
+pub(super) fn join_search() {
+    STOP_SEARCH.store(true, Ordering::Release);
+    let handle = SEARCH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
+
+/// The game, as found already: under larp's name for it, or by `pool`'s search at load (matched
+/// by the game's own code, under any runner's name or none). Never searches memory here: this runs
+/// on the game's threads, and a search of every region once stood the game still until its
+/// watchdog ended it. If it isn't known yet, one search starts on a thread of its own, and the
+/// server's models are tried again once it finds the game.
+fn base() -> Result<usize, String> {
+    if let Some(base) = crate::pool::title_at_hand() {
+        return Ok(base);
+    }
+    let missed = MISSED_AT.load(Ordering::Acquire);
+    if missed != 0 && since_first_ms().saturating_sub(missed) < RETRY_MS {
+        return Err("the game isn't found: this runner loads it where FasterMP can't see it, or it's another build (looked again on `models on` or a resource change, at most every 30 s)".into());
+    }
+    if !super::unloading() && !LOOKING.swap(true, Ordering::AcqRel) {
+        let mut slot = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+        // A search that ended earlier: its thread is done, joined at once.
+        if let Some(old) = slot.take() {
+            let _ = old.join();
+        }
+        since_first_ms();
+        *slot = Some(std::thread::spawn(|| {
+            let found = crate::pool::title_unless_stopped(&STOP_SEARCH).is_some();
+            // A stopped search found nothing out: no miss is noted.
+            if !found && !STOP_SEARCH.load(Ordering::Acquire) {
+                MISSED_AT.store(since_first_ms(), Ordering::Release);
+            }
+            LOOKING.store(false, Ordering::Release);
+            if found {
+                super::wake();
+            }
+        }));
+    }
+    Err("the game isn't found yet; looking for it (the server's models go on by themselves once it is; for yours, `models on` again)".into())
+}
+
 /// Changes what [`look`] works with: it is taken out, everybody in it comes
 /// out, and it goes back in. Buffers in between pass as they are.
 fn change(how: impl FnOnce(&mut Work)) -> Result<(), String> {
@@ -299,12 +360,9 @@ fn change(how: impl FnOnce(&mut Work)) -> Result<(), String> {
     how(&mut work);
     let any = work.find.is_some() || work.see.is_some();
     if any && page == 0 {
-        // SAFETY: a lookup of a loaded module by a NUL-terminated name.
-        let base = unsafe { GetModuleHandleA(IMAGE.as_ptr()) };
-        if base == 0 {
-            return Err("another build of the game".into());
-        }
-        page = hook(base + SITE_AT, base + MAKE_AT)?;
+        let base = base()?;
+        page = hook(base + SITE_AT, base + MAKE_AT)
+            .map_err(|e| format!("the game is found, but its code here is not the build own models are for ({e})"))?;
         // A copy before this one cleared its own on unload.
         give(page, false);
         PAGE.store(page, Ordering::Release);
