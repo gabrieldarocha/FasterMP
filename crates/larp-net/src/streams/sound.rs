@@ -128,6 +128,19 @@ fn tags(p: &[u8]) -> Checked<()> {
 
 /// Checks a whole sound file: see the module's notes.
 pub fn check(bytes: &[u8]) -> Checked<Summary> {
+    walk(bytes, None)
+}
+
+/// Checks a whole sound file as [`check`] does, and gives its Opus packets in order, ready for a
+/// decoder: the first `pre_skip` samples they make are not played, nor any past `samples` after
+/// those.
+pub fn packets(bytes: &[u8]) -> Checked<(Summary, Vec<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let summary = walk(bytes, Some(&mut out))?;
+    Ok((summary, out))
+}
+
+fn walk(bytes: &[u8], mut collect: Option<&mut Vec<Vec<u8>>>) -> Checked<Summary> {
     if bytes.len() > MAX_BYTES {
         return Err("larger than a sound may be");
     }
@@ -221,6 +234,9 @@ pub fn check(bytes: &[u8]) -> Checked<Summary> {
                     }
                     total += u64::from(samples(p)?);
                     packets += 1;
+                    if let Some(out) = collect.as_deref_mut() {
+                        out.push(p.clone());
+                    }
                     finished_audio = true;
                 }
             }
@@ -343,6 +359,19 @@ pub(crate) mod tests {
             ));
         }
         file
+    }
+
+    #[test]
+    fn the_packets_come_out_in_order_and_decode() {
+        let file = tone(2, 0.4);
+        let (summary, packets) = packets(&file).unwrap();
+        assert_eq!(packets.len(), 20);
+        assert_eq!(summary.packets, 20);
+        let mut d = opus_pure::OpusDecoder::new(48_000, 2).unwrap();
+        let mut pcm = vec![0.0f32; 5760 * 2];
+        let total: usize = packets.iter().map(|p| d.decode(p, 5760, &mut pcm).unwrap()).sum();
+        assert_eq!(total as u64, summary.samples + u64::from(summary.pre_skip));
+        assert!(super::packets(&file[..file.len() - 1]).is_err());
     }
 
     #[test]

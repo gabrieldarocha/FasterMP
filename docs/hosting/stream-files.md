@@ -38,8 +38,8 @@ file, on the server when the resource starts and in each player's game before
 it is used (see [Stream data for script authors](../modding/stream-files.md)).
 A resource with one that fails a check does not start, and the console says why.
 They go only to a game that says it uses them; an older game gets the textures
-alone and joins as before. **No game uses them yet**: the server checks and
-lists them, and a later build of the game puts them to use.
+alone and joins as before. Games play sounds when the resource's client scripts
+ask (`sound.play`), unless the player turned servers' sounds off.
 
 A model file (`.s6mo`) in `stream/` stays on the server like any other file. A
 server's models go in the resource's `models` list instead
@@ -55,9 +55,19 @@ see [Stream data for script authors](../modding/stream-files.md).
 
 ## What the player sees
 
-The game says in the console and a notification that the server sends files
-for its resources, not scripts (textures that replace the game's own and sounds
-its scripts play, while they are on it), and asks before anything is downloaded, whatever the size. `streams download CODE`
+The server browser (F8) opens on its own and asks before anything is
+downloaded, whatever the size: how many files, how big, and whether they are
+needed to join. **Download** agrees, **Join without them** joins without
+(optional files only) and **Leave this server** disconnects. **Not now** closes
+the browser and leaves the question open: F8 shows it again until it is
+answered or expires. The browser opens once for each offer, in front of the
+console if that is open, and again on every new connection that asks: after a
+server restart or a reconnect the player sees the question again.
+
+The console and a notification ask too, saying the server sends files for its
+resources, not scripts: textures that replace the game's own and sounds its
+scripts play, while the player is on it.
+`streams download CODE`
 accepts, `streams without CODE` joins without (optional files only), `streams
 cancel` stops. A prompt expires after three minutes. Approval covers only the
 selected required or optional group, the exact catalogue and this TLS

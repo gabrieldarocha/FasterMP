@@ -20,8 +20,9 @@ sent: the game's own parsers would read them, and they are not built for files
 from strangers. A model file (`.s6mo`) stays on the server too: a server's
 models go in the resource's `models` list
 ([own models from a server](own-models.md#from-a-server)). A sound goes only to
-a game that says it uses them. No game does yet: the server checks and lists
-them now, and a later build of the game uses them.
+a game that says it uses them. Games play sounds when a resource's client
+scripts ask (`sound.play`). A player who turned sounds off (`sounds off`)
+doesn't download them.
 
 Use short ASCII names (letters, digits, underscore, hyphen), one extension.
 Example: stream/liveries/police.ztd. No links or archives. Up to 8
@@ -37,6 +38,25 @@ mono or stereo, at most ten minutes. FasterMP plays it with its own Opus
 decoder, the one that decodes voice chat. Every page and packet is checked: one
 stream, pages in order with correct checksums, the Opus headers on pages of
 their own, whole Opus packets, and positions that add up.
+
+A resource's client scripts play its own sounds, for the player whose game runs
+them: nothing goes to other players, whose copy of the script plays its own.
+A sound with a place in the world is heard from the camera, quieter with
+distance and to the left or right; without one it plays as it is:
+
+```lua
+-- client script; stream/sounds/horn.opus in the same resource
+local id, why = sound.play("sounds/horn.opus", { at = { x = 100, y = 200, z = 30 }, range = 50 })
+if not id then print("no horn: " .. why) end
+```
+
+A sound with a place plays as mono. At most 8 play at once, and a resource
+starts at most 10 in 5 seconds. The player can turn servers' sounds off or down
+(`sounds off`, `sounds volume 50`). The file is read and checked again when it
+first plays. See `sound.play`, `sound.stop`, `sound.move` and `sound.playing` in
+the [reference](reference.md).
+
+## Textures (`.ztd`)
 
 A file must be built as the game's own are (a resource file with an `RSC8`
 header). The server refuses the resource when one fails the check, with the

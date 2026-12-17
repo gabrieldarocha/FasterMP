@@ -51,9 +51,15 @@ withholds it until it plays sounds.
    their textures. The loader must first learn the layout of a person's parts
    (they are bound to bones), the same work car parts need. Until then the
    loader refuses them, as it refuses car parts.
-2. **Sounds.** A player of staged `.opus` files on FasterMP's own output, with a
-   script API to play a sound at a place or for a player, its own volume setting
-   and a limit on how many play at once.
+2. **Sounds.** Done: `stream_sounds` keeps the staged `.opus` files of each
+   resource, reads and checks one again when it first plays, decodes it with
+   the Opus decoder voice chat uses and mixes it on a thread of its own into
+   the default output (as the server radio plays). Client scripts call
+   `sound.play` (at a place, heard from the camera, or as it is), `sound.stop`,
+   `sound.move` and `sound.playing`; only a resource's own files, for this
+   player only. At most 8 play at once, 10 starts in 5 seconds a resource. The
+   player's `sounds off` stops them and withholds `STREAM_SOUNDS` from the next
+   join; `sounds volume` sets how loud.
 
 Each one is its own pull request.
 

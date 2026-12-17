@@ -576,6 +576,11 @@ pub static OFFER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// clears it: the server then sends them neither the station's name nor its audio.
 pub static OFFER_STATION_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Whether the next connection takes the sounds a server sends as files
+/// ([`crate::world::STREAM_SOUNDS`]). A player who turned server sounds off clears it: the server
+/// then offers them none to download.
+pub static OFFER_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Client {
     /// Starts connecting to `addr` as `name` with `identity`; returns at
     /// once (see [`Client::view`] and [`Client::events`]).
@@ -613,6 +618,12 @@ impl Client {
         } else {
             crate::world::STATION_AUDIO
         };
+        let withheld = withheld
+            | if OFFER_SOUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                crate::world::STREAM_SOUNDS
+            };
         Self::connect_by(
             addr,
             name,
@@ -1316,10 +1327,8 @@ async fn run(
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
     // The relay can serve peers with playback support. Until the game can
     // render the held player, only the protocol tests opt in here.
-    // Servers can also offer FasterMP's own sounds; until the game plays them,
-    // only the protocol tests take them.
     #[cfg(not(test))]
-    let non_test_withheld = crate::world::GRAPPLE | crate::world::STREAM_SOUNDS;
+    let non_test_withheld = crate::world::GRAPPLE;
     #[cfg(test)]
     let non_test_withheld = 0;
     // What we left out of the offer stays off whatever the reply says.

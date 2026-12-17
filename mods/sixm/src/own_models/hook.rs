@@ -310,36 +310,38 @@ pub(super) fn join_search() {
     STOP_SEARCH.store(true, Ordering::Release);
     let handle = SEARCH.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(h) = handle
-        && !join_within(h, SEARCH_WAIT)
+        && let Err(h) = join_within(h, SEARCH_WAIT)
+        && !pin_this_dll()
     {
-        pin_this_dll();
+        // Not pinned: the DLL can't go while the search runs in it, so wait it out.
+        let _ = h.join();
     }
 }
 
-/// Joins the thread if it ends within `limit`; false (thread left running) otherwise.
-fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> bool {
+/// Joins the thread if it ends within `limit`; otherwise hands it back, still running.
+fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> Result<(), std::thread::JoinHandle<()>> {
     let start = std::time::Instant::now();
     while !h.is_finished() {
         if start.elapsed() >= limit {
-            return false;
+            return Err(h);
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let _ = h.join();
-    true
+    Ok(())
 }
 
 /// Keeps this copy of the DLL loaded until the process ends.
 #[cfg(not(windows))]
-fn pin_this_dll() {}
+fn pin_this_dll() -> bool { false }
 /// Keeps this copy of the DLL loaded until the process ends.
 #[cfg(windows)]
-fn pin_this_dll() {
+fn pin_this_dll() -> bool {
     use windows_sys::Win32::System::LibraryLoader as ll;
     fn here() {}
     let mut module = std::ptr::null_mut();
     // SAFETY: an address inside this DLL and a handle out; nothing else is touched.
-    unsafe { ll::GetModuleHandleExW(ll::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | ll::GET_MODULE_HANDLE_EX_FLAG_PIN, here as fn() as *const u16, &mut module) };
+    unsafe { ll::GetModuleHandleExW(ll::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | ll::GET_MODULE_HANDLE_EX_FLAG_PIN, here as fn() as *const u16, &mut module) != 0 }
 }
 
 /// The game, as found already: under larp's name for it, or by `pool`'s search at load (matched
@@ -718,13 +720,13 @@ mod bounded_join {
         // Stands for a search inside one slow query: it can't see the stop flag until it returns.
         let h = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3)));
         let start = Instant::now();
-        assert!(!join_within(h, Duration::from_millis(100)));
+        assert!(join_within(h, Duration::from_millis(100)).is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
     fn a_thread_that_ends_in_time_is_joined() {
         let h = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20)));
-        assert!(join_within(h, Duration::from_secs(2)));
+        assert!(join_within(h, Duration::from_secs(2)).is_ok());
     }
 }

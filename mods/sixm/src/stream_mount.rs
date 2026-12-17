@@ -562,6 +562,12 @@ pub(crate) fn tick(m: &larp_mod_api::Mod, downloads: &larp_net::streams::Downloa
     if staged.is_empty() {
         return;
     }
+    // Sounds go to the resources' scripts, never to the game.
+    let (sounds, staged) = crate::stream_sounds::split(staged);
+    crate::stream_sounds::take(m, sounds);
+    if staged.is_empty() {
+        return;
+    }
     give(m, server, staged);
 }
 
@@ -629,6 +635,7 @@ fn give(m: &larp_mod_api::Mod, server: &str, staged: Vec<Staged>) {
 
 /// The end of a server: what can be put back is, and the player is told what stays.
 pub(crate) fn left(m: &larp_mod_api::Mod) {
+    crate::stream_sounds::left();
     #[cfg(windows)]
     {
         let mut guard = state();

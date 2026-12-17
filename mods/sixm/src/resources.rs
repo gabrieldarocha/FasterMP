@@ -1846,6 +1846,7 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::ped_hide::release(name);
     crate::car_tune::release(name);
     crate::map_objects::release(name);
+    crate::stream_sounds::release(name);
     #[cfg(windows)]
     crate::own_models::release(Some(name));
 }
@@ -2953,6 +2954,7 @@ impl Runtime {
     fn stop(&mut self, m: &Mod, name: &str) {
         // Its map objects and hides go at the next looks, even for a resource with only map files.
         crate::map_objects::release(name);
+        crate::stream_sounds::release(name);
         #[cfg(windows)]
         crate::own_models::release(Some(name));
         if name == "moderation" { self.check_intent(None); }
@@ -4159,6 +4161,7 @@ impl Runtime {
         text_api(vm)?;
         #[cfg(windows)]
         radio_api(vm)?;
+        sound_api(vm, m)?;
         let mm = m.clone();
         vm.function("", "waypoint", move |lua, ()| {
             use mlua::IntoLuaMulti;
@@ -4846,6 +4849,61 @@ const INDICATORS: &str = "car.lights: indicators is \"off\", \"left\", \"right\"
 #[cfg(windows)]
 fn radio_api(vm: &Vm) -> Result<(), String> {
     vm.function("voice", "radio_held", |_, ()| Ok(voice_running() && crate::voice::radio_open()))
+}
+
+/// `sound.play(file, opts?)`, `sound.stop(id)`, `sound.move(id, at)` and
+/// `sound.playing(id)`: the resource's own `.opus` files from its `stream/`
+/// folder ([`crate::stream_sounds`]), heard by this player only. Nothing goes
+/// to other players: each player's own copy of the script plays its own.
+fn sound_api(vm: &Vm, m: &Mod) -> Result<(), String> {
+    fn point(t: &Table, what: &str) -> mlua::Result<[f32; 3]> {
+        let get = |k: &str| t.get::<Option<f64>>(k).ok().flatten().filter(|v| v.is_finite());
+        match (get("x"), get("y"), get("z")) {
+            (Some(x), Some(y), Some(z)) => Ok([x as f32, y as f32, z as f32]),
+            _ => Err(mlua::Error::runtime(format!("{what}: at is {{x = , y = , z = }}"))),
+        }
+    }
+    let mm = m.clone();
+    let owner = vm.name().to_owned();
+    vm.function("sound", "play", move |_, (file, opts): (String, Option<Table>)| {
+        let mut o = crate::stream_sounds::Options::default();
+        if let Some(t) = opts {
+            if let Some(at) = t.get::<Option<Table>>("at")? {
+                o.at = Some(point(&at, "sound.play")?);
+            }
+            if let Some(r) = t.get::<Option<f64>>("range")? {
+                let max = f64::from(crate::stream_sounds::RANGE_MAX);
+                if !(1.0..=max).contains(&r) {
+                    return Err(mlua::Error::runtime(format!("sound.play: range is 1 to {max} metres")));
+                }
+                o.range = r as f32;
+            }
+            if let Some(v) = t.get::<Option<f64>>("volume")? {
+                if !(0.0..=1.0).contains(&v) {
+                    return Err(mlua::Error::runtime("sound.play: volume is 0 to 1"));
+                }
+                o.volume = v as f32;
+            }
+            o.looped = t.get::<Option<bool>>("loop")?.unwrap_or(false);
+        }
+        Ok(match crate::stream_sounds::play(&mm, &owner, &file, o) {
+            Ok(id) => (Value::Integer(i64::from(id)), None),
+            Err(why) => (Value::Boolean(false), Some(why)),
+        })
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("sound", "stop", move |_, id: i64| {
+        Ok(u32::try_from(id).is_ok_and(|id| crate::stream_sounds::stop(&owner, id)))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("sound", "move", move |_, (id, at): (i64, Table)| {
+        let at = point(&at, "sound.move")?;
+        Ok(u32::try_from(id).is_ok_and(|id| crate::stream_sounds::place(&owner, id, at)))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("sound", "playing", move |_, id: i64| {
+        Ok(u32::try_from(id).is_ok_and(|id| crate::stream_sounds::playing(&owner, id)))
+    })
 }
 
 /// `phone.available()`, `phone.take(app, on)` and `phone.events()`: the
@@ -6830,6 +6888,24 @@ mod input_tests {
             "#,
         )
         .unwrap();
+    }
+
+    /// `sound.*` checks what a script asks for, and plays only what the
+    /// resource's own downloads hold.
+    #[test]
+    fn a_script_plays_only_its_own_downloaded_sounds() {
+        let vm = Vm::new("sound-check", Limits::CLIENT, |_| {}).unwrap();
+        let m = larp_mod_api::Mod::new(&bare_host::API, "sound-check").unwrap();
+        super::sound_api(&vm, &m).unwrap();
+        vm.load("sound", r#"
+            local ok, why = sound.play("none.opus")
+            assert(ok == false and type(why) == "string", "nothing has downloaded")
+            assert(not pcall(sound.play, "a.opus", { range = 0 }), "range is 1 to 200")
+            assert(not pcall(sound.play, "a.opus", { volume = 2 }), "volume is 0 to 1")
+            assert(not pcall(sound.play, "a.opus", { at = { x = 1 } }), "at needs x, y and z")
+            assert(sound.stop(5) == false and sound.playing(5) == false)
+            assert(sound.move(5, { x = 0, y = 0, z = 0 }) == false)
+        "#).unwrap();
     }
 
     /// `voice.radio_held` is a client function for any resource, not only
