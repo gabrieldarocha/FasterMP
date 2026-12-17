@@ -1410,7 +1410,7 @@ fn wanted_calls(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), St
     vm.function("wanted", "set", move |_, level: i64| {
         let level = wanted_level_arg("wanted.set", level).map_err(mlua::Error::runtime)?;
         let view = sh.borrow().view.clone();
-        Ok(crate::combat::wanted_set(&mm, view.as_ref(), level))
+        Ok(crate::combat::wanted_set(&mm, view.as_deref(), level))
     })?;
     let mm = m.clone();
     vm.function("wanted", "clear", move |_, ()| {
@@ -1424,7 +1424,7 @@ fn wanted_calls(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), St
         };
         crate::combat::set_wanted_cap(&owner, cap);
         let view = sh.borrow().view.clone();
-        crate::combat::sync_wanted_cap(&mm, view.as_ref());
+        crate::combat::sync_wanted_cap(&mm, view.as_deref());
         Ok(())
     })
 }

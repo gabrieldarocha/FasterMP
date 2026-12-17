@@ -587,6 +587,27 @@ impl Peer {
             });
         }
     }
+
+    /// Enforces an effective wanted policy (`enabled`, `max`) on this peer's
+    /// tracked wanted level and any throttled pending level, returning
+    /// `Some((level, previous))` when the committed `wanted_level` changed.
+    fn clamp_wanted_policy(&mut self, enabled: bool, max: u8) -> Option<(u8, u8)> {
+        let previous = self.wanted_level;
+        if !enabled || max == 0 {
+            self.wanted_level = 0;
+            self.pending_wanted_level = None;
+            self.wanted = None;
+        } else {
+            if self.wanted_level > max {
+                self.wanted_level = max;
+            }
+            if let Some(pending) = self.pending_wanted_level {
+                let clamped = pending.min(max);
+                self.pending_wanted_level = (clamped != self.wanted_level).then_some(clamped);
+            }
+        }
+        (self.wanted_level != previous).then_some((self.wanted_level, previous))
+    }
 }
 
 /// Whether a listener, who hears `heard` (who, when last, how far), takes
@@ -824,14 +845,18 @@ impl Hub {
     /// Whether the games in `zone` share their own people, traffic and
     /// parked cars (they do unless told otherwise). Turned off, what was
     /// shared there goes (a parked car someone sits in stays): its ids.
-    fn set_zone_ambient(&mut self, zone: u32, on: bool) -> Vec<u32> {
+    fn set_zone_ambient(
+        &mut self,
+        zone: u32,
+        on: bool,
+    ) -> (Vec<u32>, Vec<(Arc<dyn Scripts>, PlayerInfo, u8, u8)>) {
         let changed = if on {
             self.quiet_zones.remove(&zone)
         } else {
             self.quiet_zones.insert(zone)
         };
         if !changed {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let gone = if on {
             Vec::new()
@@ -852,8 +877,12 @@ impl Hub {
             }
             gone
         };
+        let mut wanted_changed = Vec::new();
         if self.zone_wanted.get(&zone) != Some(&true) {
             let world = self.world_for_zone(zone, self.world_now());
+            let enabled = world.effective_wanted();
+            let max = world.effective_max_wanted();
+            let scripts = self.scripts.clone();
             for p in self.peers.values_mut() {
                 if p.zone != zone {
                     continue;
@@ -862,16 +891,18 @@ impl Hub {
                     world: world_for_peer(world, p.mod_bits),
                 });
                 if !on {
-                    p.wanted_level = 0;
-                    p.pending_wanted_level = None;
-                    p.wanted = None;
+                    if let Some((level, previous)) = p.clamp_wanted_policy(enabled, max)
+                        && let Some(s) = scripts.clone()
+                    {
+                        wanted_changed.push((s, p.info.clone(), level, previous));
+                    }
                     if p.mod_bits & crate::world::WANTED != 0 {
                         let _ = p.tx.send(ServerMsg::WantedClear);
                     }
                 }
             }
         }
-        gone
+        (gone, wanted_changed)
     }
 
     /// Applies any latest throttled `WantedChanged` level once a peer's
@@ -1059,16 +1090,20 @@ impl Hub {
     }
 
     /// Moves player `id` to `zone`; false if they are not in.
-    fn set_zone(&mut self, id: u32, zone: u32) -> bool {
-        let Some(me) = self.peers.get(&id) else { return false };
-        if !me.announced { return false; }
+    fn set_zone(
+        &mut self,
+        id: u32,
+        zone: u32,
+    ) -> (bool, Option<(Arc<dyn Scripts>, PlayerInfo, u8, u8)>) {
+        let Some(me) = self.peers.get(&id) else { return (false, None) };
+        if !me.announced { return (false, None); }
         let modern=me.street_session.is_some();
         let (old, info, tx, look, receives_looks, mod_bits) =
             (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks, me.mod_bits);
         if old == zone {
-            return true;
+            return (true, None);
         }
-        let Some(next_view)=me.mod_view.checked_add(1) else {return false};
+        let Some(next_view)=me.mod_view.checked_add(1) else {return (false, None)};
         self.retire_things(id);
         if let Some(view)=self.peers.get_mut(&id).and_then(|p|p.things.as_mut()) {
             for (id,rev) in std::mem::take(view) { let _=tx.send(ServerMsg::ThingGone{id,rev}); }
@@ -1094,6 +1129,8 @@ impl Hub {
         let old_world = world_for_peer(self.world_for_zone(old, base_world), mod_bits);
         let new_world = world_for_peer(self.world_for_zone(zone, base_world), mod_bits);
         let mut clear_wanted = false;
+        let mut wanted_changed = None;
+        let scripts = self.scripts.clone();
         if let Some(p) = self.peers.get_mut(&id) {
             p.mod_view=next_view;
             p.alive=false;
@@ -1108,21 +1145,17 @@ impl Hub {
             p.population = None;
             p.population_source = None;
             p.population_adjacent.clear();
+            let enabled = new_world.effective_wanted();
             let max_wanted = new_world.effective_max_wanted();
-            if !new_world.effective_wanted() || max_wanted == 0 {
-                let had_wanted = p.wanted_level > 0;
-                p.wanted_level = 0;
-                p.pending_wanted_level = None;
+            let had_wanted = p.wanted_level > 0;
+            if let Some((level, previous)) = p.clamp_wanted_policy(enabled, max_wanted)
+                && let Some(s) = scripts
+            {
+                wanted_changed = Some((s, info.clone(), level, previous));
+            }
+            if !enabled || max_wanted == 0 {
                 clear_wanted = mod_bits & crate::world::WANTED != 0
                     && (had_wanted || old_world.effective_max_wanted() > 0);
-            } else {
-                if p.wanted_level > max_wanted {
-                    p.wanted_level = max_wanted;
-                }
-                if let Some(pending) = p.pending_wanted_level {
-                    let clamped = pending.min(max_wanted);
-                    p.pending_wanted_level = (clamped != p.wanted_level).then_some(clamped);
-                }
             }
         }
         if new_world != old_world {
@@ -1146,7 +1179,7 @@ impl Hub {
             let _ = tx.send(ServerMsg::Object { object: o.clone() });
         }
         self.sync_things();
-        true
+        (true, wanted_changed)
     }
 
     /// Puts in order what is near each player whose order is old.
@@ -2010,45 +2043,47 @@ impl Handle {
 
     /// Changes the world (from now) and tells everyone, if it did change.
     pub fn set_world(&self, change: impl FnOnce(&mut World)) -> World {
-        let mut h = hub(&self.hub);
-        let now = Instant::now();
-        let before = h.world_then(now).0;
-        let Some(world) = h.change_world(now, change) else {
-            return h.world_now();
-        };
-        h.wanted = world.effective_wanted();
-        h.tell_world(world);
-        let peers: Vec<(u32, u32, u32)> = h
-            .peers
-            .iter()
-            .map(|(&id, p)| (id, p.zone, p.mod_bits))
-            .collect();
-        for (id, zone, mod_bits) in peers {
-            let prev_eff = h.world_for_zone(zone, before);
-            let next_eff = h.world_for_zone(zone, world);
-            let max = next_eff.effective_max_wanted();
-            let Some(p) = h.peers.get_mut(&id) else {
-                continue;
+        let (world, wanted_changed) = {
+            let mut h = hub(&self.hub);
+            let now = Instant::now();
+            let before = h.world_then(now).0;
+            let Some(world) = h.change_world(now, change) else {
+                return h.world_now();
             };
-            let prev_level = p.wanted_level;
-            if !next_eff.effective_wanted() || max == 0 {
-                p.wanted_level = 0;
-                p.pending_wanted_level = None;
-                p.wanted = None;
-                if mod_bits & crate::world::WANTED != 0
+            h.wanted = world.effective_wanted();
+            h.tell_world(world);
+            let peers: Vec<(u32, u32, u32)> = h
+                .peers
+                .iter()
+                .map(|(&id, p)| (id, p.zone, p.mod_bits))
+                .collect();
+            let scripts = h.scripts.clone();
+            let mut wanted_changed = Vec::new();
+            for (id, zone, mod_bits) in peers {
+                let prev_eff = h.world_for_zone(zone, before);
+                let next_eff = h.world_for_zone(zone, world);
+                let enabled = next_eff.effective_wanted();
+                let max = next_eff.effective_max_wanted();
+                let Some(p) = h.peers.get_mut(&id) else {
+                    continue;
+                };
+                let prev_level = p.wanted_level;
+                if let Some((level, previous)) = p.clamp_wanted_policy(enabled, max)
+                    && let Some(s) = scripts.clone()
+                {
+                    wanted_changed.push((s, p.info.clone(), level, previous));
+                }
+                if (!enabled || max == 0)
+                    && mod_bits & crate::world::WANTED != 0
                     && (prev_level > 0 || prev_eff.effective_max_wanted() > 0)
                 {
                     let _ = p.tx.send(ServerMsg::WantedClear);
                 }
-            } else {
-                if p.wanted_level > max {
-                    p.wanted_level = max;
-                }
-                if let Some(pending) = p.pending_wanted_level {
-                    let clamped = pending.min(max);
-                    p.pending_wanted_level = (clamped != p.wanted_level).then_some(clamped);
-                }
             }
+            (world, wanted_changed)
+        };
+        for (s, info, level, previous) in wanted_changed {
+            s.wanted_changed(&info, level, previous);
         }
         world
     }
@@ -2112,10 +2147,15 @@ impl Handle {
 
     /// Moves player `id` to `zone`. Their shared cars stay behind.
     pub fn set_zone(&self, id: u32, zone: u32) -> bool {
-        let (before, moved) = {
+        let (before, moved, wanted_changed) = {
             let mut h = hub(&self.hub);
-            (h.zone_of(id), h.set_zone(id, zone))
+            let before = h.zone_of(id);
+            let (moved, wanted_changed) = h.set_zone(id, zone);
+            (before, moved, wanted_changed)
         };
+        if let Some((s, info, level, previous)) = wanted_changed {
+            s.wanted_changed(&info, level, previous);
+        }
         if moved && before != zone {
             (self.log)(format!("#{id} is in zone {zone}"));
         }
@@ -2168,7 +2208,13 @@ impl Handle {
     /// is not filled with every racer's street life. What was shared there
     /// goes when it is turned off.
     pub fn set_zone_ambient(&self, zone: u32, on: bool) {
-        let gone = hub(&self.hub).set_zone_ambient(zone, on);
+        let (gone, wanted_changed) = {
+            let mut h = hub(&self.hub);
+            h.set_zone_ambient(zone, on)
+        };
+        for (s, info, level, previous) in wanted_changed {
+            s.wanted_changed(&info, level, previous);
+        }
         (self.log)(format!("zone {zone}: the games' own people and cars are {}{}", if on { "shared" } else { "not shared" },
             if gone.is_empty() { String::new() } else { format!(" ({} taken away)", gone.len()) }));
     }
@@ -2237,44 +2283,44 @@ impl Handle {
 
     /// Overrides wanted/police AI for `zone` (`None` inherits the server world).
     pub fn set_zone_wanted(&self, zone: u32, enabled: Option<bool>) {
-        let mut h = hub(&self.hub);
-        if h.zone_wanted.get(&zone).copied() == enabled {
-            return;
-        }
-        match enabled {
-            Some(v) => {
-                h.zone_wanted.insert(zone, v);
+        let wanted_changed = {
+            let mut h = hub(&self.hub);
+            if h.zone_wanted.get(&zone).copied() == enabled {
+                return;
             }
-            None => {
-                h.zone_wanted.remove(&zone);
+            match enabled {
+                Some(v) => {
+                    h.zone_wanted.insert(zone, v);
+                }
+                None => {
+                    h.zone_wanted.remove(&zone);
+                }
             }
-        }
-        let world = h.world_for_zone(zone, h.world_now());
-        let disabled = !world.effective_wanted();
-        let max = world.effective_max_wanted();
-        for p in h.peers.values_mut() {
-            if p.zone != zone {
-                continue;
-            }
-            let _ = p.tx.send(ServerMsg::World {
-                world: world_for_peer(world, p.mod_bits),
-            });
-            if disabled || max == 0 {
-                p.wanted_level = 0;
-                p.pending_wanted_level = None;
-                p.wanted = None;
-                if p.mod_bits & crate::world::WANTED != 0 {
+            let world = h.world_for_zone(zone, h.world_now());
+            let allowed = world.effective_wanted();
+            let max = world.effective_max_wanted();
+            let scripts = h.scripts.clone();
+            let mut wanted_changed = Vec::new();
+            for p in h.peers.values_mut() {
+                if p.zone != zone {
+                    continue;
+                }
+                let _ = p.tx.send(ServerMsg::World {
+                    world: world_for_peer(world, p.mod_bits),
+                });
+                if let Some((level, previous)) = p.clamp_wanted_policy(allowed, max)
+                    && let Some(s) = scripts.clone()
+                {
+                    wanted_changed.push((s, p.info.clone(), level, previous));
+                }
+                if (!allowed || max == 0) && p.mod_bits & crate::world::WANTED != 0 {
                     let _ = p.tx.send(ServerMsg::WantedClear);
                 }
-            } else {
-                if p.wanted_level > max {
-                    p.wanted_level = max;
-                }
-                if let Some(pending) = p.pending_wanted_level {
-                    let clamped = pending.min(max);
-                    p.pending_wanted_level = (clamped != p.wanted_level).then_some(clamped);
-                }
             }
+            wanted_changed
+        };
+        for (s, info, level, previous) in wanted_changed {
+            s.wanted_changed(&info, level, previous);
         }
     }
 
@@ -4458,21 +4504,29 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             else {
                                 continue;
                             };
-                            if !h.wanted_enabled_in(zone) {
+                            let zone_world = h.world_for_zone(zone, h.world_now());
+                            let zone_max_wanted = zone_world.effective_max_wanted();
+                            if !zone_world.effective_wanted() || zone_max_wanted == 0 {
                                 continue;
                             }
-                            let zone_max_wanted =
-                                h.world_for_zone(zone, h.world_now()).effective_max_wanted();
                             let now = Instant::now();
                             let Some(p) = h.peers.get_mut(&id) else {
                                 continue;
                             };
-                            if !p.pos.is_some_and(|at| dist(at, pos) <= BUSTED_REACH)
-                                || p.wanted_level == 0
-                            {
+                            if !p.pos.is_some_and(|at| dist(at, pos) <= BUSTED_REACH) {
                                 continue;
                             }
-                            let wanted = wanted.min(p.wanted_level).min(zone_max_wanted);
+                            // Apply any throttled pending wanted level (clamped to the zone
+                            // policy) so an arrest ordered after a throttled raise is validated
+                            // against the player's actual wanted state rather than a stale 0.
+                            let committed = p
+                                .pending_wanted_level
+                                .map_or(p.wanted_level, |lvl| lvl.min(zone_max_wanted))
+                                .min(zone_max_wanted);
+                            if committed == 0 {
+                                continue;
+                            }
+                            let wanted = wanted.min(committed);
                             if wanted == 0 {
                                 continue;
                             }
@@ -4481,15 +4535,22 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             {
                                 continue;
                             }
-                            let previous = p.wanted_level;
+                            let before_pending = p.wanted_level;
+                            let pre_bust = (committed != before_pending)
+                                .then_some((committed, before_pending));
                             p.busted_at = Some(now);
                             p.wanted_level = 0;
                             p.pending_wanted_level = None;
                             p.wanted = None;
                             let info = p.info.clone();
-                            h.scripts.clone().map(|s| (s, info, wanted, previous))
+                            h.scripts
+                                .clone()
+                                .map(|s| (s, info, pre_bust, wanted, committed))
                         };
-                        if let Some((s, info, wanted, previous)) = notify {
+                        if let Some((s, info, pre_bust, wanted, previous)) = notify {
+                            if let Some((level, before)) = pre_bust {
+                                s.wanted_changed(&info, level, before);
+                            }
                             s.busted(&info, pos, wanted);
                             s.wanted_changed(&info, 0, previous);
                         }
@@ -5354,5 +5415,441 @@ mod car_looks_tests {
         look.version = 3;
         assert_eq!(object.cache_looks(2, look.clone()), LooksCacheResult::Rejected);
         assert_eq!(object.cache_peer_looks(3, look, bits), LooksCacheResult::Updated);
+    }
+}
+
+#[cfg(test)]
+mod wanted_policy_tests {
+    use super::*;
+    use crate::{Client, Identity};
+
+    struct WantedRecorder {
+        handle: Handle,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl WantedRecorder {
+        fn new(handle: Handle) -> Arc<Self> {
+            Arc::new(Self {
+                handle,
+                events: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    impl Scripts for WantedRecorder {
+        fn joined(&self, _: &PlayerInfo) {}
+        fn left(&self, _: &PlayerInfo) {}
+        fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
+        fn command(&self, _: u32, line: String) {
+            self.events.lock().unwrap().push(format!("cmd {line}"));
+        }
+        fn wanted_changed(&self, player: &PlayerInfo, level: u8, previous: u8) {
+            // Re-entering Handle proves the hub lock was dropped before dispatch.
+            let _ = self.handle.wanted_level(player.id);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("wanted {} {level}<-{previous}", player.id));
+        }
+        fn busted(&self, player: &PlayerInfo, pos: [f32; 3], wanted: u8) {
+            let _ = self.handle.wanted_level(player.id);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("busted {} {pos:?} {wanted}", player.id));
+        }
+    }
+
+    fn until(mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < end, "condition never met");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn id_of(c: &Client) -> u32 {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(id) = c.view().id {
+                return id;
+            }
+            assert!(Instant::now() < end, "client never joined");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_wanted(rec: &WantedRecorder, handle: &Handle, id: u32, level: u8, previous: u8) {
+        let expected = format!("wanted {id} {level}<-{previous}");
+        until(|| {
+            handle.wanted_level(id) == Some(level)
+                && rec.events.lock().unwrap().iter().any(|e| e == &expected)
+        });
+    }
+
+    fn set_pos(c: &Client, handle: &Handle, id: u32, pos: [f32; 3]) {
+        let mut seq = 1u32;
+        until(|| {
+            if handle.player(id).is_some_and(|(_, at)| at == Some(pos)) {
+                return true;
+            }
+            c.send_state(PlayerState {
+                seq,
+                pos,
+                ..PlayerState::default()
+            });
+            seq += 1;
+            false
+        });
+    }
+
+    #[test]
+    fn policy_changes_and_zone_moves_dispatch_wanted_changed_once() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let rec = WantedRecorder::new(handle.clone());
+        server.set_scripts(rec.clone());
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let (ia, ib) = (id_of(&a), id_of(&b));
+        until(|| handle.players().len() == 2);
+
+        let zero_limit = Limit {
+            burst: 0.0,
+            every: Duration::from_secs(60),
+        };
+
+        // 1. set_world lowering max_wanted dispatches once for capped peers, never for unchanged
+        //    peers, and clamps/clears any throttled pending_wanted_level consistently.
+        a.wanted_changed(5);
+        b.wanted_changed(2);
+        wait_wanted(&rec, &handle, ia, 5, 0);
+        wait_wanted(&rec, &handle, ib, 2, 0);
+        rec.take();
+
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(6);
+        }
+        handle.set_world(|w| w.max_wanted = Some(3));
+        assert_eq!(handle.wanted_level(ia), Some(3));
+        assert_eq!(handle.wanted_level(ib), Some(2));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 3<-5")]);
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        // Client confirming the already-stored capped level must not emit a duplicate edge.
+        a.wanted_changed(3);
+        a.command("after_cap");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd after_cap"));
+        assert_eq!(rec.take(), vec!["cmd after_cap".to_owned()]);
+
+        // Lowering max_wanted again preserves a still-differing lower pending level while
+        // dispatching once for the committed drop.
+        b.wanted_changed(0);
+        wait_wanted(&rec, &handle, ib, 0, 2);
+        rec.take();
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(1);
+        }
+        handle.set_world(|w| w.max_wanted = Some(2));
+        assert_eq!(handle.wanted_level(ia), Some(2));
+        assert_eq!(handle.wanted_level(ib), Some(0));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, Some(1));
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 2<-3")]);
+
+        // 2. set_world disabling wanted clears stars + pending level and dispatches once per
+        //    active peer (never for peers already at 0).
+        handle.set_world(|w| w.wanted = Some(false));
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(handle.wanted_level(ib), Some(0));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 0<-2")]);
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        a.wanted_changed(0);
+        a.command("after_disable");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd after_disable"));
+        assert_eq!(rec.take(), vec!["cmd after_disable".to_owned()]);
+
+        // Re-enabling wanted never dispatches spurious edges.
+        handle.set_world(|w| {
+            w.wanted = Some(true);
+            w.max_wanted = Some(5);
+        });
+        assert!(rec.take().is_empty());
+
+        // 3. set_zone_wanted(zone, Some(false)) dispatches once for peers in that zone only.
+        assert!(handle.set_zone(ia, 7));
+        a.wanted_changed(4);
+        b.wanted_changed(4);
+        wait_wanted(&rec, &handle, ia, 4, 0);
+        wait_wanted(&rec, &handle, ib, 4, 0);
+        rec.take();
+
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(5);
+        }
+        handle.set_zone_wanted(7, Some(false));
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(handle.wanted_level(ib), Some(4));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 0<-4")]);
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        // Repeating or toggling while at 0 stars dispatches nothing.
+        handle.set_zone_wanted(7, Some(false));
+        handle.set_zone_wanted(7, Some(true));
+        handle.set_zone_wanted(7, Some(false));
+        handle.set_zone_wanted(7, None);
+        assert!(rec.take().is_empty());
+
+        // 4. set_zone_ambient(zone, false) clears stars in that quiet zone and dispatches once.
+        a.wanted_changed(3);
+        wait_wanted(&rec, &handle, ia, 3, 0);
+        rec.take();
+
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(4);
+        }
+        handle.set_zone_ambient(7, false);
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(handle.wanted_level(ib), Some(4));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 0<-3")]);
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        // Repeating or toggling while at 0 stars dispatches nothing.
+        handle.set_zone_ambient(7, false);
+        handle.set_zone_ambient(7, true);
+        handle.set_zone_ambient(7, false);
+        assert!(rec.take().is_empty());
+
+        // 5. set_zone moving a wanted player into a quiet zone or a wanted-disabled zone
+        //    dispatches once (and never when moving with 0 stars).
+        assert_eq!(handle.wanted_level(ib), Some(4));
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ib).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(5);
+        }
+        assert!(handle.set_zone(ib, 7));
+        assert_eq!(handle.wanted_level(ib), Some(0));
+        assert_eq!(hub(&server.hub).peers[&ib].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ib} 0<-4")]);
+        hub(&server.hub).peers.get_mut(&ib).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        // Moving back and forth at 0 stars dispatches nothing.
+        assert!(handle.set_zone(ib, 0));
+        assert!(handle.set_zone(ib, 7));
+        assert!(rec.take().is_empty());
+
+        // Moving into a zone disabled via set_zone_wanted also dispatches once, and a
+        // subsequent client confirmation of 0 does not duplicate the edge.
+        handle.set_zone_wanted(8, Some(false));
+        assert!(handle.set_zone(ia, 0));
+        a.wanted_changed(3);
+        wait_wanted(&rec, &handle, ia, 3, 0);
+        rec.take();
+
+        assert!(handle.set_zone(ia, 8));
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 0<-3")]);
+
+        a.wanted_changed(0);
+        a.command("after_zone_move");
+        until(|| {
+            rec.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "cmd after_zone_move")
+        });
+        assert_eq!(rec.take(), vec!["cmd after_zone_move".to_owned()]);
+
+        drop((a, b, server));
+    }
+
+    #[test]
+    fn throttled_wanted_raise_before_busted_admits_arrest_in_order() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(4),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let rec = WantedRecorder::new(handle.clone());
+        server.set_scripts(rec.clone());
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let (ia, ib) = (id_of(&a), id_of(&b));
+        until(|| handle.players().len() == 2);
+
+        for (c, id) in [(&a, ia), (&b, ib)] {
+            set_pos(c, &handle, id, [10.0, 20.0, 30.0]);
+        }
+
+        let zero_limit = Limit {
+            burst: 0.0,
+            every: Duration::from_secs(60),
+        };
+
+        // Deterministic case: wanted_limit is exhausted while committed wanted_level == 0,
+        // so WantedChanged(5) is throttled into pending_wanted_level = Some(4).
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(zero_limit));
+
+        a.wanted_changed(5);
+        a.command("throttled");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd throttled"));
+        assert_eq!(rec.take(), vec!["cmd throttled".to_owned()]);
+        {
+            let h = hub(&server.hub);
+            let p = &h.peers[&ia];
+            assert_eq!(p.wanted_level, 0);
+            assert_eq!(p.pending_wanted_level, Some(4));
+        }
+
+        // Ordered Busted + trailing WantedChanged(0) must admit the arrest with the validated
+        // pending stars, dispatching wanted_changed(4<-0), busted(4), wanted_changed(0<-4) once.
+        a.busted([10.0, 20.0, 30.0], 5);
+        a.wanted_changed(0);
+        a.command("busted_done");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd busted_done"));
+        assert_eq!(
+            rec.take(),
+            vec![
+                format!("wanted {ia} 4<-0"),
+                format!("busted {ia} [10.0, 20.0, 30.0] 4"),
+                format!("wanted {ia} 0<-4"),
+                "cmd busted_done".to_owned(),
+            ],
+        );
+        {
+            let h = hub(&server.hub);
+            let p = &h.peers[&ia];
+            assert_eq!(p.wanted_level, 0);
+            assert_eq!(p.pending_wanted_level, None);
+        }
+
+        // Rejected Busted (out of reach) must not flush pending_wanted_level or bypass the limit.
+        hub(&server.hub).peers.get_mut(&ib).unwrap().wanted_limit =
+            Allowance::new(Some(zero_limit));
+        b.wanted_changed(3);
+        b.busted([200.0, 20.0, 30.0], 3);
+        b.command("out_of_reach");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd out_of_reach"));
+        assert_eq!(rec.take(), vec!["cmd out_of_reach".to_owned()]);
+        {
+            let h = hub(&server.hub);
+            let p = &h.peers[&ib];
+            assert_eq!(p.wanted_level, 0);
+            assert_eq!(p.pending_wanted_level, Some(3));
+        }
+
+        // Commit 3 stars on b, then throttle a drop to 0: Busted arriving after WantedChanged(0)
+        // must be rejected because the validated pending state is 0.
+        hub(&server.hub).peers.get_mut(&ib).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+        b.wanted_changed(3);
+        b.command("committed_3");
+        wait_wanted(&rec, &handle, ib, 3, 0);
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd committed_3"));
+        rec.take();
+
+        hub(&server.hub).peers.get_mut(&ib).unwrap().wanted_limit =
+            Allowance::new(Some(zero_limit));
+        b.wanted_changed(0);
+        b.busted([10.0, 20.0, 30.0], 3);
+        b.command("after_pending_zero");
+        until(|| {
+            rec.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "cmd after_pending_zero")
+        });
+        assert_eq!(rec.take(), vec!["cmd after_pending_zero".to_owned()]);
+        {
+            let h = hub(&server.hub);
+            let p = &h.peers[&ib];
+            assert_eq!(p.wanted_level, 3);
+            assert_eq!(p.pending_wanted_level, Some(0));
+        }
+
+        // Real unmocked WANTED_LIMIT burst exhaustion ending at 0 stars followed immediately by
+        // WantedChanged(3), Busted, and WantedChanged(0) on the same ordered stream.
+        let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+        let ic = id_of(&c);
+        set_pos(&c, &handle, ic, [10.0, 20.0, 30.0]);
+        rec.take();
+
+        for i in 0..10 {
+            c.wanted_changed(if i % 2 == 0 { 1 } else { 0 });
+        }
+        c.wanted_changed(3);
+        c.busted([10.0, 20.0, 30.0], 3);
+        c.wanted_changed(0);
+        c.command("burst_done");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd burst_done"));
+        let seen = rec.take();
+        assert_eq!(
+            &seen[seen.len().saturating_sub(4)..],
+            [
+                format!("wanted {ic} 3<-0"),
+                format!("busted {ic} [10.0, 20.0, 30.0] 3"),
+                format!("wanted {ic} 0<-3"),
+                "cmd burst_done".to_owned(),
+            ]
+            .as_slice(),
+            "unexpected burst event log: {seen:?}",
+        );
+        assert_eq!(handle.wanted_level(ic), Some(0));
+
+        drop((a, b, c, server));
     }
 }

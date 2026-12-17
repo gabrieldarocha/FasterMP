@@ -222,7 +222,7 @@ Stop moderation to disable these commands and other moderation tools.
 | `cops` | `on` or `off` | Let the game make its own street police in free roam, or not, in every game that knows the setting, until restart. `world` shows it. |
 | `traffic` | `0` to `1` | Change the free roam traffic cap until restart, e.g. `traffic 0.5`. Existing cars stay until the game removes them. |
 | `people` | `0` to `1` | Change the free roam pedestrian cap until restart. `world` shows both settings. `ambient off` overrides both. |
-| `wanted` | none, `on`, `off`, or `max <0-6>` | Show or change wanted AI and maximum wanted level until restart (e.g. `wanted on`, `wanted max 3`, `wanted off`). Turning it off clears connected players' wanted levels. |
+| `wanted` | none, `on`, `off`, or `max <0-6>` | Show or change wanted AI and maximum wanted level until restart (e.g. `wanted on`, `wanted max 3`, `wanted off`) in updated games that know the setting. Turning it off clears wanted levels in those games. Older games ignore runtime changes and `max`, keeping police on or off as negotiated at join (with up to 6 stars when on). |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |
 | `remove` | decimal object ID | Remove the matching shared object, not a player. Check `objects` first. |
 

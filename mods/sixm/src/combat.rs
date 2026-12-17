@@ -198,8 +198,10 @@ impl Combat {
     /// Transitions wanted state when `target_max == 0` (policy, zone, race, or
     /// `wanted.set_max(0)` cap). Clears pending overrides and active stars while
     /// keeping `ped_kills` corpse history intact for the session so re-enabling
-    /// wanted cannot replay already-reported kills.
+    /// wanted cannot replay already-reported kills, and marks `ped_kills`
+    /// blocked so the next `0 -> >0` transition seeds pre-existing corpses first.
     fn block_wanted(&mut self, had_active: bool) -> Option<(u8, u8)> {
+        self.ped_kills.observe_blocked();
         self.wanted.clear_blocked(had_active)
     }
 }
@@ -632,14 +634,88 @@ fn scan_ped_slice(
     *cursor = (start + visited) % len;
 }
 
+/// Which kind of ped-kill scan should run on this tick for `target_max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PedKillScan {
+    /// `target_max == 0`: bounded cursor-based scan that marks nearby dead
+    /// player-killed peds as seen without emitting `PedKilled`.
+    SeedPeriodic,
+    /// `target_max` transitioned from `None` or `0` to `> 0`: full-pool pass
+    /// that seeds every currently dead player-killed ped in range before normal
+    /// reporting starts.
+    SeedAll,
+    /// Steady-state `target_max > 0`: bounded cursor-based scan that marks and
+    /// reports fresh nearby player kills.
+    ReportPeriodic,
+}
+
+/// Runs the pool traversal for a planned [`PedKillScan`] without holding any
+/// global locks:
+/// - [`PedKillScan::SeedAll`]: visits every ped in `peds` (no probe/dead cap)
+///   so corpses created right before wanted turned on or unreached by the
+///   periodic cursor cannot be replayed.
+/// - [`PedKillScan::SeedPeriodic`] / [`PedKillScan::ReportPeriodic`]: bounded
+///   round-robin slice starting at `*cursor`.
+fn execute_ped_kill_scan<T>(
+    plan: PedKillScan,
+    peds: &[Guid],
+    already_seen: &[Guid],
+    cursor: &mut usize,
+    mut skip_extra: impl FnMut(Guid) -> bool,
+    mut probe_seed: impl FnMut(Guid) -> (PedProbe, bool),
+    mut probe_report: impl FnMut(Guid) -> (PedProbe, Option<T>),
+) -> Vec<(Guid, Option<T>)> {
+    let mut found: Vec<(Guid, Option<T>)> = Vec::new();
+    let mut skip_cheap = |ped: Guid| skip_extra(ped) || already_seen.contains(&ped);
+    match plan {
+        PedKillScan::SeedAll => {
+            for &ped in peds {
+                if skip_cheap(ped) || found.iter().any(|(seen_ped, _)| *seen_ped == ped) {
+                    continue;
+                }
+                if probe_seed(ped).1 {
+                    found.push((ped, None));
+                }
+            }
+        }
+        PedKillScan::SeedPeriodic => {
+            scan_ped_slice(peds, cursor, skip_cheap, |ped| {
+                if found.iter().any(|(seen_ped, _)| *seen_ped == ped) {
+                    return PedProbe::Checked;
+                }
+                let (probe, matched) = probe_seed(ped);
+                if matched {
+                    found.push((ped, None));
+                }
+                probe
+            });
+        }
+        PedKillScan::ReportPeriodic => {
+            scan_ped_slice(peds, cursor, skip_cheap, |ped| {
+                if found.iter().any(|(seen_ped, _)| *seen_ped == ped) {
+                    return PedProbe::Checked;
+                }
+                let (probe, report) = probe_report(ped);
+                if let Some(report) = report {
+                    found.push((ped, Some(report)));
+                }
+                probe
+            });
+        }
+    }
+    found
+}
+
 /// Deduplicates nearby ambient ped kills attributed to the local player so
-/// each corpse is reported to the server at most once per session, and tracks
-/// the round-robin cursor across pool scans.
+/// each corpse is reported to the server at most once per session, tracks the
+/// round-robin cursor across pool scans, and remembers the last effective
+/// wanted ceiling so `0/None -> >0` transitions seed existing corpses first.
 #[derive(Default)]
 struct PedKillWatcher {
     seen: VecDeque<Guid>,
     last_scan: Option<Instant>,
     cursor: usize,
+    last_target_max: Option<u8>,
 }
 
 impl PedKillWatcher {
@@ -648,6 +724,7 @@ impl PedKillWatcher {
             seen: VecDeque::new(),
             last_scan: None,
             cursor: 0,
+            last_target_max: None,
         }
     }
 
@@ -660,6 +737,80 @@ impl PedKillWatcher {
         }
         self.last_scan = Some(now);
         true
+    }
+
+    /// Notes that wanted is blocked (`target_max == 0` or story mode) without
+    /// clearing session corpse history or cursor, so the next `target_max > 0`
+    /// tick runs a full-range seed pass before reporting.
+    fn observe_blocked(&mut self) {
+        self.last_target_max = Some(0);
+    }
+
+    /// Chooses the scan pass to run for `(now, target_max)`.
+    ///
+    /// On a `None`/`0` -> `> 0` transition, returns [`PedKillScan::SeedAll`]
+    /// immediately (bypassing [`PED_KILL_SCAN_EVERY`]) and leaves
+    /// `last_target_max` unchanged until [`Self::commit_scan`] confirms the
+    /// seed pass actually ran.
+    fn plan_scan(
+        &mut self,
+        now: Instant,
+        target_max: u8,
+        can_report: bool,
+    ) -> Option<PedKillScan> {
+        if target_max == 0 {
+            self.last_target_max = Some(0);
+            return self.due(now).then_some(PedKillScan::SeedPeriodic);
+        }
+        if self.last_target_max.is_none_or(|prev| prev == 0) {
+            return Some(PedKillScan::SeedAll);
+        }
+        self.last_target_max = Some(target_max);
+        if !can_report {
+            return None;
+        }
+        self.due(now).then_some(PedKillScan::ReportPeriodic)
+    }
+
+    /// Commits a completed scan pass, updating `cursor`, `seen`, and (for
+    /// [`PedKillScan::SeedAll`]) transitioning `last_target_max` to `> 0`.
+    /// Returns only the newly-seen kills to report (always empty for seed
+    /// passes).
+    fn commit_scan<T>(
+        &mut self,
+        plan: PedKillScan,
+        now: Instant,
+        target_max: u8,
+        cursor: usize,
+        found: Vec<(Guid, Option<T>)>,
+    ) -> Vec<(Guid, T)> {
+        match plan {
+            PedKillScan::SeedPeriodic => {
+                self.cursor = cursor;
+                for (ped, _) in found {
+                    self.mark_seen(ped);
+                }
+                Vec::new()
+            }
+            PedKillScan::SeedAll => {
+                for (ped, _) in found {
+                    self.mark_seen(ped);
+                }
+                self.last_target_max = Some(target_max);
+                self.last_scan = Some(now);
+                Vec::new()
+            }
+            PedKillScan::ReportPeriodic => {
+                self.cursor = cursor;
+                found
+                    .into_iter()
+                    .filter_map(|(ped, report)| {
+                        let report = report?;
+                        self.mark_seen(ped).then_some((ped, report))
+                    })
+                    .collect()
+            }
+        }
     }
 
     fn mark_seen(&mut self, ped: Guid) -> bool {
@@ -677,6 +828,7 @@ impl PedKillWatcher {
         self.seen.clear();
         self.last_scan = None;
         self.cursor = 0;
+        self.last_target_max = None;
     }
 }
 
@@ -863,7 +1015,9 @@ pub fn sync_wanted_cap(m: &Mod, view: Option<&View>) {
         racing,
     );
     if target_max == 0 {
-        combat().wanted.clear_pending();
+        let mut c = combat();
+        c.wanted.clear_pending();
+        c.ped_kills.observe_blocked();
     }
     if dead {
         return;
@@ -1896,7 +2050,8 @@ fn save_wanted_before(m: &Mod) {
     let needs_save = combat().wanted_before.is_none();
     if needs_save {
         // A 0 read here can only be a respawn's brief reset
-        // ([`crate::wanted`]): the game's own cap is then the usual 5.
+        // ([`crate::wanted`]): fall back to the title's 6-star ceiling
+        // (`larp_net::MAX_WANTED_LEVEL`, `0..=6`).
         let before = script::player::get_max_wanted_level(m)
             .filter(|n| *n > 0)
             .unwrap_or(i32::from(larp_net::MAX_WANTED_LEVEL));
@@ -1936,9 +2091,11 @@ fn apply_wanted_cap(m: &Mod, allowed: bool, world_max: Option<u8>, cap: Option<u
 }
 
 /// Applies server wanted rules, polls wanted/arrest transitions, and scans
-/// nearby ped kills when wanted is enabled. When wanted is disabled, holds
-/// `SET_MAX_WANTED_LEVEL(0)` on the 1 s cadence with zero polling and zero
-/// ped-pool scanning. Cooperates with [`crate::wanted::Sharing`]'s post-respawn
+/// nearby ped kills. When wanted is disabled or capped to `0`, holds
+/// `SET_MAX_WANTED_LEVEL(0)` on the 1 s cadence without wanted/arrest polling;
+/// on `WANTED`-capable servers it still runs the throttled seed-only ped scan
+/// so kills made while blocked are marked seen and never replayed when wanted
+/// turns back on. Cooperates with [`crate::wanted::Sharing`]'s post-respawn
 /// pursuit reset so we never override its 1 s reset window.
 fn apply_wanted(
     m: &Mod,
@@ -1960,6 +2117,7 @@ fn apply_wanted(
         let last = c.wanted.last_level;
         if !enabled && prev == Some(0) && last == 0 {
             c.wanted.clear_blocked(false);
+            c.ped_kills.observe_blocked();
         }
         (c.wanted_caps.min(), prev, last)
     };
@@ -1967,6 +2125,11 @@ fn apply_wanted(
     if !enabled && prev_max == Some(0) && last_level == 0 {
         if !resetting {
             apply_wanted_cap(m, false, None, None, periodic);
+        }
+        if mod_bits & larp_net::world::WANTED != 0
+            && let Some(player) = player_for_hold
+        {
+            scan_ped_kills(m, None, player, 0, now);
         }
         return;
     }
@@ -1988,6 +2151,11 @@ fn apply_wanted(
                 }
                 crate::resources::wanted_changed(now_level, prev);
             }
+        }
+        if mod_bits & larp_net::world::WANTED != 0
+            && let Some(player) = player_for_hold
+        {
+            scan_ped_kills(m, None, player, 0, now);
         }
         return;
     }
@@ -2076,83 +2244,111 @@ fn apply_wanted(
             crate::resources::wanted_changed(now_level, prev);
         }
     }
-    if let Some(client) = client
-        && mod_bits & larp_net::world::WANTED != 0
-    {
-        scan_ped_kills(m, client, player);
+    if mod_bits & larp_net::world::WANTED != 0 {
+        scan_ped_kills(m, client, player, target_max, now);
     }
 }
 
-fn scan_ped_kills(m: &Mod, client: &Client, player: Guid) {
-    let (already_seen, mut cursor) = {
+struct PedKillReport {
+    model: u64,
+    weapon: u64,
+    pos: [f32; 3],
+    is_law: bool,
+}
+
+/// Checks whether `ped` exists, is within [`PED_KILL_SCAN_RANGE`] of `me`, is
+/// dead, and has `player` as its source of death.
+fn probe_player_killed_ped(
+    m: &Mod,
+    player: Guid,
+    me: Vector3,
+    ped: Guid,
+) -> (PedProbe, Option<Vector3>) {
+    if !world::exists(m, ped) {
+        return (PedProbe::Checked, None);
+    }
+    let Some(at) = game::coords(m, ped) else {
+        return (PedProbe::Checked, None);
+    };
+    let dist = at.distance(me);
+    if !dist.is_finite() || dist > PED_KILL_SCAN_RANGE {
+        return (PedProbe::Checked, None);
+    }
+    let dead = m
+        .call(n::IS_ENTITY_DEAD, &Args::new().guid(ped))
+        .is_some_and(|r| r.bool())
+        || game::health(m, ped).is_some_and(|hp| hp <= 0);
+    if !dead {
+        return (PedProbe::Checked, None);
+    }
+    if world::ped_source_of_death(m, ped) != Some(player) {
+        return (PedProbe::InspectedDead, None);
+    }
+    (PedProbe::InspectedDead, Some(at))
+}
+
+fn scan_ped_kills(
+    m: &Mod,
+    client: Option<&Client>,
+    player: Guid,
+    target_max: u8,
+    now: Instant,
+) {
+    let (plan, already_seen, mut cursor) = {
         let mut c = combat();
-        if !c.ped_kills.due(Instant::now()) {
+        let Some(plan) = c.ped_kills.plan_scan(now, target_max, client.is_some()) else {
             return;
-        }
+        };
         (
+            plan,
             c.ped_kills.seen.iter().copied().collect::<Vec<_>>(),
             c.ped_kills.cursor,
         )
     };
-    let Some(me) = game::coords(m, player) else {
-        return;
-    };
     let Some(peds) = crate::pool::peds() else {
         return;
     };
-    let mut kills: Vec<(Guid, u64, u64, [f32; 3], bool)> = Vec::new();
-    scan_ped_slice(
+    let Some(me) = game::coords(m, player) else {
+        return;
+    };
+    let found = execute_ped_kill_scan(
+        plan,
         &peds,
+        &already_seen,
         &mut cursor,
+        |ped| ped == player || puppets::player_of(ped).is_some() || puppets::retired(ped),
         |ped| {
-            ped == player
-                || puppets::player_of(ped).is_some()
-                || puppets::retired(ped)
-                || already_seen.contains(&ped)
+            let (probe, killed_at) = probe_player_killed_ped(m, player, me, ped);
+            (probe, killed_at.is_some())
         },
         |ped| {
-            if kills.iter().any(|(seen_ped, ..)| *seen_ped == ped) {
-                return PedProbe::Checked;
-            }
-            if !world::exists(m, ped) {
-                return PedProbe::Checked;
-            }
-            let Some(at) = game::coords(m, ped) else {
-                return PedProbe::Checked;
+            let (probe, killed_at) = probe_player_killed_ped(m, player, me, ped);
+            let Some(at) = killed_at else {
+                return (probe, None);
             };
-            let dist = at.distance(me);
-            if !dist.is_finite() || dist > PED_KILL_SCAN_RANGE {
-                return PedProbe::Checked;
-            }
-            let dead = m
-                .call(n::IS_ENTITY_DEAD, &Args::new().guid(ped))
-                .is_some_and(|r| r.bool())
-                || game::health(m, ped).is_some_and(|hp| hp <= 0);
-            if !dead {
-                return PedProbe::Checked;
-            }
-            if world::ped_source_of_death(m, ped) != Some(player) {
-                return PedProbe::InspectedDead;
-            }
             let Some(model) = world::model_of(m, ped).filter(|&v| v != 0) else {
-                return PedProbe::InspectedDead;
+                return (probe, None);
             };
             let weapon = world::ped_cause_of_death(m, ped).unwrap_or(0);
             let is_law = world::rel_group_default(m, ped).is_some_and(world::is_law_rel_group);
-            kills.push((ped, model, weapon, [at.x, at.y, at.z], is_law));
-            PedProbe::InspectedDead
+            (
+                probe,
+                Some(PedKillReport {
+                    model,
+                    weapon,
+                    pos: [at.x, at.y, at.z],
+                    is_law,
+                }),
+            )
         },
     );
-    let to_send: Vec<_> = {
-        let mut c = combat();
-        c.ped_kills.cursor = cursor;
-        kills
-            .into_iter()
-            .filter(|(ped, ..)| c.ped_kills.mark_seen(*ped))
-            .collect()
-    };
-    for (_, model, weapon, pos, is_law) in to_send {
-        client.ped_killed(model, weapon, pos, is_law);
+    let to_send = combat()
+        .ped_kills
+        .commit_scan(plan, now, target_max, cursor, found);
+    if let Some(client) = client {
+        for (_, report) in to_send {
+            client.ped_killed(report.model, report.weapon, report.pos, report.is_law);
+        }
     }
 }
 
@@ -2176,6 +2372,7 @@ fn apply_world_inner(m: &Mod, client: Option<&Client>, view: &View, resetting: b
             let mut c = combat();
             c.applied = None;
             c.wanted.clear_blocked(false);
+            c.ped_kills.observe_blocked();
             c.weather.release()
         };
         if release {
@@ -2680,20 +2877,23 @@ mod wanted_tests {
         c.ped_kills.cursor = 42;
 
         // Toggling wanted off (`target_max == 0`) drops active stars and pending overrides,
-        // but keeps the session's corpse history and scan cursor so re-enabling cannot replay.
+        // keeps the session's corpse history and scan cursor so re-enabling cannot replay,
+        // and records the blocked state so the next `0 -> >0` transition seeds first.
         c.wanted.pending_set = Some(4);
         assert_eq!(c.block_wanted(true), Some((3, 0)));
         assert_eq!(c.wanted.last_level, 0);
         assert_eq!(c.wanted.pending_set, None);
+        assert_eq!(c.ped_kills.last_target_max, Some(0));
         assert!(
             !c.ped_kills.mark_seen(corpse),
             "already-reported corpse must stay deduplicated after policy toggle"
         );
         assert_eq!(c.ped_kills.cursor, 42);
 
-        // Session reset (new connection / disconnect) clears corpse history and cursor.
+        // Session reset (new connection / disconnect) clears corpse history, cursor, and mode.
         c.ped_kills.reset();
         assert_eq!(c.ped_kills.cursor, 0);
+        assert_eq!(c.ped_kills.last_target_max, None);
         assert!(c.ped_kills.mark_seen(corpse));
     }
 
@@ -2945,9 +3145,303 @@ mod wanted_tests {
         tick_clear_hold(&m, Instant::now() + WANTED_CLEAR_HOLD + Duration::from_secs(1), Some(ped), false);
         assert!(combat().wanted.clear_hold.is_none());
 
+        // 8. `apply_wanted`: disabled fast-path and `0 -> >0` transition with WANTED bit.
+        FAKE_ARRESTING.set(0);
+        let w_off = World {
+            wanted: Some(false),
+            max_wanted: Some(6),
+            ..World::default()
+        };
+        apply_wanted(&m, None, larp_net::world::WANTED, w_off, false, false, false);
+        assert_eq!(combat().ped_kills.last_target_max, Some(0));
+        // Second disabled tick hits the `!enabled && prev_max == Some(0) && last_level == 0` fast-path.
+        apply_wanted(&m, None, larp_net::world::WANTED, w_off, false, false, false);
+        assert_eq!(combat().ped_kills.last_target_max, Some(0));
+        apply_wanted(&m, None, larp_net::world::WANTED, w, false, false, false);
+
         // Clean up global COMBAT state for any subsequent tests.
         let mut c = combat();
         c.wanted = WantedTracker::new();
+        c.ped_kills.reset();
         c.wanted_before = None;
+    }
+
+    #[test]
+    fn ped_kills_while_wanted_blocked_are_seeded_and_never_replayed_when_enabled() {
+        let g = |i: u64| Guid { low: i, high: 9 };
+        let t0 = Instant::now();
+        let mut watcher = PedKillWatcher::new();
+
+        let run_step = |watcher: &mut PedKillWatcher,
+                        now: Instant,
+                        target_max: u8,
+                        peds: &[Guid],
+                        player_killed: &[Guid]|
+         -> (Option<PedKillScan>, Vec<Guid>, usize) {
+            let Some(plan) = watcher.plan_scan(now, target_max, true) else {
+                return (None, Vec::new(), 0);
+            };
+            let already_seen: Vec<Guid> = watcher.seen.iter().copied().collect();
+            let mut cursor = watcher.cursor;
+            let mut report_probes = 0usize;
+            let found = execute_ped_kill_scan(
+                plan,
+                peds,
+                &already_seen,
+                &mut cursor,
+                |_| false,
+                |ped| {
+                    let matched = player_killed.contains(&ped);
+                    (PedProbe::InspectedDead, matched)
+                },
+                |ped| {
+                    report_probes += 1;
+                    let report = player_killed.contains(&ped).then_some(ped.low);
+                    (PedProbe::InspectedDead, report)
+                },
+            );
+            let emitted = watcher
+                .commit_scan(plan, now, target_max, cursor, found)
+                .into_iter()
+                .map(|(ped, _)| ped)
+                .collect();
+            (Some(plan), emitted, report_probes)
+        };
+
+        // (a) Before `wanted on` / in a quiet zone / during a race (`target_max == 0`):
+        // 5 peds killed by the player are marked seen in seed-only mode with zero reports.
+        let mut peds: Vec<Guid> = (1..=5).map(g).collect();
+        let mut killed: Vec<Guid> = (1..=5).map(g).collect();
+        let (plan, emitted, report_probes) = run_step(&mut watcher, t0, 0, &peds, &killed);
+        assert_eq!(plan, Some(PedKillScan::SeedPeriodic));
+        assert!(emitted.is_empty());
+        assert_eq!(report_probes, 0, "seed-only scan must not invoke report path");
+        assert_eq!(watcher.seen.len(), 5);
+
+        // Within the 250 ms throttle window, another blocked tick is skipped.
+        let (plan, emitted, _) =
+            run_step(&mut watcher, t0 + Duration::from_millis(50), 0, &peds, &killed);
+        assert_eq!(plan, None);
+        assert!(emitted.is_empty());
+
+        // A 6th ped dies 1 frame before wanted turns on (not yet seen by the periodic scan).
+        peds.push(g(6));
+        killed.push(g(6));
+
+        // Wanted turns on (`0 -> 6`) inside the 250 ms window: immediate SeedAll marks #6
+        // without reporting #1..=#6.
+        let t_on = t0 + Duration::from_millis(100);
+        let (plan, emitted, report_probes) = run_step(&mut watcher, t_on, 6, &peds, &killed);
+        assert_eq!(plan, Some(PedKillScan::SeedAll));
+        assert!(emitted.is_empty());
+        assert_eq!(report_probes, 0);
+        assert_eq!(watcher.seen.len(), 6);
+
+        // Next reporting tick after wanted turns on: none of #1..=#6 replay.
+        let t_rep1 = t_on + PED_KILL_SCAN_EVERY;
+        let (plan, emitted, report_probes) = run_step(&mut watcher, t_rep1, 6, &peds, &killed);
+        assert_eq!(plan, Some(PedKillScan::ReportPeriodic));
+        assert!(emitted.is_empty());
+        assert_eq!(report_probes, 0, "all seeded corpses must be skipped cheaply");
+
+        // (c) Fresh kill #7 made AFTER wanted turned on IS reported normally.
+        peds.push(g(7));
+        killed.push(g(7));
+        let t_rep2 = t_rep1 + PED_KILL_SCAN_EVERY;
+        let (plan, emitted, _) = run_step(&mut watcher, t_rep2, 6, &peds, &killed);
+        assert_eq!(plan, Some(PedKillScan::ReportPeriodic));
+        assert_eq!(emitted, vec![g(7)]);
+
+        // Changing cap between positive values (6 -> 3) stays in reporting mode and reports #8.
+        peds.push(g(8));
+        killed.push(g(8));
+        let t_rep3 = t_rep2 + PED_KILL_SCAN_EVERY;
+        let (plan, emitted, _) = run_step(&mut watcher, t_rep3, 3, &peds, &killed);
+        assert_eq!(plan, Some(PedKillScan::ReportPeriodic));
+        assert_eq!(emitted, vec![g(8)]);
+
+        // Entering a race lock / safe zone (`target_max == 0`) blocks wanted, seeds #9 and #10,
+        // and leaving it (`0 -> 6`) never replays them while reporting fresh kill #11 afterward.
+        watcher.observe_blocked();
+        peds.extend([g(9), g(10)]);
+        killed.extend([g(9), g(10)]);
+        let t_race = t_rep3 + PED_KILL_SCAN_EVERY;
+        let (plan, emitted, _) = run_step(&mut watcher, t_race, 0, &peds, &killed);
+        assert_eq!(plan, Some(PedKillScan::SeedPeriodic));
+        assert!(emitted.is_empty());
+
+        let t_race_end = t_race + Duration::from_millis(20);
+        let (plan, emitted, _) = run_step(&mut watcher, t_race_end, 6, &peds, &killed);
+        assert_eq!(plan, Some(PedKillScan::SeedAll));
+        assert!(emitted.is_empty());
+
+        peds.push(g(11));
+        killed.push(g(11));
+        let t_after = t_race_end + PED_KILL_SCAN_EVERY;
+        let (plan, emitted, _) = run_step(&mut watcher, t_after, 6, &peds, &killed);
+        assert_eq!(plan, Some(PedKillScan::ReportPeriodic));
+        assert_eq!(emitted, vec![g(11)]);
+    }
+
+    #[test]
+    fn ped_kill_transition_seeds_unreached_corpses_in_crowded_pool_and_initial_enable() {
+        let g = |i: u64| Guid { low: i, high: 10 };
+        let t0 = Instant::now();
+
+        // Crowded pool of 300 peds:
+        // - 0..200 are unrelated corpses (killed by other players / traffic) — must NOT fill `seen`.
+        // - 200..290 are living peds.
+        // - 290..295 are 5 corpses killed by the local player while `target_max == 0`, far past
+        //   both PED_KILL_PROBE_MAX (96) and PED_KILL_SCAN_MAX (64).
+        let peds: Vec<Guid> = (0..300).map(g).collect();
+        let mut player_killed: Vec<Guid> = (290..295).map(g).collect();
+
+        let mut watcher = PedKillWatcher::new();
+
+        // One periodic blocked scan stops at PED_KILL_SCAN_MAX (64) dead inspections:
+        // tail corpses 290..295 have NOT been reached yet, and unrelated corpses did not pollute `seen`.
+        let plan = watcher.plan_scan(t0, 0, true).unwrap();
+        assert_eq!(plan, PedKillScan::SeedPeriodic);
+        let already_seen: Vec<Guid> = watcher.seen.iter().copied().collect();
+        let mut cursor = watcher.cursor;
+        let found = execute_ped_kill_scan::<u64>(
+            plan,
+            &peds,
+            &already_seen,
+            &mut cursor,
+            |_| false,
+            |ped| {
+                let probe = if ped.low < 200 || player_killed.contains(&ped) {
+                    PedProbe::InspectedDead
+                } else {
+                    PedProbe::Checked
+                };
+                (probe, player_killed.contains(&ped))
+            },
+            |_| unreachable!("seed pass must not call report probe"),
+        );
+        assert!(watcher.commit_scan(plan, t0, 0, cursor, found).is_empty());
+        assert_eq!(watcher.cursor, PED_KILL_SCAN_MAX);
+        assert!(
+            watcher.seen.is_empty(),
+            "unrelated dead peds must not enter seen and risk evicting player kills"
+        );
+
+        // Transition `0 -> 6`: if the first attempt aborts before `commit_scan` (e.g. coords
+        // unavailable), the next tick STILL schedules `SeedAll` rather than skipping seeding.
+        let t_on = t0 + Duration::from_millis(16);
+        assert_eq!(watcher.plan_scan(t_on, 6, true), Some(PedKillScan::SeedAll));
+        assert_eq!(
+            watcher.plan_scan(t_on + Duration::from_millis(16), 6, true),
+            Some(PedKillScan::SeedAll)
+        );
+
+        // Complete the full-range SeedAll pass: all 5 unreached tail corpses 290..295 are seeded.
+        let already_seen: Vec<Guid> = watcher.seen.iter().copied().collect();
+        let mut cursor = watcher.cursor;
+        let found = execute_ped_kill_scan::<u64>(
+            PedKillScan::SeedAll,
+            &peds,
+            &already_seen,
+            &mut cursor,
+            |_| false,
+            |ped| (PedProbe::InspectedDead, player_killed.contains(&ped)),
+            |_| unreachable!("SeedAll must not call report probe"),
+        );
+        let t_seeded = t_on + Duration::from_millis(16);
+        assert!(
+            watcher
+                .commit_scan(PedKillScan::SeedAll, t_seeded, 6, cursor, found)
+                .is_empty()
+        );
+        assert_eq!(watcher.seen.len(), 5);
+        for id in 290..295 {
+            assert!(watcher.seen.contains(&g(id)), "tail corpse #{id} must be seeded");
+        }
+
+        // Sweep the entire 300-ped pool across normal reporting ticks: zero replays of 290..295.
+        let mut now = t_seeded;
+        for _ in 0..6 {
+            now += PED_KILL_SCAN_EVERY;
+            let plan = watcher.plan_scan(now, 6, true).unwrap();
+            assert_eq!(plan, PedKillScan::ReportPeriodic);
+            let already_seen: Vec<Guid> = watcher.seen.iter().copied().collect();
+            let mut cursor = watcher.cursor;
+            let found = execute_ped_kill_scan(
+                plan,
+                &peds,
+                &already_seen,
+                &mut cursor,
+                |_| false,
+                |_| unreachable!("report pass must not call seed probe"),
+                |ped| {
+                    let probe = if ped.low < 200 || player_killed.contains(&ped) {
+                        PedProbe::InspectedDead
+                    } else {
+                        PedProbe::Checked
+                    };
+                    (probe, player_killed.contains(&ped).then_some(ped.low))
+                },
+            );
+            assert!(watcher.commit_scan(plan, now, 6, cursor, found).is_empty());
+        }
+
+        // Fresh kill at #299 AFTER wanted turned on IS reported once as the cursor wraps to it.
+        player_killed.push(g(299));
+        let mut reported = Vec::new();
+        for _ in 0..6 {
+            now += PED_KILL_SCAN_EVERY;
+            let plan = watcher.plan_scan(now, 6, true).unwrap();
+            let already_seen: Vec<Guid> = watcher.seen.iter().copied().collect();
+            let mut cursor = watcher.cursor;
+            let found = execute_ped_kill_scan(
+                plan,
+                &peds,
+                &already_seen,
+                &mut cursor,
+                |_| false,
+                |_| unreachable!(),
+                |ped| {
+                    let probe = if ped.low < 200 || player_killed.contains(&ped) {
+                        PedProbe::InspectedDead
+                    } else {
+                        PedProbe::Checked
+                    };
+                    (probe, player_killed.contains(&ped).then_some(ped.low))
+                },
+            );
+            reported.extend(
+                watcher
+                    .commit_scan(plan, now, 6, cursor, found)
+                    .into_iter()
+                    .map(|(ped, _)| ped),
+            );
+        }
+        assert_eq!(reported, vec![g(299)]);
+
+        // Initial `None -> >0` transition (first tick on a server with wanted already on) also
+        // runs SeedAll first so pre-existing corpses are never reported.
+        let mut fresh = PedKillWatcher::new();
+        assert_eq!(fresh.plan_scan(t0, 6, true), Some(PedKillScan::SeedAll));
+        let mut fresh_cursor = 0usize;
+        let found = execute_ped_kill_scan::<u64>(
+            PedKillScan::SeedAll,
+            &[g(1), g(2)],
+            &[],
+            &mut fresh_cursor,
+            |_| false,
+            |ped| (PedProbe::InspectedDead, ped == g(1)),
+            |_| unreachable!(),
+        );
+        assert!(
+            fresh
+                .commit_scan(PedKillScan::SeedAll, t0, 6, 0, found)
+                .is_empty()
+        );
+        assert!(fresh.seen.contains(&g(1)));
+        assert_eq!(
+            fresh.plan_scan(t0 + PED_KILL_SCAN_EVERY, 6, true),
+            Some(PedKillScan::ReportPeriodic)
+        );
     }
 }
