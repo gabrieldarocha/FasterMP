@@ -258,6 +258,178 @@ fn hold_population(m: &Mod, next: Caps, force: bool) {
     }
 }
 
+/// The game's own street police (`SET_CREATE_RANDOM_COPS`), as last set by us:
+/// `None` while the game's own choice stands. Only a change is sent, and while
+/// they are off it is said again every second, in case a game script turned
+/// them back on.
+static COPS: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+const COPS_AGAIN: Duration = Duration::from_secs(1);
+
+/// Whether the game may make police: only a free roam server that said
+/// `cops = false` stops it.
+fn street_cops(world: Option<larp_net::World>) -> bool {
+    world.is_none_or(|w| w.cops != Some(false))
+}
+
+fn cops_due(held: Option<(bool, Instant)>, on: bool, now: Instant) -> bool {
+    match held {
+        None => !on,
+        Some((sent, at)) => sent != on || (!on && now.saturating_duration_since(at) >= COPS_AGAIN),
+    }
+}
+
+fn hold_cops(m: &Mod, on: bool) {
+    let mut held = COPS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !cops_due(*held, on, now) { return; }
+    // A failed call leaves the record as it was: the next tick tries again.
+    if m.call(n::SET_CREATE_RANDOM_COPS, &Args::new().bool(on)).is_some() {
+        *held = (!on).then_some((false, now));
+    }
+}
+
+/// The game's police: the `COP` relationship group, as GTA V numbered it
+/// (joaat "COP"). Read live on 1.0.2.1 with `copprobe` inside a police
+/// station: the officers there, and nobody else, were in it.
+const COP_GROUP: u32 = 0xA49E_591C;
+const COP_SWEEP_EVERY: Duration = Duration::from_millis(400);
+/// At most this many people and cars together go a sweep (a car with two
+/// officers is three): the retirement queue takes them a few at a time
+/// (puppets::retire_car).
+const COP_SWEEP_MOST: usize = 6;
+static COP_SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long the last sweep took, and the longest since the game started: for
+/// `copprobe`, to check the cost in a busy place.
+static COP_SWEEP_TIME: Mutex<(Duration, Duration)> = Mutex::new((Duration::ZERO, Duration::ZERO));
+
+fn is_cop_group(group: u64) -> bool {
+    group as u32 == COP_GROUP
+}
+
+/// Why the sweep leaves this police officer, or `None` when it takes them: for
+/// `copprobe`.
+fn cop_kept_because(g: Guid, player: Guid) -> Option<&'static str> {
+    if g == player || crate::skin::is_own(g) { return Some("you"); }
+    if puppets::player_of(g).is_some() { return Some("a player"); }
+    if puppets::retired(g) { return Some("going already"); }
+    if puppets::is_puppet(g) { return Some("another player's game runs them: it takes them"); }
+    None
+}
+
+/// The sweep takes every police officer there is in this game but players and
+/// the copies of people another player's game runs (that game takes those, or
+/// they would come straight back). The game's own scripts make some of its
+/// police too (population type 8, mission entities: a patrol car on
+/// 2026-12-17); a resource that places one sees it go.
+fn sweepable_cop(m: &Mod, g: Guid, player: Guid) -> bool {
+    cop_kept_because(g, player).is_none()
+        && m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]))
+}
+
+/// A car may go with its police only when it is nobody's (`car_free`), every
+/// seat was read, and everyone in it is police the sweep takes. `seats` is
+/// `None` when the number of seats or any seat could not be read; in it, a seat
+/// is `None` when confirmed empty and `Some(cop)` for whoever sits there.
+fn car_goes(car_free: bool, seats: Option<&[Option<bool>]>) -> bool {
+    car_free && seats.is_some_and(|s| s.iter().any(|o| o.is_some()) && s.iter().all(|o| o.is_none_or(|cop| cop)))
+}
+
+/// What a car's police cost the sweep's budget: each of them, and the car.
+fn car_cost(seats: &[Option<bool>]) -> usize {
+    seats.iter().flatten().count() + 1
+}
+
+#[test]
+fn only_the_police_and_cars_holding_only_police_go() {
+    assert!(is_cop_group(0xA49E_591C));
+    assert!(is_cop_group(0xFFFF_FFFF_A49E_591C), "the slot may come sign-extended");
+    assert!(!is_cop_group(0x7669_4550));
+    assert!(!is_cop_group(0xFFFF_FFFF_BAB1_EA96));
+    assert!(car_goes(true, Some(&[Some(true), None, Some(true)])));
+    assert!(!car_goes(true, Some(&[Some(true), Some(false)])), "someone else rides along");
+    assert!(!car_goes(false, Some(&[Some(true)])), "the player's, or anything ours");
+    assert!(!car_goes(true, None), "a seat, or the number of seats, could not be read");
+    assert!(!car_goes(true, Some(&[None, None])), "nobody read in it at all");
+    assert_eq!(car_cost(&[Some(true), None, Some(true)]), 3);
+}
+
+/// Who sits in each seat of `car`, the driver's first, or `None` when the
+/// number of seats or any seat can't be read (`world::seat_occupant`, which
+/// tells an unread seat from an empty one).
+fn seats_of(m: &Mod, car: Guid) -> Option<Vec<Option<Guid>>> {
+    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))?.int();
+    if !(0..=15).contains(&seats) { return None; }
+    (-1..seats).map(|seat| world::seat_occupant(m, car, seat)).collect()
+}
+
+/// With `cops = false`: the game's police near this game, and the cars only
+/// they sit in, are retired as the shared crowd's are. Spawning is switched
+/// off too ([`hold_cops`]), but the game still sends some (2026-12-17: one
+/// patrol car within minutes): this takes those, however they came.
+fn sweep_cops(m: &Mod, player: Guid) {
+    {
+        let mut last = COP_SWEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|t| now.saturating_duration_since(t) < COP_SWEEP_EVERY) { return; }
+        *last = Some(now);
+    }
+    let began = Instant::now();
+    crate::timed(m, "npcs/cops", || sweep_cops_now(m, player));
+    let took = began.elapsed();
+    let mut t = COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    *t = (took, t.1.max(took));
+}
+
+fn sweep_cops_now(m: &Mod, player: Guid) {
+    let Some(all) = crate::pool::peds() else { return };
+    let mine = world::vehicle_of(m, player);
+    let here = game::coords(m, player);
+    let far = |g: Guid| match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => -1.0 };
+    // People and cars taken this sweep: a car's police count each.
+    let mut gone = 0;
+    for g in all {
+        if gone >= COP_SWEEP_MOST { break; }
+        if !world::exists(m, g) || !sweepable_cop(m, g, player) { continue; }
+        let Some(car) = world::vehicle_of(m, g) else {
+            m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
+            delete_ambient(m, g);
+            gone += 1;
+            continue;
+        };
+        // The car goes too only when it is nobody's, every seat was read, and
+        // everyone read in it is police. Otherwise only this officer does.
+        let free = mine != Some(car)
+            && !puppets::is_puppet(car)
+            && !puppets::retired(car)
+            && !crate::objects::is_object(car)
+            && !crate::is_ours(car)
+            && !crate::parked::protected_car(car);
+        let seated = seats_of(m, car);
+        let cops: Option<Vec<Option<bool>>> = seated.as_ref()
+            .map(|s| s.iter().map(|o| o.map(|p| sweepable_cop(m, p, player))).collect());
+        if car_goes(free, cops.as_deref()) {
+            let (Some(seated), Some(cops)) = (seated, cops) else { continue };
+            let cost = car_cost(&cops);
+            if gone + cost > COP_SWEEP_MOST && gone > 0 {
+                continue; // the next sweep, with its whole budget
+            }
+            if cost <= COP_SWEEP_MOST {
+                m.log(&format!("cops: took a police car and {} in it {:.0} m away", cost - 1, far(car)));
+                // Exactly those read above: nobody is looked for again.
+                for p in seated.into_iter().flatten() {
+                    delete_ambient(m, p);
+                }
+                delete_car(m, car);
+                gone += cost;
+                continue;
+            }
+        }
+        m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
+        delete_ambient(m, g);
+        gone += 1;
+    }
+}
+
 /// The player belongs in `PLAYER`. A body a script gives the player (a new
 /// character's model, `skin.set`) can start in the group scripts' people start
 /// in, which the player and the street like (world::REL_GROUP_FRIEND): then
@@ -302,15 +474,33 @@ fn keep_player_group(m: &Mod, player: Guid) {
 /// Disconnect and unload get one immediate attempt, even during backoff.
 pub fn release_population(m: &Mod) {
     hold_population(m, STOCK, true);
+    hold_cops(m, true);
 }
 
 pub fn stock_tick(m: &Mod) {
     hold_population(m, STOCK, false);
+    hold_cops(m, true);
 }
 
 pub fn retry_restore(m: &Mod) {
-    let pending = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.failed.is_some());
+    let pending = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.failed.is_some())
+        || COPS.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if pending { stock_tick(m); }
+}
+
+#[test]
+fn street_cops_stop_only_when_the_server_says_so() {
+    let with = |cops| larp_net::World { cops, ..Default::default() };
+    assert!(street_cops(None));
+    assert!(street_cops(Some(with(None))), "an older server leaves them");
+    assert!(street_cops(Some(with(Some(true)))));
+    assert!(!street_cops(Some(with(Some(false)))));
+    let t = Instant::now();
+    assert!(!cops_due(None, true, t), "the game's own choice is left alone");
+    assert!(cops_due(None, false, t));
+    assert!(!cops_due(Some((false, t)), false, t));
+    assert!(cops_due(Some((false, t)), false, t + COPS_AGAIN), "said again while off");
+    assert!(cops_due(Some((false, t)), true, t), "given back");
 }
 
 #[test]
@@ -409,6 +599,69 @@ pub fn riders(m: &Mod) -> String {
         said.push(format!("{far:.0}m {} {:.0}m/s", if world::ped_in_seat(m, car, -1) == Some(g) { "driver" } else { "rider" }, world::speed(m, car)));
     }
     format!("{} peds, {} in vehicles: {}", all.len(), said.len(), said.join(", "))
+}
+
+/// `mod sixm copprobe [metres]`: the people near, nearest first, with what could
+/// tell the game's police apart from everyone else (their model, relationship
+/// group and population type, and what they drive), then how many of each
+/// group. Reads only; nothing is changed.
+pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
+    const SHOWN: usize = 20;
+    let range = match range {
+        None => 80.0,
+        Some(t) => t.parse::<f32>().ok().filter(|v| (1.0..=300.0).contains(v)).ok_or("copprobe [metres, 1-300]")?,
+    };
+    let player = game::player_ped(m).ok_or("no player")?;
+    let here = game::coords(m, player).ok_or("no player")?;
+    let all = crate::pool::peds().ok_or("this build's ped list is not known")?;
+    let mut near: Vec<(f32, Guid)> = all.into_iter()
+        .filter(|&g| g != player)
+        .filter_map(|g| game::coords(m, g).map(|at| (at.distance(here), g)))
+        .filter(|(d, _)| *d <= range)
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // How the player stands with each of them (GET_RELATIONSHIP_BETWEEN_PEDS:
+    // a group the player likes, 2, can't be locked on to or hit; see
+    // world::make_fightable).
+    let mut groups: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut lines = Vec::new();
+    for (i, &(d, g)) in near.iter().enumerate() {
+        let group = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).map_or("?".to_owned(), |r| format!("{:x}", r.0[0]));
+        let rel = m.call(n::GET_RELATIONSHIP_BETWEEN_PEDS, &Args::new().guid(player).guid(g)).map_or("?".to_owned(), |r| r.int().to_string());
+        groups.entry(group.clone()).or_insert((0, rel.clone())).0 += 1;
+        if i >= SHOWN {
+            continue;
+        }
+        let model = world::model_of(m, g).map_or("?".to_owned(), |v| format!("{v:016x}"));
+        let pop = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map_or("?".to_owned(), |r| r.int().to_string());
+        let who = if puppets::is_puppet(g) { " player" } else { "" };
+        let car = world::vehicle_of(m, g).map_or(String::new(), |v| format!(
+            " {} car {}",
+            if world::ped_in_seat(m, v, -1) == Some(g) { "drives" } else { "rides" },
+            world::model_of(m, v).map_or("?".to_owned(), |c| format!("{c:016x}")),
+        ));
+        let cop = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]));
+        let mission = if is(m, n::IS_ENTITY_A_MISSION_ENTITY, g) { " mission" } else { "" };
+        let swept = if !cop { String::new() } else {
+            match cop_kept_because(g, player) {
+                Some(why) => format!(" POLICE kept: {why}"),
+                None => " POLICE going".to_owned(),
+            }
+        };
+        lines.push(format!("{d:.0}m model {model} group {group} rel {rel} pop {pop}{mission}{who}{car}{swept}"));
+    }
+    let tally: Vec<String> = groups.iter().map(|(g, (n, rel))| format!("{g} x{n} rel {rel}")).collect();
+    let mine = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(player)).map_or("?".to_owned(), |r| format!("{:x}", r.uint()));
+    let (last, worst) = *COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let head = format!("you are in group {mine}; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
+        last.as_secs_f64() * 1000.0, worst.as_secs_f64() * 1000.0,
+        near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
+    m.log(&format!("copprobe: {head}"));
+    for l in &lines {
+        m.log(&format!("copprobe: {l}"));
+    }
+    lines.insert(0, head);
+    Ok(lines.join("\n"))
 }
 
 fn is(m: &Mod, native: u64, g: Guid) -> bool {
@@ -689,12 +942,16 @@ fn moving_scan_keeps_the_original_boundary() {
 /// Every tick while connected.
 pub fn tick(m: &Mod, client: &Client, view: &View) {
     if !crate::story::free(m) { return; }
+    hold_cops(m, street_cops(view.world_now()));
     let Some(me) = view.id else { return };
     if !world::screen_faded_in(m) {
         return;
     }
     let Some(player) = game::player_ped(m) else { return };
     let Some(here) = game::coords(m, player) else { return };
+    if !street_cops(view.world_now()) {
+        sweep_cops(m, player);
+    }
     keep_player_group(m, player);
     crate::parked::note_used(m, player);
     take_ghosts(m, player, here);

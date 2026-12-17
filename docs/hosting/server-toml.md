@@ -4,7 +4,7 @@
 
 Edit the file in the working folder, then restart. A matching command-line flag wins.
 Use `--config other.toml` to select a different file; it must exist. Unknown keys
-stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]`, `[admin_tag]`, `[convars]` and `[convars_players]`.
+stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]`, `[admin_tag]`, `[convars]`, `[convars_players]` and `[discord]`.
 
 Defaults below mean **key omitted**. The [template](../../apps/sixm-server/server.toml)
 written by `sixm-server init` makes three important choices: home, **32** players
@@ -35,6 +35,7 @@ without a file asks for visibility and name, then writes the setup.
 | `empty_world` | boolean | false | Free Roam for a custom gamemode. Skips installing default resources and hides built-in map icons for clients that support it. `[empty_world_parts]` turns single parts off. See [Empty world](#empty-world-for-custom-gamemodes). | `true` |
 | `empty_world_parts` | table | every part on | With `empty_world`: each part (`hide_cash`, `hide_map_icons`, `hide_map_tabs`, `hide_story_feeds`, `block_weapon_wheel`, `block_phone`, `block_shops`, `unlimited_stamina`, `disable_focus`, `unlock_doors`) is on unless set to `false`. See [Turning parts off](#turning-parts-off). | `{ block_weapon_wheel = false }` |
 | `nameplates` | boolean | true | true/false: other players' names, with their health and armour bars, over their heads (`--no-nameplates`). With `false` no game that knows the setting draws them, admins' too; an older game still shows them. Tags in chat lines and a resource's own labels stay. A player's own setting in Settings still hides them where the server shows them. Cosmetic only, not a privacy setting: names still reach every game (player list, chat), and positions too. | `false` |
+| `cops` | boolean | true | true/false: the game's own police cars and officers on the streets in free roam (`--no-cops`). With `false` every game that knows the setting stops the game making them, and takes away the game's police near it, with any car only they sit in (the `COP` group, the game's scripts' police and any a resource places included; players are never touched, and people shared from another player's game are left to that game). An older game keeps them. For servers whose police are players. Wanted levels are separate (`wanted`). | `false` |
 | `wanted` | boolean | true | true/false: free roam wanted levels and police (`--no-wanted` turns them off). Players in one shared car share their stars. Never during races. With `false`, or with games and servers from before wanted levels, the police never come. | `false` |
 | `compact_voice` | boolean | true | true/false: send games that decode Opus and agree to it only the Opus part of each voice frame, about a quarter of the voice bytes (`--no-compact-voice` turns it off). With `false`, or with games and servers from before it, wideband games get each frame whole (8 kHz and Opus), as before. Games without Opus get the 8 kHz part either way. | `false` |
 | `traffic` | number | 0.6 | Free roam traffic cap, 0 to 1 (`--traffic`). | `0.5` |
@@ -274,6 +275,22 @@ with `console_access(id)` on the server and `console_access()` on the client.
 | `console.moves` | string | `"all"` | FasterMP's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
 | `console.code` | string | `"all"` | `eval`, `execute`, `nui press`. | `"off"` |
 | `console.tests` | string | `"all"` | `loopback`, `fakelook`, `marker`, `notice`. | `"admin"` |
+
+## Discord
+
+The optional `[discord]` table. Without it, a player's Discord shows SixM and
+never your server. With your own Discord application, your client scripts can
+show your server's name and their own words on the profiles of players here
+([`discord.presence`](../modding/reference.md#client)). Make the application in
+Discord's developer portal; its name is what profiles show, and its Rich
+Presence art assets are the images scripts can name. Only players who turned
+on **Let servers show their own status on Discord** (off by default) show it;
+the others show SixM's words, or nothing if they turned Discord off. Older
+games ignore it.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `discord.app` | string | unset | Your Discord application ID (digits). Anything else stops startup. | `"1374503052933075015"` |
 
 ## A welcome message and your own blocked names
 

@@ -219,6 +219,7 @@ Stop moderation to disable these commands and other moderation tools.
 | `weather` | none; `cycle`; or optional `instant` followed by a name, `0x` hash or `none` | Report the weather cycle, resume it, or stop it and request a fixed type or local weather. A normal change may wait for the current blend. Use `weather instant rain` for an immediate change. |
 | `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. Off: in free roam the games also share none of their own. |
 | `nameplates` | `on` or `off` | Show or hide other players' names, health and armour over their heads in every game that knows the setting, until restart. `world` shows it. |
+| `cops` | `on` or `off` | Let the game make its own street police in free roam, or not, in every game that knows the setting, until restart. `world` shows it. |
 | `traffic` | `0` to `1` | Change the free roam traffic cap until restart, e.g. `traffic 0.5`. Existing cars stay until the game removes them. |
 | `people` | `0` to `1` | Change the free roam pedestrian cap until restart. `world` shows both settings. `ambient off` overrides both. |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |
@@ -295,7 +296,8 @@ is, and without the five-second wait.
 
 An admin types `/god` in chat to switch god mode on or off for their own
 character, or `/god on` and `/god off`. While it is on, their character can't
-be hurt, by the world or by other players. Chat says whether it is on once
+be hurt, by the world or by other players. Switching it on also heals them to
+full health, once (not if they are dead: that needs a revive). Chat says whether it is on once
 their game confirms it. Only admins can use it: the server checks, not the
 game. Admins also bypass server-side god mode anticheat. It goes off when the admin leaves, when they are no longer an admin
 (within a second of `admin remove`) and when the `god` resource stops. Stop

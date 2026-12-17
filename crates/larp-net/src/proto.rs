@@ -221,6 +221,9 @@ pub struct World {
     /// Other players' names, health and armour over their heads: `Some(false)` hides them in every game that reads this (older games still show them). `None` leaves each player's own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nameplates: Option<bool>,
+    /// The game's own police on the streets in free roam: `Some(false)` asks every game that reads this to make no new ones (older games still do). `None` leaves each game's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cops: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool { !value }
@@ -265,7 +268,7 @@ impl World {
 
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None }
+        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None, cops: None }
     }
 }
 
@@ -780,7 +783,6 @@ impl NetObject {
     }
 }
 
-
 /// Optional appearance keys keyed to a full model ID; never an engine memory image.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookVariants {
@@ -810,6 +812,18 @@ impl LookVariants {
         Some(self)
     }
 }
+
+/// Both participants play their own half through normal pose sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Gesture { Kiss, HoldHands }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GestureAction { Invite(Gesture), Accept, Stop, Ready }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GestureNotice { Offered(Gesture), Started(Gesture), Ended, Prepare(Gesture) }
+
+pub const GESTURE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Hand cosmetics only. Headwear and radio keep their own paths.
 /// Bounds are wire limits, not evidence of a valid object or rig.
@@ -853,6 +867,7 @@ pub struct ThingMotion { pub id:u64, pub rev:u64, pub seq:u32, pub pos:[f32;3] }
 pub enum ClientMsg {
     /// SHARED_WANTED only. Our own stars in the shared vehicle we occupy.
     Wanted { object: u32, level: u8 },
+    Gesture { other: u32, token: u64, action: GestureAction },
     Things { action: ThingAction },
     /// First thing sent: who this is (name, public key hex) and the version.
     Hello {
@@ -955,6 +970,7 @@ pub enum ServerMsg {
     PatrolParked { officer: u32, car: u32 },
     /// SHARED_WANTED only. A higher level from another confirmed occupant.
     Wanted { object: u32, from: u32, level: u8 },
+    Gesture { from: u32, token: u64, notice: GestureNotice },
     Thing { item: SmallThing },
     ThingGone { id: u64, rev: u64 },
     ModPage { page: crate::world::Page },
@@ -991,6 +1007,11 @@ pub enum ServerMsg {
         /// ([`crate::same_build`]). A game stays on it while it plays here.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         same_build: Option<u32>,
+        /// The server's own Discord application (`[discord] app` in its
+        /// server.toml): its scripts may then set what the player's Discord
+        /// shows ([`crate::client::View::discord`]). None: the stock words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discord: Option<u64>,
     },
     StreetDenied { request:u32 },
     Refused { reason: String },
@@ -1498,6 +1519,17 @@ const VOICE: u8 = 5;
 /// under its own tag, client to server only. The server relays it as tag 5.
 /// A server that does not know the tag drops it.
 const VOICE_RADIO: u8 = 8;
+/// A voice frame sent while the player holds their second Radio key: tag 5's
+/// layout under its own tag, as [`VOICE_RADIO`] is. Client to server only, and
+/// only where both sides offered [`crate::world::RADIO2_VOICE`]; the server
+/// relays it as tag 5. A server that does not know the tag drops it.
+const VOICE_RADIO2: u8 = 10;
+/// Which Radio key a voice frame was sent with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceKey {
+    Radio,
+    Radio2,
+}
 pub const MAX_VOICE: usize = 400;
 pub const LEGACY_VOICE_LEN: usize = 161;
 pub const LEGACY_VOICE_MARKER: u8 = 0x61;
@@ -1534,12 +1566,22 @@ pub fn encode_voice_radio(from: u32, seq: u32, frame: &[u8]) -> Vec<u8> {
     b
 }
 
-/// `(radio, seq, frame)` of a voice datagram a client sent: `radio` if it was
-/// sent with the Radio key held. What [`decode_voice`] reads is never radio.
-pub fn decode_voice_marked(b: &[u8]) -> Option<(bool, u32, &[u8])> {
-    let radio = *b.first()? == VOICE_RADIO;
-    voice_tagged(b, if radio { VOICE_RADIO } else { VOICE })
-        .map(|(_, seq, frame)| (radio, seq, frame))
+/// A frame of voice sent while the second Radio key is held (see [`VOICE_RADIO2`]).
+pub fn encode_voice_radio2(from: u32, seq: u32, frame: &[u8]) -> Vec<u8> {
+    let mut b = encode_voice(from, seq, frame);
+    b[0] = VOICE_RADIO2;
+    b
+}
+
+/// `(key, seq, frame)` of a voice datagram a client sent: `key` is the Radio key
+/// it was sent with, none for a plain frame. What [`decode_voice`] reads is never radio.
+pub fn decode_voice_marked(b: &[u8]) -> Option<(Option<VoiceKey>, u32, &[u8])> {
+    let (key, tag) = match *b.first()? {
+        VOICE_RADIO => (Some(VoiceKey::Radio), VOICE_RADIO),
+        VOICE_RADIO2 => (Some(VoiceKey::Radio2), VOICE_RADIO2),
+        _ => (None, VOICE),
+    };
+    voice_tagged(b, tag).map(|(_, seq, frame)| (key, seq, frame))
 }
 
 /// `(from, seq, frame)` of a voice datagram.
@@ -2027,8 +2069,11 @@ mod tests {
         // The same layout under another tag.
         assert_eq!(plain[1..], radio[1..]);
         assert_ne!(plain[0], radio[0]);
-        assert_eq!(decode_voice_marked(&plain), Some((false, 9, &frame[..])));
-        assert_eq!(decode_voice_marked(&radio), Some((true, 9, &frame[..])));
+        assert_eq!(decode_voice_marked(&plain), Some((None, 9, &frame[..])));
+        assert_eq!(
+            decode_voice_marked(&radio),
+            Some((Some(VoiceKey::Radio), 9, &frame[..]))
+        );
         // What the server relays, and what a listener reads, is tag 5 whatever was sent: never the radio tag.
         assert_eq!(decode_voice(&plain), Some((0, 9, &frame[..])));
         assert!(decode_voice(&radio).is_none());
@@ -2042,6 +2087,39 @@ mod tests {
         assert!(decode_voice_marked(&encode_voice_radio(0, 1, &[0; MAX_VOICE + 1])).is_none());
         assert!(decode_voice_marked(&encode_voice_radio(0, 1, &[0; MAX_VOICE])).is_some());
         assert!(decode_voice_marked(&[]).is_none());
+    }
+
+    #[test]
+    fn a_voice_frame_sent_with_the_second_radio_key_has_a_tag_of_its_own() {
+        let frame = [0x61, 128, 7];
+        let (radio, radio2) = (
+            encode_voice_radio(0, 9, &frame),
+            encode_voice_radio2(0, 9, &frame),
+        );
+        // Tag 5's layout under a tag that is neither the plain one nor the first key's.
+        assert_eq!(radio[1..], radio2[1..]);
+        assert!(radio2[0] != radio[0] && radio2[0] != encode_voice(0, 9, &frame)[0]);
+        assert_eq!(
+            decode_voice_marked(&radio2),
+            Some((Some(VoiceKey::Radio2), 9, &frame[..]))
+        );
+        // The first key's frame is still read as the first key's.
+        assert_eq!(
+            decode_voice_marked(&radio),
+            Some((Some(VoiceKey::Radio), 9, &frame[..]))
+        );
+        // What a listener reads is tag 5 whatever was sent: never this tag.
+        assert!(decode_voice(&radio2).is_none());
+        // A server from before the tag drops it: no datagram decoder it has reads it.
+        assert!(Datagram::decode(&radio2).is_none());
+        assert!(decode_pose(&radio2).is_none());
+        assert!(decode_object_pose(&radio2).is_none());
+        assert!(decode_radio(&radio2).is_none());
+        assert!(decode_station_audio(&radio2).is_none());
+        // Bounded as a plain frame is, and truncation is rejected.
+        assert!(decode_voice_marked(&radio2[..8]).is_none());
+        assert!(decode_voice_marked(&encode_voice_radio2(0, 1, &[0; MAX_VOICE + 1])).is_none());
+        assert!(decode_voice_marked(&encode_voice_radio2(0, 1, &[0; MAX_VOICE])).is_some());
     }
 
     #[test]
@@ -2916,7 +2994,7 @@ mod vehicle_paint_tests {
             objects: vec![o.clone()],
             resources: Vec::new(),
             street_session: None,
-            vehicle_looks: Some(true), mod_v1: Some(1), things: None, same_build: None,
+            vehicle_looks: Some(true), mod_v1: Some(1), things: None, same_build: None, discord: None,
         };
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -2946,6 +3024,7 @@ mod vehicle_paint_tests {
             mod_v1: None,
             things: None,
             same_build,
+            discord: None,
         };
         let plain = serde_json::to_string(&welcome(None)).unwrap();
         assert!(!plain.contains("same_build"), "{plain}");
@@ -3153,6 +3232,22 @@ mod weather_compat {
         let welcome = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true,"nameplates":false},"objects":[]}"#;
         let ServerMsg::Welcome { world, .. } = serde_json::from_str(welcome).unwrap() else { panic!("not a welcome") };
         assert_eq!(world.nameplates, Some(false));
+    }
+
+    #[test]
+    fn street_police_are_one_optional_field_both_ways() {
+        let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":true}"#;
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.cops, None, "an older server says nothing");
+        assert!(serde_json::to_value(w).unwrap().get("cops").is_none(), "nothing new is sent unless set");
+        w.cops = Some(false);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["cops"], false);
+        assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        #[derive(Deserialize)]
+        struct Legacy { hour: u8, ambient: bool }
+        let l: Legacy = serde_json::from_value(v).unwrap();
+        assert_eq!((l.hour, l.ambient), (9, true), "an older game skips it");
     }
 }
 

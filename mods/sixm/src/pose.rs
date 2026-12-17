@@ -32,6 +32,9 @@ use larp_net::{Client, View};
 
 use crate::{pool, puppets};
 
+#[path = "gesture_pose.rs"]
+pub(crate) mod gesture_pose;
+
 pub(crate) mod playback;
 const MAGIC: [u8; 4] = *b"SXR2";
 const MAX_SHARED: usize = 4095;
@@ -531,6 +534,8 @@ extern "system" fn hooked(skeleton: usize, b: usize, c: usize, d: usize) -> usiz
         unsafe { write(skeleton, b, c, &target) };
         APPLIED.fetch_add(1, Ordering::Relaxed);
     }
+    // SAFETY: same live skeleton and frame as write above.
+    unsafe { gesture_pose::apply(skeleton, b, c, true) };
     compose(skeleton, b, c, d)
 }
 
@@ -601,13 +606,20 @@ extern "system" fn drivers(job: usize) -> usize {
     let Some((skeleton, frame, map)) = parts.filter(|p| p.0 != 0) else { return run(job) };
     if let Some(target) = target_of(skeleton) {
         // SAFETY: the job's own data.
-        unsafe { write(skeleton, frame, map, &target) };
+        unsafe {
+            write(skeleton, frame, map, &target);
+            gesture_pose::apply(skeleton, frame, map, false);
+        }
         DRIVEN.fetch_add(1, Ordering::Relaxed);
         return learned(skeleton, frame, map, &target.bones, || run(job));
     }
     let learning = LEARNING.read().ok().and_then(|l| l.as_ref()?.get(&skeleton).cloned());
     match learning {
-        Some(bones) => learned(skeleton, frame, map, &bones, || run(job)),
+        Some(bones) => {
+            // SAFETY: this is the same live driver job passed to learned.
+            unsafe { gesture_pose::apply(skeleton, frame, map, false) };
+            learned(skeleton, frame, map, &bones, || run(job))
+        }
         None => run(job),
     }
 }
@@ -643,6 +655,7 @@ fn learned(skeleton: usize, frame: usize, map: usize, bones: &Bones, run: impl F
 /// Before the mod unloads: the title's entries as they were, and time for
 /// the threads in ours to leave.
 pub fn unhook() {
+    gesture_pose::clear();
     if let Ok(mut s) = SENDS.lock() { s.clear(); }
     if let Ok(mut t) = TARGETS.write() {
         *t = None;

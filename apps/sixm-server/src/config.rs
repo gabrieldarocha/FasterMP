@@ -208,6 +208,7 @@ pub struct Config {
     ambient: Option<bool>,
     empty_world: Option<bool>,
     nameplates: Option<bool>,
+    cops: Option<bool>,
     empty_world_parts: Option<EmptyWorldParts>,
     wanted: Option<bool>,
     idle_heartbeat: Option<bool>,
@@ -240,6 +241,17 @@ pub struct Config {
     /// "admin" or "off"; all by default).
     #[serde(default)]
     console: larp_net::proto::ConsoleAccess,
+    /// `[discord]`: the server's own Discord application, if any.
+    #[serde(default)]
+    discord: DiscordConfig,
+}
+
+/// `[discord]`: `app`, the server's Discord application ID, lets its client
+/// scripts set what players' Discord shows (`discord.presence`).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DiscordConfig {
+    app: Option<String>,
 }
 
 /// `[admin_tag]`: what admins show before their name in chat.
@@ -432,6 +444,19 @@ impl Config {
         self.console
     }
 
+    /// `[discord] app` checked: a Discord application ID (digits) or none.
+    pub fn discord(&self) -> Result<Option<u64>, String> {
+        let Some(app) = self.discord.app.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        match app.parse::<u64>() {
+            Ok(id) if id != 0 && app.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(id)),
+            _ => Err(format!(
+                "[discord] app: the application ID from Discord's developer portal (digits), not \"{app}\""
+            )),
+        }
+    }
+
     /// `[admin_tag]` checked: a colour it can't read or a word that is
     /// empty, too long or has control characters stops the start.
     pub fn admin_tag(&self) -> Result<AdminTag, String> {
@@ -613,6 +638,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("no_nameplates")
     {
         args.no_nameplates = !v;
+    }
+    if let Some(v) = c.cops
+        && !flag("no_cops")
+    {
+        args.no_cops = !v;
     }
     if let Some(w) = c.wanted
         && !flag("no_wanted")
@@ -913,6 +943,25 @@ mod tests {
     }
 
     #[test]
+    fn a_discord_app_is_digits_or_stops_the_start() {
+        let read = |t: &str| toml::from_str::<Config>(t).unwrap().discord();
+        assert_eq!(read(""), Ok(None));
+        let app = "[discord]\napp = \" 1374503052933075015 \"\n";
+        assert_eq!(read(app), Ok(Some(1374503052933075015)));
+        for bad in [
+            "\"\"",
+            "\"0\"",
+            "\"+12\"",
+            "\"12a\"",
+            "\"99999999999999999999\"",
+        ] {
+            let said = read(&format!("[discord]\napp = {bad}\n")).unwrap_err();
+            assert!(said.contains("[discord] app"), "{bad}");
+        }
+        assert!(toml::from_str::<Config>("[discord]\nname = \"x\"\n").is_err());
+    }
+
+    #[test]
     fn the_admin_tag_defaults_to_a_red_admin_and_bad_values_stop_the_start() {
         let none: Config = toml::from_str("").unwrap();
         let tag = none.admin_tag().unwrap();
@@ -1155,6 +1204,22 @@ mod tests {
         assert!(no_names(&server, "nameplates = false"));
         assert!(no_names(&["sixm-server", "--no-nameplates"], "nameplates = true"), "the flag wins");
         assert!(toml::from_str::<Config>("nameplates = 1").is_err());
+    }
+
+    #[test]
+    fn street_police_stay_unless_the_file_or_a_flag_says_off() {
+        let no_cops = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.no_cops
+        };
+        let server = ["sixm-server"];
+        assert!(!no_cops(&server, ""));
+        assert!(!no_cops(&server, TEMPLATE), "the template leaves the game's police on");
+        assert!(!no_cops(&server, "cops = true"));
+        assert!(no_cops(&server, "cops = false"));
+        assert!(no_cops(&["sixm-server", "--no-cops"], "cops = true"), "the flag wins");
+        assert!(toml::from_str::<Config>("cops = 1").is_err());
     }
 
     #[test]
