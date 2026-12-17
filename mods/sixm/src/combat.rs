@@ -44,8 +44,8 @@ pub const HOLD_LIMIT: Duration = Duration::from_secs(10 * 60);
 const CLOCK_SET_EVERY: Duration = Duration::from_secs(1);
 const BUSTED_COOLDOWN: Duration = Duration::from_secs(2);
 const PED_KILL_SCAN_EVERY: Duration = Duration::from_millis(250);
+const PED_KILL_PROBE_MAX: usize = 96;
 const PED_KILL_SCAN_MAX: usize = 64;
-const PED_KILL_ALIVE_SCAN_MAX: usize = 256;
 const PED_KILL_SCAN_RANGE: f32 = 120.0;
 const PED_KILL_SEEN_MAX: usize = 128;
 
@@ -194,6 +194,16 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     revived: None,
 });
 
+impl Combat {
+    /// Transitions wanted state when `target_max == 0` (policy, zone, race, or
+    /// `wanted.set_max(0)` cap). Clears pending overrides and active stars while
+    /// keeping `ped_kills` corpse history intact for the session so re-enabling
+    /// wanted cannot replay already-reported kills.
+    fn block_wanted(&mut self, had_active: bool) -> Option<(u8, u8)> {
+        self.wanted.clear_blocked(had_active)
+    }
+}
+
 fn combat() -> std::sync::MutexGuard<'static, Combat> {
     COMBAT.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -340,9 +350,10 @@ struct ArrestOutcome {
     pre_bust_change: Option<(u8, u8)>,
     /// Pre-arrest wanted level (`> 0`), or `None` for a spurious 0-star edge.
     busted_wanted: Option<u8>,
-    /// Local `(0, prev)` drop emitted after `player_busted` (matches server
-    /// `ClientMsg::Busted`, which also fires `wanted_changed(0, previous)`).
-    post_bust_local_change: Option<(u8, u8)>,
+    /// Post-bust `(0, prev)` drop emitted to BOTH the server (normal
+    /// `WantedChanged(0)` edge after `Busted`: deduplicated no-op if accepted,
+    /// clears server state if `Busted` is rejected) and local scripts.
+    post_bust_change: Option<(u8, u8)>,
 }
 
 /// Tracks the local player's wanted level, applied ceiling, arrest edge, and
@@ -451,7 +462,7 @@ impl WantedTracker {
             return Some(ArrestOutcome {
                 pre_bust_change: None,
                 busted_wanted: None,
-                post_bust_local_change: None,
+                post_bust_change: None,
             });
         }
         let pre_bust_change = if wanted_at_bust > prev {
@@ -459,56 +470,75 @@ impl WantedTracker {
         } else {
             None
         };
-        let post_bust_local_change = self.observe_level(0).map(|(p, n)| (n, p));
+        let post_bust_change = self.observe_level(0).map(|(p, n)| (n, p));
         Some(ArrestOutcome {
             pre_bust_change,
             busted_wanted: Some(wanted_at_bust),
-            post_bust_local_change,
+            post_bust_change,
         })
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum PedKillBudgetStep {
-    Inspect,
-    SkipAlive,
-    Stop,
+/// Result of probing one non-skipped ped during [`scan_ped_slice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PedProbe {
+    /// Ped was checked via natives (exists / coords / range / alive check).
+    Checked,
+    /// Dead ped in range whose death source / model were inspected.
+    InspectedDead,
 }
 
-/// Separate alive-vs-dead ped inspection budget so living crowds do not crowd
-/// out corpses later in the ped pool.
-#[derive(Default)]
-struct PedKillBudget {
-    alive: usize,
-    dead: usize,
-}
-
-impl PedKillBudget {
-    fn step(&mut self, dead: bool) -> PedKillBudgetStep {
-        if !dead {
-            self.alive += 1;
-            if self.alive > PED_KILL_ALIVE_SCAN_MAX {
-                PedKillBudgetStep::Stop
-            } else {
-                PedKillBudgetStep::SkipAlive
-            }
-        } else {
-            self.dead += 1;
-            if self.dead > PED_KILL_SCAN_MAX {
-                PedKillBudgetStep::Stop
-            } else {
-                PedKillBudgetStep::Inspect
-            }
-        }
+/// Bounded round-robin scan over `peds` starting from `*cursor`.
+///
+/// - Skips entries where `skip_cheap(ped)` is true without consuming work budget.
+/// - Counts every real native probe (`PED_KILL_PROBE_MAX`) and every dead-ped
+///   killer inspection (`PED_KILL_SCAN_MAX`) so neither distant/living crowds nor
+///   large pools can starve later entries or do unbounded native work per tick.
+/// - Advances `*cursor` to the first unvisited index so later ticks continue
+///   through the whole pool instead of restarting on the same prefix forever.
+fn scan_ped_slice(
+    peds: &[Guid],
+    cursor: &mut usize,
+    mut skip_cheap: impl FnMut(Guid) -> bool,
+    mut probe: impl FnMut(Guid) -> PedProbe,
+) {
+    let len = peds.len();
+    if len == 0 {
+        *cursor = 0;
+        return;
     }
+    let start = *cursor % len;
+    let mut probed = 0usize;
+    let mut dead_inspected = 0usize;
+    let mut visited = 0usize;
+    while visited < len {
+        let idx = (start + visited) % len;
+        let ped = peds[idx];
+        if skip_cheap(ped) {
+            visited += 1;
+            continue;
+        }
+        if probed >= PED_KILL_PROBE_MAX || dead_inspected >= PED_KILL_SCAN_MAX {
+            *cursor = idx;
+            return;
+        }
+        probed += 1;
+        if probe(ped) == PedProbe::InspectedDead {
+            dead_inspected += 1;
+        }
+        visited += 1;
+    }
+    *cursor = (start + visited) % len;
 }
 
 /// Deduplicates nearby ambient ped kills attributed to the local player so
-/// each corpse is reported to the server at most once.
+/// each corpse is reported to the server at most once per session, and tracks
+/// the round-robin cursor across pool scans.
 #[derive(Default)]
 struct PedKillWatcher {
     seen: VecDeque<Guid>,
     last_scan: Option<Instant>,
+    cursor: usize,
 }
 
 impl PedKillWatcher {
@@ -516,6 +546,7 @@ impl PedKillWatcher {
         Self {
             seen: VecDeque::new(),
             last_scan: None,
+            cursor: 0,
         }
     }
 
@@ -544,6 +575,7 @@ impl PedKillWatcher {
     fn reset(&mut self) {
         self.seen.clear();
         self.last_scan = None;
+        self.cursor = 0;
     }
 }
 
@@ -1751,15 +1783,7 @@ fn apply_wanted(
     }
     if target_max == 0 {
         let had_active = prev_max != Some(0) || last_level > 0;
-        let dropped = {
-            let mut c = combat();
-            if had_active {
-                c.ped_kills.reset();
-            }
-            // Always drop pending_set/pending_clear while target_max == 0 so
-            // server overrides received during races or safezones never leak.
-            c.wanted.clear_blocked(had_active)
-        };
+        let dropped = combat().block_wanted(had_active);
         if had_active {
             if !resetting && let Some(player) = game::player_ped(m) {
                 world::clear_wanted(m, player);
@@ -1822,7 +1846,14 @@ fn apply_wanted(
             }
             crate::resources::player_busted(pos, wanted_at_bust);
         }
-        if let Some((now_level, prev)) = outcome.post_bust_local_change {
+        if let Some((now_level, prev)) = outcome.post_bust_change {
+            // Send the normal WantedChanged(0) edge after Busted on the same
+            // ordered stream: it is a deduplicated no-op when the server accepts
+            // Busted, and ensures the server clears wanted_level if Busted is
+            // rejected (e.g. position drift or cooldown).
+            if let Some(client) = client {
+                client.wanted_changed(now_level);
+            }
             crate::resources::wanted_changed(now_level, prev);
         }
         return;
@@ -1848,12 +1879,15 @@ fn apply_wanted(
 }
 
 fn scan_ped_kills(m: &Mod, client: &Client, player: Guid) {
-    let already_seen: Vec<Guid> = {
+    let (already_seen, mut cursor) = {
         let mut c = combat();
         if !c.ped_kills.due(Instant::now()) {
             return;
         }
-        c.ped_kills.seen.iter().copied().collect()
+        (
+            c.ped_kills.seen.iter().copied().collect::<Vec<_>>(),
+            c.ped_kills.cursor,
+        )
     };
     let Some(me) = game::coords(m, player) else {
         return;
@@ -1861,46 +1895,59 @@ fn scan_ped_kills(m: &Mod, client: &Client, player: Guid) {
     let Some(peds) = crate::pool::peds() else {
         return;
     };
-    let mut budget = PedKillBudget::default();
-    for ped in peds {
-        if ped == player
-            || puppets::player_of(ped).is_some()
-            || puppets::retired(ped)
-            || already_seen.contains(&ped)
-        {
-            continue;
-        }
-        if !world::exists(m, ped) {
-            continue;
-        }
-        let Some(at) = game::coords(m, ped) else {
-            continue;
-        };
-        let dist = at.distance(me);
-        if !dist.is_finite() || dist > PED_KILL_SCAN_RANGE {
-            continue;
-        }
-        let dead = m
-            .call(n::IS_ENTITY_DEAD, &Args::new().guid(ped))
-            .is_some_and(|r| r.bool())
-            || game::health(m, ped).is_some_and(|hp| hp <= 0);
-        match budget.step(dead) {
-            PedKillBudgetStep::SkipAlive => continue,
-            PedKillBudgetStep::Stop => break,
-            PedKillBudgetStep::Inspect => {}
-        }
-        if world::ped_source_of_death(m, ped) != Some(player) {
-            continue;
-        }
-        let Some(model) = world::model_of(m, ped).filter(|&v| v != 0) else {
-            continue;
-        };
-        if !combat().ped_kills.mark_seen(ped) {
-            continue;
-        }
-        let weapon = world::ped_cause_of_death(m, ped).unwrap_or(0);
-        let is_law = world::rel_group_default(m, ped).is_some_and(world::is_law_rel_group);
-        client.ped_killed(model, weapon, [at.x, at.y, at.z], is_law);
+    let mut kills: Vec<(Guid, u64, u64, [f32; 3], bool)> = Vec::new();
+    scan_ped_slice(
+        &peds,
+        &mut cursor,
+        |ped| {
+            ped == player
+                || puppets::player_of(ped).is_some()
+                || puppets::retired(ped)
+                || already_seen.contains(&ped)
+        },
+        |ped| {
+            if kills.iter().any(|(seen_ped, ..)| *seen_ped == ped) {
+                return PedProbe::Checked;
+            }
+            if !world::exists(m, ped) {
+                return PedProbe::Checked;
+            }
+            let Some(at) = game::coords(m, ped) else {
+                return PedProbe::Checked;
+            };
+            let dist = at.distance(me);
+            if !dist.is_finite() || dist > PED_KILL_SCAN_RANGE {
+                return PedProbe::Checked;
+            }
+            let dead = m
+                .call(n::IS_ENTITY_DEAD, &Args::new().guid(ped))
+                .is_some_and(|r| r.bool())
+                || game::health(m, ped).is_some_and(|hp| hp <= 0);
+            if !dead {
+                return PedProbe::Checked;
+            }
+            if world::ped_source_of_death(m, ped) != Some(player) {
+                return PedProbe::InspectedDead;
+            }
+            let Some(model) = world::model_of(m, ped).filter(|&v| v != 0) else {
+                return PedProbe::InspectedDead;
+            };
+            let weapon = world::ped_cause_of_death(m, ped).unwrap_or(0);
+            let is_law = world::rel_group_default(m, ped).is_some_and(world::is_law_rel_group);
+            kills.push((ped, model, weapon, [at.x, at.y, at.z], is_law));
+            PedProbe::InspectedDead
+        },
+    );
+    let to_send: Vec<_> = {
+        let mut c = combat();
+        c.ped_kills.cursor = cursor;
+        kills
+            .into_iter()
+            .filter(|(ped, ..)| c.ped_kills.mark_seen(*ped))
+            .collect()
+    };
+    for (_, model, weapon, pos, is_law) in to_send {
+        client.ped_killed(model, weapon, pos, is_law);
     }
 }
 
@@ -2252,30 +2299,30 @@ mod wanted_tests {
         let t0 = Instant::now();
 
         // Same-tick game clears stars as arrest flips true: preserves pre-arrest level (3),
-        // emits Busted(3) and post-bust local wanted_changed(0, 3), and zeroes tracker so
-        // the next tick observing 0 emits nothing.
+        // emits Busted(3) and post-bust wanted_changed(0, 3) (sent to server and local scripts),
+        // and zeroes tracker so the next tick observing 0 emits nothing.
         let mut same_tick = WantedTracker::new();
         assert_eq!(same_tick.observe_level(3), Some((0, 3)));
         assert_eq!(
-            same_tick.plan_arrest(t0, Some(0), 5, true),
+            same_tick.plan_arrest(t0, Some(0), 6, true),
             Some(ArrestOutcome {
                 pre_bust_change: None,
                 busted_wanted: Some(3),
-                post_bust_local_change: Some((0, 3)),
+                post_bust_change: Some((0, 3)),
             })
         );
         assert_eq!(same_tick.last_level, 0);
         assert_eq!(same_tick.observe_level(0), None);
 
-        // Normal arrest path (current_level == 3): emits Busted(3) + local wanted_changed(0, 3).
+        // Normal arrest path (current_level == 3): emits Busted(3) + wanted_changed(0, 3).
         let mut normal = WantedTracker::new();
         assert_eq!(normal.observe_level(3), Some((0, 3)));
         assert_eq!(
-            normal.plan_arrest(t0, Some(3), 5, true),
+            normal.plan_arrest(t0, Some(3), 6, true),
             Some(ArrestOutcome {
                 pre_bust_change: None,
                 busted_wanted: Some(3),
-                post_bust_local_change: Some((0, 3)),
+                post_bust_change: Some((0, 3)),
             })
         );
         assert_eq!(normal.last_level, 0);
@@ -2284,44 +2331,163 @@ mod wanted_tests {
         // Spurious arrest edge with 0 stars resets native state without firing Busted(0).
         let mut spurious = WantedTracker::new();
         assert_eq!(
-            spurious.plan_arrest(t0, Some(0), 5, true),
+            spurious.plan_arrest(t0, Some(0), 6, true),
             Some(ArrestOutcome {
                 pre_bust_change: None,
                 busted_wanted: None,
-                post_bust_local_change: None,
+                post_bust_change: None,
             })
         );
 
         // Stars rising on the exact same tick as arrest emit pre_bust_change before Busted.
         let mut rising = WantedTracker::new();
         assert_eq!(
-            rising.plan_arrest(t0, Some(2), 5, true),
+            rising.plan_arrest(t0, Some(2), 6, true),
             Some(ArrestOutcome {
                 pre_bust_change: Some((2, 0)),
                 busted_wanted: Some(2),
-                post_bust_local_change: Some((0, 2)),
+                post_bust_change: Some((0, 2)),
             })
         );
         assert_eq!(rising.last_level, 0);
     }
 
     #[test]
-    fn ped_kill_budget_does_not_starve_corpses_behind_living_crowds() {
-        let mut budget = PedKillBudget::default();
-        // 100 living peds (> PED_KILL_SCAN_MAX = 64) still allow inspecting corpses later in pool.
-        for _ in 0..100 {
-            assert_eq!(budget.step(false), PedKillBudgetStep::SkipAlive);
-        }
-        for _ in 0..PED_KILL_SCAN_MAX {
-            assert_eq!(budget.step(true), PedKillBudgetStep::Inspect);
-        }
-        assert_eq!(budget.step(true), PedKillBudgetStep::Stop);
+    fn ped_kill_scan_cursor_advances_across_ticks_and_counts_real_work() {
+        let g = |i: u64| Guid { low: i, high: 2 };
 
-        // Living scan also has a bounded ceiling so huge pools stay capped.
-        let mut alive_only = PedKillBudget::default();
-        for _ in 0..PED_KILL_ALIVE_SCAN_MAX {
-            assert_eq!(alive_only.step(false), PedKillBudgetStep::SkipAlive);
+        // Large pool (300 peds) with distant/living prefix and target corpse at the tail (#299):
+        // every native probe counts against PED_KILL_PROBE_MAX, and the moving cursor reaches
+        // the tail across subsequent scans instead of stopping on the same prefix forever.
+        let peds: Vec<Guid> = (0..300).map(g).collect();
+        let target = g(299);
+        let mut cursor = 0usize;
+        let mut found_on_tick = None;
+        let mut per_tick_probes = Vec::new();
+        for tick in 0..5 {
+            let mut probes = 0usize;
+            scan_ped_slice(
+                &peds,
+                &mut cursor,
+                |_| false,
+                |ped| {
+                    probes += 1;
+                    if ped == target {
+                        found_on_tick = Some(tick);
+                        PedProbe::InspectedDead
+                    } else {
+                        // Even distant / non-dead native checks count as real work.
+                        PedProbe::Checked
+                    }
+                },
+            );
+            per_tick_probes.push(probes);
         }
-        assert_eq!(alive_only.step(false), PedKillBudgetStep::Stop);
+        assert!(per_tick_probes.iter().all(|&p| p == PED_KILL_PROBE_MAX));
+        assert_eq!(found_on_tick, Some(3), "tail corpse #299 must be reached");
+        // Cursor wrapped cleanly back into the prefix after crossing the tail.
+        assert_eq!(cursor, (5 * PED_KILL_PROBE_MAX) % peds.len());
+
+        // Corpse pile exceeding PED_KILL_SCAN_MAX (80 corpses, player kill at #79):
+        // tick 0 stops at 64 dead inspections, tick 1 resumes at 64 and reaches #79.
+        let corpses: Vec<Guid> = (0..80).map(g).collect();
+        let mut corpse_cursor = 0usize;
+        let mut tick0 = Vec::new();
+        scan_ped_slice(
+            &corpses,
+            &mut corpse_cursor,
+            |_| false,
+            |ped| {
+                tick0.push(ped);
+                PedProbe::InspectedDead
+            },
+        );
+        assert_eq!(tick0.len(), PED_KILL_SCAN_MAX);
+        assert_eq!(corpse_cursor, PED_KILL_SCAN_MAX);
+
+        let mut tick1 = Vec::new();
+        scan_ped_slice(
+            &corpses,
+            &mut corpse_cursor,
+            |_| false,
+            |ped| {
+                tick1.push(ped);
+                PedProbe::InspectedDead
+            },
+        );
+        assert!(tick1.contains(&g(79)), "later corpse must be inspected next tick");
+
+        // Cheaply skipped entries do not consume probe budget, and a shrunk pool wraps safely.
+        let mut shrunk_cursor = 500usize;
+        let small: Vec<Guid> = (0..10).map(g).collect();
+        let mut probed_small = Vec::new();
+        scan_ped_slice(
+            &small,
+            &mut shrunk_cursor,
+            |ped| ped.low < 5,
+            |ped| {
+                probed_small.push(ped);
+                PedProbe::Checked
+            },
+        );
+        assert_eq!(probed_small.len(), 5);
+        assert!(shrunk_cursor < small.len());
+    }
+
+    #[test]
+    fn policy_toggle_preserves_corpse_history_within_session() {
+        let corpse = Guid { low: 77, high: 3 };
+        let mut c = Combat {
+            last_hit: None,
+            dead: None,
+            died_at: None,
+            spawn_point: None,
+            applied: None,
+            weather: LocalWeather::EMPTY,
+            clock_checked: None,
+            empty_icons_checked: None,
+            empty_icons: crate::markers::HiddenIcons::new(),
+            clock_logged: None,
+            hits_given: 0,
+            damage_given: 0,
+            hits_taken: 0,
+            damage_taken: 0,
+            deaths: 0,
+            kills: 0,
+            swing_edge: SwingEdge::default(),
+            swings_thrown: 0,
+            serial: 0,
+            body: None,
+            swings_replayed: 0,
+            swings_missed: 0,
+            ai_damage_off_at: None,
+            wanted_before: None,
+            wanted_caps: WantedCaps::new(),
+            wanted: WantedTracker::new(),
+            ped_kills: PedKillWatcher::new(),
+            health_trace: HealthTrace::default(),
+            holds: Holds(Vec::new()),
+            revived: None,
+        };
+        assert_eq!(c.wanted.observe_level(3), Some((0, 3)));
+        assert!(c.ped_kills.mark_seen(corpse));
+        c.ped_kills.cursor = 42;
+
+        // Toggling wanted off (`target_max == 0`) drops active stars and pending overrides,
+        // but keeps the session's corpse history and scan cursor so re-enabling cannot replay.
+        c.wanted.pending_set = Some(4);
+        assert_eq!(c.block_wanted(true), Some((3, 0)));
+        assert_eq!(c.wanted.last_level, 0);
+        assert_eq!(c.wanted.pending_set, None);
+        assert!(
+            !c.ped_kills.mark_seen(corpse),
+            "already-reported corpse must stay deduplicated after policy toggle"
+        );
+        assert_eq!(c.ped_kills.cursor, 42);
+
+        // Session reset (new connection / disconnect) clears corpse history and cursor.
+        c.ped_kills.reset();
+        assert_eq!(c.ped_kills.cursor, 0);
+        assert!(c.ped_kills.mark_seen(corpse));
     }
 }

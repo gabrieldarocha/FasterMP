@@ -3978,10 +3978,12 @@ mod tests {
         assert_eq!(*rec.0.lock().unwrap(), vec!["cmd out_of_reach".to_owned()]);
         assert_eq!(handle.wanted_level(id), Some(3));
 
-        // Valid Busted clamps to min(reported, p.wanted_level, zone_max_wanted) and resets to 0.
+        // Valid Busted followed by the client's normal WantedChanged(0) edge:
+        // Busted fires once, wanted_changed(0<-2) fires once (trailing 0 is a no-op).
         rec.0.lock().unwrap().clear();
         a.wanted_changed(2);
         a.busted([49.0, 0.0, 0.0], 5);
+        a.wanted_changed(0);
         a.ped_killed(0x42, 0x99, [149.0, 0.0, 0.0], true);
         a.command("valid_clamped");
         until(|| {
@@ -3999,6 +4001,53 @@ mod tests {
                 format!("wanted {id} 0<-2"),
                 format!("ped {id} 66 153 [149.0, 0.0, 0.0] true"),
                 "cmd valid_clamped".to_owned(),
+            ],
+        );
+        assert_eq!(handle.wanted_level(id), Some(0));
+
+        // Cooldown-rejected Busted followed by the normal WantedChanged(0) edge must NOT
+        // leave the server's wanted_level stale: no busted event, wanted_level clears to 0.
+        rec.0.lock().unwrap().clear();
+        a.wanted_changed(2);
+        a.busted([0.0, 0.0, 0.0], 2);
+        a.wanted_changed(0);
+        a.command("rejected_cooldown");
+        until(|| {
+            rec.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "cmd rejected_cooldown")
+        });
+        assert_eq!(
+            *rec.0.lock().unwrap(),
+            vec![
+                format!("wanted {id} 2<-0"),
+                format!("wanted {id} 0<-2"),
+                "cmd rejected_cooldown".to_owned(),
+            ],
+        );
+        assert_eq!(handle.wanted_level(id), Some(0));
+
+        // Position-rejected Busted followed by WantedChanged(0) likewise clears server state.
+        rec.0.lock().unwrap().clear();
+        a.wanted_changed(3);
+        a.busted([80.0, 0.0, 0.0], 3);
+        a.wanted_changed(0);
+        a.command("rejected_pos");
+        until(|| {
+            rec.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "cmd rejected_pos")
+        });
+        assert_eq!(
+            *rec.0.lock().unwrap(),
+            vec![
+                format!("wanted {id} 3<-0"),
+                format!("wanted {id} 0<-3"),
+                "cmd rejected_pos".to_owned(),
             ],
         );
         assert_eq!(handle.wanted_level(id), Some(0));

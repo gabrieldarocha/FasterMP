@@ -4233,11 +4233,14 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             let Some(p) = h.peers.get_mut(&id) else {
                                 continue;
                             };
-                            if !p.wanted_limit.take() || clamped == p.wanted_level {
+                            if clamped == p.wanted_level || !p.wanted_limit.take() {
                                 None
                             } else {
                                 let previous = p.wanted_level;
                                 p.wanted_level = clamped;
+                                if clamped == 0 {
+                                    p.wanted = None;
+                                }
                                 let info = p.info.clone();
                                 h.scripts.clone().map(|s| (s, info, clamped, previous))
                             }
