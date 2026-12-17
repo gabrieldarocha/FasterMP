@@ -3138,10 +3138,17 @@ fn check_impact(h: &Hub, from: u32, impact: &Impact) -> (u32, Option<String>) {
             || !mine.zip(at).is_some_and(|(a,b)| dist(a,b) <= 4. && dist(b,impact.at) <= 4.)
         { return (owner, Some(String::new())); }
     }
-    if let (Some(a), Some(b)) = (mine, at)
-        && dist(a, b) > reach(impact.kind)
-    {
-        return (owner, Some(format!("{} is {:.0} m away for a {:?}", impact.target, dist(a, b), impact.kind)));
+    match (mine, at) {
+        (Some(a), Some(b)) => {
+            if dist(a, b) > reach(impact.kind) {
+                return (owner, Some(format!("{} is {:.0} m away for a {:?}", impact.target, dist(a, b), impact.kind)));
+            }
+        }
+        (None, Some(_)) => {
+            return (owner, Some("sender position unknown".into()));
+        }
+        // Leave unpositioned targets allowed for bots and tests without streamed states.
+        (_, None) => {}
     }
     (owner, None)
 }
@@ -3898,9 +3905,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let mut impact = bounded_fall(impact);
                         let (owner, problem, original_session) = {
                             let h = hub(&shared);
-                            let (owner,problem) = check_impact(&h,id,&impact);
-                            let original = if impact.player_push() { h.peers.get(&owner).map(|p|p.session) } else { None };
-                            (owner,problem,original)
+                            let (owner, problem) = check_impact(&h, id, &impact);
+                            let original = h.peers.get(&owner).map(|p| p.session);
+                            (owner, problem, original)
                         };
                         if let Some(problem) = problem {
                             if !problem.is_empty() {
@@ -3928,8 +3935,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             // A resource can yield across a reconnect or zone change.
                             // Check both generations and deliver under the same lock.
                             let mut h=hub(&shared);
+                            let (current_owner, problem) = check_impact(&h, id, &impact);
                             if h.peers.get(&id).map(|p|p.session)!=Some(session)
-                                || check_impact(&h,id,&impact).1.is_some() { continue; }
+                                || problem.is_some() || current_owner != owner { continue; }
                             if let Some(peer)=h.peers.get_mut(&owner)
                                 && Some(peer.session)==original_session
                                 && peer.tx.send(ServerMsg::Impact {from:id,impact}).is_ok() {
@@ -3938,21 +3946,38 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             continue;
                         }
                         impact.damage = impact.damage.clamp(0, 10_000);
-                        if send_to(&shared, owner, ServerMsg::Impact { from: id, impact }) && impact.damage > 0 {
-                            if matches!(impact.target, EntityRef::Player(target) if target == owner)
-                                && AnticheatMode::from_u8(anticheat.load(Ordering::Relaxed)).is_enabled()
+                        let delivered = {
+                            // The admins before the hub, as a join takes them: never the other way round.
+                            // Skip the read lock altogether when anticheat is off or target is not a player.
+                            let admins = (impact.damage > 0
+                                && matches!(impact.target, EntityRef::Player(target) if target == owner)
+                                && AnticheatMode::from_u8(anticheat.load(Ordering::Relaxed)).is_enabled())
+                                .then(|| roles.read().unwrap_or_else(|e| e.into_inner()));
+                            let mut h = hub(&shared);
+                            let ac_enabled = AnticheatMode::from_u8(h.anticheat.load(Ordering::Relaxed)).is_enabled();
+                            let (current_owner, problem) = check_impact(&h, id, &impact);
+                            if h.peers.get(&id).map(|p| p.session) != Some(session)
+                                || problem.is_some()
+                                || current_owner != owner
                             {
-                                // The admins before the hub, as a join takes them: never the other way round.
-                                let admins = roles.read().unwrap_or_else(|e| e.into_inner());
-                                let mut h = hub(&shared);
-                                if AnticheatMode::from_u8(h.anticheat.load(Ordering::Relaxed)).is_enabled()
-                                    && let Some(victim) = h.peers.get_mut(&owner)
+                                false
+                            } else if let Some(victim) = h.peers.get_mut(&owner)
+                                && Some(victim.session) == original_session
+                                && victim.tx.send(ServerMsg::Impact { from: id, impact }).is_ok()
+                            {
+                                if let Some(admins) = admins
+                                    && ac_enabled
                                     && !is_admin(&admins, &victim.info.key, victim.fluxer.as_ref())
                                 {
                                     let rtt = victim.conn.rtt();
                                     victim.anticheat.on_impact(Instant::now(), impact.damage, rtt);
                                 }
+                                true
+                            } else {
+                                false
                             }
+                        };
+                        if delivered && impact.damage > 0 {
                             log(format!("#{id} hit {} for {} ({:?})", impact.target, impact.damage, impact.kind));
                         }
                     }
@@ -4046,13 +4071,14 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(match killer { Some(k) => format!("#{id} was killed by #{k}"), None => format!("#{id} died") });
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, false) { continue; }
-                        if let Some(p) = h.peers.get_mut(&id) {
+                        // Only a real change of state, within DEATH_LIMIT, updates anticheat and scripts.
+                        let transitioned = deaths.died();
+                        if transitioned && let Some(p) = h.peers.get_mut(&id) {
                             p.anticheat.on_died();
                         }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Died { id, killer, weapon });
                         // The resources hear of it without the hub's lock.
-                        // Only a real change of state, within the limit, goes on to them.
-                        let heard = h.scripts.clone().filter(|_| deaths.died());
+                        let heard = h.scripts.clone().filter(|_| transitioned);
                         drop(h);
                         if let Some(s) = heard { s.died(&me, killer, weapon); }
                     }
@@ -4060,12 +4086,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(format!("#{id} respawned"));
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, true) { continue; }
-                        if let Some(p) = h.peers.get_mut(&id) {
+                        // Only after a death accepted by `deaths.died()`.
+                        let transitioned = deaths.respawned();
+                        if transitioned && let Some(p) = h.peers.get_mut(&id) {
                             p.anticheat.on_respawned(Instant::now());
                         }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Respawned { id });
-                        // Only after a death they were told of.
-                        let heard = h.scripts.clone().filter(|_| deaths.respawned());
+                        let heard = h.scripts.clone().filter(|_| transitioned);
                         drop(h);
                         if let Some(s) = heard { s.respawned(&me); }
                     }

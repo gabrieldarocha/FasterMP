@@ -3782,4 +3782,272 @@ mod tests {
         drop((attacker, cheater, legit, armoured, protected, admin, god_log, god2, server));
     }
 
+    #[test]
+    fn impact_rejects_unpositioned_sender_and_allows_bot_origin_hit_point() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "attacker", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "victim", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 1).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 1).id.unwrap();
+
+        // Victim reports position at [500, 0, 0], attacker has never sent a state yet:
+        // impact must be dropped instead of bypassing reach().
+        b.send_state(PlayerState { seq: 1, pos: [500.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+        wait_for(&a, |v| v.states.contains_key(&ib));
+        a.impact(Impact::hit(ib, ImpactKind::Bullet, 40, 0x1234, [500.0, 0.0, 0.0]));
+        // Synchronize on the same reliable stream so the server processes the dropped
+        // impact before the datagram below reports `a`'s position.
+        a.command("barrier");
+        assert!(event(&a, |e| matches!(e, Event::Notice(_))).is_some());
+
+        // Once attacker reports a nearby position, both a `bot --hit`-style `[0.0; 3]` hit point
+        // and a world-space hit point go through.
+        a.send_state(PlayerState { seq: 1, pos: [495.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+        wait_for(&b, |v| v.states.contains_key(&ia));
+        let bot_hit = Impact::hit(ib, ImpactKind::Bullet, 25, 0x1234, [0.0; 3]);
+        let normal_hit = Impact::hit(ib, ImpactKind::Bullet, 30, 0x1234, [500.0, 0.0, 0.0]);
+        a.impact(bot_hit);
+        a.impact(normal_hit);
+        a.melee(Some(ib));
+
+        let mut hits = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut saw_melee = false;
+            for e in b.events() {
+                if matches!(e, Event::Melee { from, .. } if from == ia) { saw_melee = true; }
+                if matches!(e, Event::Impact { .. }) { hits.push(e); }
+            }
+            if saw_melee { break; }
+            assert!(Instant::now() < end, "barrier melee did not arrive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hits, [Event::Impact { from: ia, impact: bot_hit }, Event::Impact { from: ia, impact: normal_hit }]);
+    }
+
+    #[test]
+    fn post_script_impact_drops_on_object_handover_and_zone_change() {
+        struct ShiftOnImpact {
+            handle: server::Handle,
+            car: u32,
+            old_owner: u32,
+            target_player: u32,
+            seen: std::sync::atomic::AtomicUsize,
+        }
+        impl server::Scripts for ShiftOnImpact {
+            fn joined(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo) {}
+            fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
+            fn command(&self, _: u32, _: String) {}
+            fn impact(&self, _: u32, impact: Impact, verdict: tokio::sync::oneshot::Sender<bool>) {
+                self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if impact.target == EntityRef::Object(self.car) {
+                    // Moving the car's owner to zone 2 hands the car over to `target_player` in zone 0.
+                    assert!(self.handle.set_zone(self.old_owner, 2));
+                } else if impact.target == EntityRef::Player(self.target_player) {
+                    // Moving `target_player` to zone 3 invalidates the in-flight player impact.
+                    assert!(self.handle.set_zone(self.target_player, 3));
+                }
+                let _ = verdict.send(true);
+            }
+        }
+
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "attacker", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "owner", Identity::generate().unwrap()).unwrap();
+        let c = Client::connect(&addr, "bystander", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 2).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        let ic = wait_for(&c, |v| v.players.len() == 2).id.unwrap();
+
+        a.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+        b.send_state(PlayerState { seq: 1, pos: [0.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+        c.send_state(PlayerState { seq: 1, pos: [1.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+        wait_for(&a, |v| v.states.contains_key(&ib) && v.states.contains_key(&ic));
+        wait_for(&b, |v| v.states.contains_key(&ia) && v.states.contains_key(&ic));
+
+        b.spawn_object(ObjectKind::Vehicle, 0x1234, [0.0, 0.0, 0.0], 0.0);
+        let car = *wait_for(&a, |v| v.objects.len() == 1).objects.keys().next().unwrap();
+        wait_for(&c, |v| v.objects.get(&car).is_some_and(|o| o.owner == ib));
+
+        let scripts = std::sync::Arc::new(ShiftOnImpact {
+            handle: server.handle(),
+            car,
+            old_owner: ib,
+            target_player: ic,
+            seen: std::sync::atomic::AtomicUsize::new(0),
+        });
+        server.set_scripts(scripts.clone());
+
+        let flush_notice = |client: &Client, tag: &str| -> Vec<Event> {
+            client.fetch(tag);
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut collected = Vec::new();
+            loop {
+                let mut done = false;
+                for e in client.events() {
+                    if matches!(&e, Event::Notice(t) if t.contains(tag)) {
+                        done = true;
+                    }
+                    collected.push(e);
+                }
+                if done {
+                    return collected;
+                }
+                assert!(Instant::now() < end, "barrier notice `{tag}` did not arrive");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // 1. Object impact: car hands over from `b` to `c` while awaiting script verdict -> must drop, not hit stale `b`.
+        a.impact(Impact { target: EntityRef::Object(car), ..Impact::hit(0, ImpactKind::Bullet, 40, 0x1234, [0.0; 3]) });
+        flush_notice(&a, "__after_handover__");
+        assert!(
+            server.objects().iter().any(|o| o.id == car && o.owner == ic),
+            "car should have handed over to bystander c"
+        );
+
+        // 2. Player impact: `c` changes zone while awaiting script verdict -> must drop.
+        a.impact(Impact::hit(ic, ImpactKind::Bullet, 40, 0x1234, [1.0, 0.0, 0.0]));
+        flush_notice(&a, "__after_zone__");
+
+        let b_impacts: Vec<_> = flush_notice(&b, "__flush_b__")
+            .into_iter()
+            .filter(|e| matches!(e, Event::Impact { .. }))
+            .collect();
+        let c_impacts: Vec<_> = flush_notice(&c, "__flush_c__")
+            .into_iter()
+            .filter(|e| matches!(e, Event::Impact { .. }))
+            .collect();
+        assert!(b_impacts.is_empty(), "stale object owner b must not receive post-handover impact: {b_impacts:?}");
+        assert!(c_impacts.is_empty(), "target c must not receive post-handover or post-zone-change impact: {c_impacts:?}");
+        assert_eq!(scripts.seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop((a, b, c, server));
+    }
+
+    #[test]
+    fn anticheat_ignores_unsolicited_respawn_spam_while_alive() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+            anticheat: server::AnticheatMode::Kick,
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let addr = server.addr.to_string();
+
+        let attacker = Client::connect(&addr, "attacker", Identity::generate().unwrap()).unwrap();
+        let cheater = Client::connect(&addr, "cheater", Identity::generate().unwrap()).unwrap();
+        let ic = wait_for(&cheater, |v| v.players.len() == 1).id.unwrap();
+        wait_for(&attacker, |v| v.players.len() == 1);
+
+        let mut seq = 1u32;
+        for _ in 0..5 {
+            attacker.send_state(PlayerState { seq, pos: [0.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        // Cheater takes 3 hits while staying at 200 HP and spamming unsolicited Respawned on the stream.
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ic, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            cheater.respawned();
+            for _ in 0..9 {
+                cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut kicked_reason = None;
+        while Instant::now() < deadline {
+            cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            if let Some(why) = cheater.events().into_iter().find_map(|e| match e {
+                Event::Disconnected(why) => Some(why),
+                _ => None,
+            }) {
+                kicked_reason = Some(why);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            kicked_reason.as_deref().is_some_and(|w| w.contains("god mode detected")),
+            "unsolicited Respawned spam while alive must not evade kick, got {kicked_reason:?}"
+        );
+        drop((attacker, cheater, server));
+    }
+
+    #[test]
+    fn anticheat_allows_legit_death_and_fast_respawn_without_dead_datagram() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (log_tx, log_rx) = std::sync::mpsc::channel::<String>();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+            anticheat: server::AnticheatMode::Kick,
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, move |line| { let _ = log_tx.send(line); })).unwrap();
+        let addr = server.addr.to_string();
+
+        let attacker = Client::connect(&addr, "attacker", Identity::generate().unwrap()).unwrap();
+        let victim = Client::connect(&addr, "victim", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&attacker, |v| v.players.len() == 1).id.unwrap();
+        let iv = wait_for(&victim, |v| v.players.len() == 1).id.unwrap();
+
+        let mut seq = 1u32;
+        for _ in 0..5 {
+            attacker.send_state(PlayerState { seq, pos: [0.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            victim.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        // Victim takes 3 lethal hits across 700 ms while damage/DEAD UDP datagrams are lost
+        // (server still sees p.alive == true), then sends reliable Died + fast Respawned and
+        // resumes streaming 200 HP. Must NOT falsely kick for god mode.
+        for i in 0..3 {
+            attacker.impact(Impact::hit(iv, ImpactKind::Bullet, 70, 0x1234, [2.0, 0.0, 0.0]));
+            if i < 2 {
+                std::thread::sleep(Duration::from_millis(350));
+                victim.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                seq += 1;
+            }
+        }
+        attacker.fetch("__hits_sent__");
+        assert!(
+            event(&attacker, |e| matches!(e, Event::Notice(t) if t.contains("__hits_sent__"))).is_some(),
+            "attacker barrier did not arrive"
+        );
+        victim.died(Some(ia), 0x1234);
+        victim.respawned();
+        victim.fetch("__respawned__");
+        assert!(
+            event(&victim, |e| matches!(e, Event::Notice(t) if t.contains("__respawned__"))).is_some(),
+            "victim barrier did not arrive"
+        );
+
+        for _ in 0..20 {
+            victim.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            victim.view().status.starts_with("connected"),
+            "legit death + fast respawn without DEAD datagram must stay connected: {}",
+            victim.view().status
+        );
+        let kicks: Vec<String> = log_rx
+            .try_iter()
+            .filter(|l| l.starts_with("ev=anticheat action=kick "))
+            .collect();
+        assert!(kicks.is_empty(), "must not emit anticheat kick on legit death + fast respawn: {kicks:?}");
+        drop((attacker, victim, server));
+    }
+
 }
