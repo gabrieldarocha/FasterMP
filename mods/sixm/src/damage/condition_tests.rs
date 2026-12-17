@@ -104,7 +104,7 @@ fn handover_needs_new_owner_proof_before_repair() {
     v.objects.insert(3, NetObject {
         id: 3, owner: 2, owner_epoch: 7, model: 77, kind: ObjectKind::Vehicle, auto_place: false,
         pos: [0.; 3], heading: 0., tag: 0, parked_source: None, street: None,
-        paint_epoch: None, paint: None, looks: None,
+        paint_epoch: None, paint: None, looks: None, law: None,
     });
     let broken = snapshot(Damage { body: 0.625, parts: 0x103 }, true);
     let mut car = Car { broken: Damage::unpack(&broken).unwrap().parts, ..Default::default() };

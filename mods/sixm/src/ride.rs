@@ -1013,9 +1013,17 @@ fn ambient(player: Option<bool>, mission: Option<bool>) -> bool {
 pub(super) fn make_room(m: &Mod, car: Guid, seat: i32, ped: Guid) {
     if !crate::story::free(m) { return; }
     use larp_mod_api::{Args, natives as n};
-    if seat < 0 || game::player_ped(m).is_none_or(|me| me == ped) || puppets::is_puppet(ped)
-        || crate::skin::is_own(ped) || crate::is_ours(ped) || crate::npcs::is_shared(ped)
-        || objects::is_object(ped) { return; }
+    if seat < 0
+        || game::player_ped(m).is_none_or(|me| me == ped)
+        || puppets::is_puppet(ped)
+        || crate::skin::is_own(ped)
+        || crate::is_ours(ped)
+        || crate::npcs::is_shared(ped)
+        || crate::law::is_shared(ped)
+        || objects::is_object(ped)
+    {
+        return;
+    }
     let args = Args::new().guid(ped);
     let flag = |hash| m.call(hash, &args).map(|r| r.bool());
     if ambient(flag(n::IS_PED_A_PLAYER), flag(n::IS_ENTITY_A_MISSION_ENTITY)) {

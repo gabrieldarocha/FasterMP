@@ -582,6 +582,8 @@ const MANUAL_SITE_WAIT: Duration = Duration::from_secs(2);
 fn plain_local_car(m: &Mod, car: Guid) -> bool {
     !is_puppet(car) && !retired(car) && !crate::objects::is_object(car) && !crate::is_ours(car)
         && !crate::parked::protected_car(car)
+        && !crate::law::is_shared(car)
+        && !(crate::law::is_active() && crate::law::is_law_vehicle(m, car))
         && game::player_ped(m).is_some_and(|p| world::vehicle_of(m, p) != Some(car))
         && world::seat_occupant(m, car, -1) == Some(None)
         && m.call(larp_mod_api::natives::IS_ENTITY_A_MISSION_ENTITY, &larp_mod_api::Args::new().guid(car)).is_some_and(|r| !r.bool())
@@ -1106,7 +1108,7 @@ impl PlayerSpawnProof {
         let mut scan = receipt::Scan::default();
         let mark = &mut self.mark;
         let mut eligible=ped_identity::new_handles(&self.before,all.into_iter()).map(|g|{
-            let excluded = local==g || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) || crate::npcs::is_shared(g);
+            let excluded = local==g || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) || crate::npcs::is_shared(g) || crate::law::is_shared(g);
             if excluded && !marked { return Ok(None); }
             let live=world::model_of(m,g).filter(|v| *v!=0);
             let other = live.is_some_and(|v|v!=model);
@@ -1517,6 +1519,10 @@ struct Puppet {
     impacts: u32,
     /// Whether it reacts to events now (near our player).
     events_open: bool,
+    /// Whether this NPC replica is a synchronized law-enforcement officer.
+    is_law: bool,
+    /// Temporarily hidden while waiting for its law cruiser's initial police preset.
+    law_staging_hidden: bool,
 }
 
 /// A puppet's vehicle another puppet may ride in: whose, which, what model.
@@ -1527,6 +1533,10 @@ struct Host {
     model: u64,
     /// A shared object's vehicle (its owner drives it), not a puppet's.
     shared: bool,
+    /// Shared object id when this host came from `crate::objects`.
+    object_id: Option<u32>,
+    /// Whether this shared host is a law-enforcement vehicle (`NetObject::is_law`).
+    law: bool,
 }
 
 impl Puppet {
@@ -1538,7 +1548,133 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet {
+            bullet_block: None,
+            moves: Default::default(),
+            move_refused_at: None,
+            caught_since: None,
+            fought_at: None,
+            left_since: None,
+            blow_at: None,
+            felled: None,
+            aim_kept: None,
+            seat_deferred: false,
+            player_spawn: Default::default(),
+            npc_spawn: Default::default(),
+            model_swap: model_swap::ModelSwapTracker::new(),
+            pending_swap: None,
+            ped: Slot::None,
+            ped_missing_since: None,
+            look: None,
+            look_epoch: Default::default(),
+            look_variants: Vec::new(),
+            look_preset: None,
+            dressed: Default::default(),
+            vehicle: Slot::None,
+            lights: Default::default(),
+            walk: Default::default(),
+            health: 0,
+            weapon: 0,
+            armed_at: None,
+            seated_check: None,
+            copy_renewed: None,
+            held_since: None,
+            boat_freed: None,
+            seat_fails: (None, 0),
+            boat_born: None,
+            road_born: None,
+            road_woken: None,
+            rotor_at: None,
+            doors: 0,
+            engine: None,
+            doing: "new",
+            wanted: None,
+            asked: None,
+            error: 0.0,
+            ticks: 0,
+            error_sum: 0.0,
+            error_max: 0.0,
+            snaps: 0,
+            vehicle_tick: None,
+            cabin_bias: (0.0, 0.0),
+            cabin_track: None,
+            cabin_probe: None,
+            cabin_write_probe: None,
+            cabin_travel: Default::default(),
+            last_at: None,
+            fresh_time: None,
+            seat_miss: None,
+            seat_said: None,
+            prev_target_z: None,
+            sunk_since: None,
+            player_floor_attempt: None,
+            player_hard_floor_since: None,
+            last_rtt_ms: 0.0,
+            still_since: None,
+            freed_at: None,
+            ambient_wake_at: None,
+            ambient_burst: None,
+            yields: 0,
+            air: crate::takeoff::PuppetAirState::new(),
+            jumps: 0,
+            shot_at: None,
+            shot_seen: None,
+            shots: Vec::new(),
+            died_at: None,
+            ducked_at: None,
+            riding: None,
+            last_ride_seat: None,
+            ride_status: "seat unverified",
+            base: None,
+            dead: false,
+            hurt: 0,
+            ped_since: None,
+            held: 0,
+            fights_stopped: 0,
+            swung_at: None,
+            swing_queued: None,
+            local_frame: None,
+            aim: None,
+            fall: Default::default(),
+            distant: true,
+            action: None,
+            firing: None,
+            owner: None,
+            swing_retried: 0,
+            swing_dropped: 0,
+            fight_cleared_at: None,
+            swings: 0,
+            hurt_by_vehicle: false,
+            reaction_level: None,
+            hit_visual: None,
+            struck_at: None,
+            melee_reaction: false,
+            observed: false,
+            eligible_fall: false,
+            stale_knockdown: None,
+            knockdown_repair_at: None,
+            owner_walking_now: false,
+            owner_grounded_now: false,
+            handback: Handback::Idle,
+            impact: None,
+            impacts: 0,
+            events_open: false,
+            is_law: false,
+            law_staging_hidden: false,
+            aiming: None,
+            boarding: None,
+            liked: false,
+            friend_check: None,
+            shake: (None, 0.0, 0.0, 0),
+            clock: None,
+            motion_lead: None,
+            steering: None,
+            yaw_track: None,
+            far_since: None,
+            glide: Glide::default(),
+            held_on: None,
+            window: Default::default(),
+        }
     }
 }
 
@@ -1655,6 +1791,13 @@ impl Copied {
     pub(crate) fn stop_horn_and_reset_lights(&mut self, m: &Mod, veh: Guid) {
         crate::far_cars::forget(m, veh);
         self.puppet.lights.stop_horn_and_reset(m, veh);
+    }
+
+    /// Clears cached light/siren apply tracking without clearing active overrides
+    /// so the next steer tick immediately re-applies headlights and emergency
+    /// sirens (e.g. after a police preset or lightbar mod resets `CVehicleLightsComponent`).
+    pub(crate) fn rearm_lights(&mut self) {
+        self.puppet.lights.reset();
     }
 
     pub(crate) fn switches_match(&self, veh: Guid, s: &PlayerState) -> bool {
@@ -2010,6 +2153,9 @@ pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
     let (ped, car) = (p.ped.guid(), p.vehicle.guid());
     if let Some(g) = ped {
         crate::outfit::cancel_ped(g);
+        if p.law_staging_hidden {
+            set_ped_staging_hidden(m, g, false);
+        }
     }
     if let Some(g) = car {
         crate::far_cars::forget(m, g);
@@ -2061,7 +2207,13 @@ pub(crate) fn purge_streamed_but(m: &Mod, car: Option<Guid>) {
 }
 
 fn remove_object(m: &Mod, p: &mut Puppet) {
-    if let Some(g) = p.ped.guid() { retire(m, g); }
+    if let Some(g) = p.ped.guid() {
+        if p.is_law {
+            retire_law_ped(m, g);
+        } else {
+            retire(m, g);
+        }
+    }
     if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
         p.lights.stop_horn_and_reset(m, g);
         retire_car(m, g);
@@ -2191,6 +2343,13 @@ pub(crate) fn retire(m: &Mod, ped: Guid) {
     retire_ped(m, ped, true, PedExit::Other);
 }
 
+/// Retires a combat-capable law-enforcement ped with `CLEAR_PED_TASKS`
+/// (`interrupt_tasks = false`) so retiring an officer never triggers the
+/// `title+0x8119FD` melee-clear crash if a combat read fails.
+pub(crate) fn retire_law_ped(m: &Mod, ped: Guid) {
+    retire_ped(m, ped, false, PedExit::Other);
+}
+
 /// Retires the predecessor (or a late stale replacement) during a model swap:
 /// hides peaceful peds immediately so there is no frozen duplicate, while
 /// keeping combat peds visible per the combat-task rule and moving them out of
@@ -2280,6 +2439,22 @@ fn retired_hidden(m: &Mod, car: Guid, hidden: bool) {
     m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(car).bool(!hidden).bool(false));
     m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(car).bool(!hidden).bool(false));
     m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(hidden));
+}
+
+fn set_ped_staging_hidden(m: &Mod, ped: Guid, hidden: bool) {
+    use larp_mod_api::{Args, natives as n};
+    m.call(
+        n::SET_ENTITY_VISIBLE,
+        &Args::new().guid(ped).bool(!hidden).bool(false),
+    );
+    m.call(
+        n::SET_ENTITY_COLLISION,
+        &Args::new().guid(ped).bool(!hidden).bool(!hidden),
+    );
+    m.call(
+        n::FREEZE_ENTITY_POSITION,
+        &Args::new().guid(ped).bool(hidden),
+    );
 }
 
 fn hide_car(m: &Mod, car: Guid) {
@@ -2803,17 +2978,38 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             .iter()
             .filter(|(other, _)| *other != id)
             .filter_map(|(other, q)| match q.vehicle {
-                Slot::Have { guid, model } => Some(Host { player: *other, vehicle: guid, model, shared: false }),
+                Slot::Have { guid, model } => Some(Host {
+                    player: *other,
+                    vehicle: guid,
+                    model,
+                    shared: false,
+                    object_id: None,
+                    law: false,
+                }),
                 _ => None,
             })
             .collect();
-        hosts.extend(shared.iter().map(|&(player, vehicle, model)| Host { player, vehicle, model, shared: true }));
+        hosts.extend(shared.iter().map(|&(player, vehicle, model)| Host {
+            player,
+            vehicle,
+            model,
+            shared: true,
+            object_id: None,
+            law: false,
+        }));
         // The car our player is in: someone riding with us sits in it.
         if let Some(car) = game::player_ped(m).and_then(|me| world::vehicle_of(m, me))
             && !hosts.iter().any(|h| h.vehicle == car)
             && let Some(model) = world::model_of(m, car)
         {
-            hosts.push(Host { player: view.id.unwrap_or(0), vehicle: car, model, shared: false });
+            hosts.push(Host {
+                player: view.id.unwrap_or(0),
+                vehicle: car,
+                model,
+                shared: false,
+                object_id: None,
+                law: false,
+            });
         }
         let candidate = puppets().by_player.get(id).filter(|p| p.swing_queued.is_some() || p.swung_at.is_some()).and_then(|p|p.ped.guid());
         let fitted = candidate.is_some_and(|ped|crate::pose::fitting(m,view,*id,ped));
@@ -3239,6 +3435,36 @@ fn gives_way(distance: f32, driving: bool) -> bool {
     !driving && distance > 200.0
 }
 
+/// Admission reach for remote NPC replicas: law officers keep full pursuit
+/// reach (`RELEVANT`) even on foot so pursuing units materialize cleanly.
+fn npc_replica_rank(
+    continuing: bool,
+    distance: Option<f32>,
+    driving: bool,
+    law: bool,
+    age: Duration,
+) -> Option<f32> {
+    ambient_replica_rank(continuing, distance, driving || law, age)
+}
+
+/// Law officers never yield slots under `people_short` pressure.
+fn npc_gives_way(distance: f32, driving: bool, law: bool) -> bool {
+    !law && gives_way(distance, driving)
+}
+
+/// Admission sort key: live/pending work first, then new law units ahead of
+/// ordinary civilian NPCs.
+fn npc_admission_key(continuing: bool, car_waiting: bool, law: bool) -> (u8, bool) {
+    let class = if !continuing {
+        2
+    } else if car_waiting && !law {
+        1
+    } else {
+        0
+    };
+    (class, !law)
+}
+
 #[test]
 fn only_walkers_out_of_reach_give_way() {
     assert!(gives_way(500.0, false));
@@ -3306,15 +3532,38 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
     if let Some(here) = here && crate::crashfix::people_short() {
         let mut p = puppets();
         let far: Vec<u32> = p.by_object.iter().filter(|(id, p)| {
+            let law = view.objects.get(id).is_some_and(|o| o.is_law());
             let latest = view.object_history.get(id).and_then(|h| h.back());
             matches!(p.ped, Slot::Have { .. }) && matches!(p.vehicle, Slot::None)
-                && latest.is_some_and(|(s, _)| gives_way(here.distance(v3(s.pos)), s.vehicle != 0))
+                && latest.is_some_and(|(s, _)| npc_gives_way(here.distance(v3(s.pos)), s.vehicle != 0, law))
         }).map(|(id, _)| *id).collect();
         gone.extend(far.iter().filter_map(|id| p.by_object.remove(id)));
     }
     for p in &mut gone {
         remove_object(m, p);
     }
+    let shared_hosts: Vec<Host> = if view
+        .objects
+        .values()
+        .any(|o| o.kind == ObjectKind::Ped && Some(o.owner) != me && o.is_law())
+    {
+        crate::objects::vehicle_ids(view)
+            .into_iter()
+            .filter_map(|(object_id, vehicle)| {
+                let net = view.objects.get(&object_id).filter(|o| o.is_law())?;
+                Some(Host {
+                    player: net.owner,
+                    vehicle,
+                    model: net.model,
+                    shared: true,
+                    object_id: Some(object_id),
+                    law: true,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut pop = puppets().pop.take().unwrap_or_default();
     pop.start_frame(view, here, now);
     let motion = crate::arrival::observer(here, now);
@@ -3333,27 +3582,42 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             // result in a live entity. New work competes for the same budget,
             // so admit fresh local traffic first, not the oldest network IDs.
             let continuing = p.by_object.get(id).is_some_and(|p| !matches!(p.ped, Slot::None));
+            let law = object.is_law();
             let distance = here.map(|pos| pos.distance(v3(latest.pos)));
             pop.state(*id, latest, distance, now.saturating_duration_since(*received), now);
-            let Some(rank) = ambient_replica_rank(continuing, distance, latest.vehicle != 0, now.saturating_duration_since(*received)) else { continue; };
-            let outer = latest.vehicle != 0 && distance.is_some_and(|d| d > INNER_TRAFFIC_RING);
+            let Some(rank) = npc_replica_rank(continuing, distance, latest.vehicle != 0, law, now.saturating_duration_since(*received)) else { continue; };
+            let outer = !law && latest.vehicle != 0 && distance.is_some_and(|d| d > INNER_TRAFFIC_RING);
             if outer && continuing { outer_live += 1; }
-            let car_waiting = latest.vehicle != 0 && p.by_object.get(id).is_some_and(|p|
+            let car_waiting = !law && latest.vehicle != 0 && p.by_object.get(id).is_some_and(|p|
                 matches!(p.ped, Slot::Have { .. }) && matches!(p.vehicle, Slot::None));
             let car_bound = p.by_object.get(id).is_some_and(|p| p.vehicle.guid().is_some());
             // Retain submitted proofs and live work before *all* new work. Only
             // reorder admissions, including a bound driver still waiting for a car.
-            let class = if !continuing { 2u8 } else if car_waiting { 1 } else { 0 };
+            let (class, non_law) = npc_admission_key(continuing, car_waiting, law);
             let rank = if class == 0 { rank } else {
                 distance.zip(here).map_or(f32::INFINITY, |(d, at)| {
                     if now.saturating_duration_since(*received) > Duration::from_millis(700) { d }
                     else { crate::arrival::score(at, motion, latest.pos, latest.velocity, d) }
                 })
             };
-            candidates.push((class, rank, outer && !continuing, id, object, history, car_bound));
+            candidates.push((
+                class,
+                non_law,
+                rank,
+                outer && !continuing,
+                id,
+                object,
+                history,
+                car_bound,
+            ));
         }
     }
-    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then(a.3.cmp(b.3)));
+    candidates.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then(a.4.cmp(b.4))
+    });
     // Warm the model before waiting for the driver replica to materialize.
     // Limit this to two distinct, nearby models per window, and never create
     // a vehicle until drive_slot can prove identity and a clear spawn site.
@@ -3366,8 +3630,8 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
         } else { false }
     } else { false };
     if warm && let Some(here) = here {
-        let mut upcoming: Vec<_> = candidates.iter().filter_map(|(_, _, _, _, _, history, bound)| {
-            if *bound { return None; }
+        let mut upcoming: Vec<_> = candidates.iter().filter_map(|(_, _, _, _, _, o, history, bound)| {
+            if *bound || o.is_law() { return None; }
             let (s, received) = history.back()?;
             let distance = here.distance(v3(s.pos));
             traffic_warm_model(s, distance, now.saturating_duration_since(*received))
@@ -3381,7 +3645,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             if world::model_valid(m, model) { let _ = world::load_model(m, model); }
         }
     }
-    for (_, _, outer_new, id, o, history, _) in candidates {
+    for (_, _, _, outer_new, id, o, history, _) in candidates {
         if outer_new {
             if outer_live >= OUTER_TRAFFIC_SLOTS { pop.outer(*id); continue; }
             outer_live += 1;
@@ -3391,6 +3655,10 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
         let Some(s) = sample_body(view, true, *id, history, now, ahead, 0.0) else { continue };
         let model = if world::model_valid(m, o.model) { o.model } else { continue };
         let mut p = puppets().by_object.remove(id).unwrap_or_else(Puppet::new);
+        p.is_law = o.is_law();
+        if o.is_law() {
+            p.last_rtt_ms = rtt.map_or(0.0, |r| r.as_secs_f32() * 1000.0);
+        }
         let _damage = crate::damage::observe(p.vehicle.guid(), view, EntityRef::Object(*id), history);
         // Observe the previous body before step can replace it. No seating or motion calls.
         if let Some(car) = p.vehicle.guid().filter(|_| s.vehicle != 0)
@@ -3402,7 +3670,21 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             crate::vehtrace::note(*id, crate::vehtrace::Role::Npc, car, history, cursor, at, s.pos, rtt, here);
         }
         p.air.ingest_history(history);
-        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)));
+        let hosts = if o.is_law() { &shared_hosts[..] } else { &[] };
+        let pending_host = o.is_law() && s.seat_parent != 0;
+        step(
+            m,
+            &mut p,
+            &s,
+            model,
+            hosts,
+            o.owner,
+            EntityRef::Object(*id),
+            pending_host,
+            confirmed_stationary(history, now),
+            owner_fresh(history, now),
+            latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)),
+        );
         if let Some(i) = p.impact.take() {
             hits.push(i);
         }
@@ -4049,7 +4331,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             let mut issue = 1;
             let candidates = ped_identity::new_handles(&p.npc_spawn.before, all.iter().copied()).map(|g| {
                 if g == local || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g)
-                    || crate::skin::is_own(g) || crate::npcs::is_shared(g) {
+                    || crate::skin::is_own(g) || crate::npcs::is_shared(g) || crate::law::is_shared(g) {
                     return Ok(None);
                 }
                 let live = world::model_of(m, g).filter(|v| *v != 0);
@@ -4156,6 +4438,51 @@ fn foot_tasks_allowed(s: &PlayerState, seated: Option<bool>) -> bool {
     foot_sample(s) && seated == Some(false)
 }
 
+fn arm(m: &Mod, p: &mut Puppet, ped: Guid, weapon: u64) {
+    if weapon != p.weapon && p.armed_at.is_none_or(|at| at.elapsed() >= ARM_EVERY) {
+        p.armed_at = Some(Instant::now());
+        if world::set_weapon(m, ped, weapon) {
+            p.weapon = weapon;
+        }
+    }
+}
+
+fn uses_exact_seat_parent(
+    player_replica: bool,
+    has_hosts: bool,
+    in_vehicle: bool,
+    seat_parent: u32,
+) -> bool {
+    (player_replica || has_hosts) && in_vehicle && seat_parent != 0
+}
+
+fn host_allows_fallback(player_replica: bool, ped_is_law: bool, host_is_law: bool) -> bool {
+    player_replica || !ped_is_law || host_is_law
+}
+
+#[allow(clippy::too_many_arguments)]
+fn in_vehicle_combat_ready(
+    player_replica: bool,
+    is_law: bool,
+    seat_miss: bool,
+    boarding: bool,
+    ped_age: Duration,
+    weapon: u64,
+    state_flags: u16,
+    aim: [f32; 3],
+) -> bool {
+    !player_replica
+        && is_law
+        && !seat_miss
+        && !boarding
+        && ped_age >= FRESH
+        && weapon != 0
+        && weapon != world::UNARMED
+        && state_flags & (flags::AIMING | flags::SHOOTING) != 0
+        && aim != [0.0; 3]
+        && aim.iter().all(|v| v.is_finite() && v.abs() <= 100_000.0)
+}
+
 fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
@@ -4237,6 +4564,14 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.doing = "spawning";
         return;
     };
+    let ped_since = match p.ped_since {
+        Some((g, at)) if g == ped => at,
+        _ => {
+            let now = Instant::now();
+            p.ped_since = Some((ped, now));
+            now
+        }
+    };
     if player_replica && previous_body != Some(ped) {
         waits = FootWaits::default();
         p.fought_at = None;
@@ -4310,18 +4645,28 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     let passenger = in_vehicle && s.seat >= 0;
     // If the sender supplied an exact network object, do not search by
     // proximity or create a private driver copy while that object streams in.
-    let exact = if player_replica && in_vehicle && s.seat_parent != 0 {
+    let exact = if uses_exact_seat_parent(player_replica, !hosts.is_empty(), in_vehicle, s.seat_parent) {
         let Some(host)=crate::objects::seat_vehicle(s.seat_parent) else {
             p.doing="waiting for registered seat vehicle"; return;
         };
-        if !hosts.iter().any(|h|h.shared && h.vehicle==host && h.model==s.vehicle)
-            || world::model_of(m,host)!=Some(s.vehicle) {
-            p.doing="waiting for verified seat vehicle"; return;
+        if !hosts.iter().any(|h| {
+            h.shared && h.vehicle == host && h.model == s.vehicle && (!p.is_law || h.law)
+        }) || world::model_of(m, host) != Some(s.vehicle)
+        {
+            p.doing = "waiting for verified seat vehicle";
+            return;
         }
         Some(host)
-    } else { None };
+    } else {
+        None
+    };
     let ride = |h: &&Host| {
-        if let Some(host)=exact { return h.shared && h.vehicle==host && h.model==s.vehicle; }
+        if let Some(host) = exact {
+            return h.shared && h.vehicle == host && h.model == s.vehicle && (!p.is_law || h.law);
+        }
+        if !host_allows_fallback(player_replica, p.is_law, h.law) {
+            return false;
+        }
         if h.model != s.vehicle || !(passenger || h.shared) {
             return false;
         }
@@ -4344,6 +4689,18 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             Choice::Ambiguous=>{key.diag(m,8);p.doing="waiting for unambiguous host";return}
         }
     };
+    let hold_ped_staging = !player_replica
+        && p.is_law
+        && in_vehicle
+        && found.is_some_and(|h| {
+            h.object_id
+                .or_else(|| (s.seat_parent != 0).then_some(s.seat_parent))
+                .is_some_and(crate::objects::holding_law_looks)
+        });
+    if !hold_ped_staging && p.law_staging_hidden {
+        set_ped_staging_hidden(m, ped, false);
+        p.law_staging_hidden = false;
+    }
     if in_vehicle && let Some(host) = found {
         // A passenger rides in the driver's puppet vehicle; its own copy
         // (if it had one before the driver's came) goes.
@@ -4360,6 +4717,18 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         // the sole object motion writer catches up; never steer from here.
         let residual=game::coords(m,host.vehicle).map(|c|c.distance(target)).filter(|d|d.is_finite());
         p.error=residual.unwrap_or(-1.);
+        if hold_ped_staging {
+            if !p.law_staging_hidden {
+                set_ped_staging_hidden(m, ped, true);
+                p.law_staging_hidden = true;
+            }
+            p.boarding = None;
+            p.seated_check = None;
+            p.riding = Some(host.vehicle);
+            p.ride_status = "waiting for law vehicle looks";
+            p.doing = p.ride_status;
+            return;
+        }
         let check_due = p.seated_check.is_none_or(|at| at.elapsed() >= Duration::from_millis(if exact.is_some(){350}else{1000})) || p.riding != Some(host.vehicle) || p.last_ride_seat != Some(s.seat);
         if check_due {
             p.seated_check = Some(Instant::now());
@@ -4429,6 +4798,29 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, (!passenger).then_some(host.vehicle)); }
         keep_aboard(m, p, ped, host.vehicle);
         p.air.reset_active(s.time);
+        if in_vehicle_combat_ready(
+            player_replica,
+            p.is_law,
+            p.seat_miss.is_some(),
+            p.boarding.is_some(),
+            ped_since.elapsed(),
+            s.weapon,
+            s.flags,
+            s.aim,
+        ) {
+            arm(m, p, ped, s.weapon);
+            if p.shot_at.is_none_or(|at| at.elapsed() >= SHOT_EVERY)
+                && world::vehicle_of(m, ped) == Some(host.vehicle)
+                && world::can_take_task(m, ped)
+            {
+                p.shot_at = Some(Instant::now());
+                let aim = v3(s.aim);
+                world::task_vehicle_aim_at_coord(m, ped, aim);
+                if s.flags & flags::SHOOTING != 0 {
+                    world::shoot(m, ped, aim, s.weapon);
+                }
+            }
+        }
         p.doing=p.ride_status;
         return;
     }
@@ -4531,12 +4923,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     }
     // Post-hit physics can strand a crouched owner before steering runs.
     if player_replica && p.handback != Handback::Idle && recover_knockdown(m, p, ped, s) { return; }
-    if s.weapon != p.weapon && p.armed_at.is_none_or(|at| at.elapsed() >= ARM_EVERY) {
-        p.armed_at = Some(Instant::now());
-        if world::set_weapon(m, ped, s.weapon) {
-            p.weapon = s.weapon;
-        }
-    }
+    arm(m, p, ped, s.weapon);
     if let EntityRef::Player(id) = entity {
         // A player's copy: each state's shot once, as its copy reaches it.
         for (aim, weapon, seq) in std::mem::take(&mut p.shots) {
@@ -7729,6 +8116,209 @@ mod tests {
         let stale = sample_at(&history, base + Duration::from_secs(2), Duration::ZERO, 0.0).unwrap();
         assert_eq!(stale.velocity, [0.0; 3]);
         assert_eq!(stale.speed, 0.0);
+    }
+
+    #[test]
+    fn law_peds_get_admission_priority_full_reach_and_eviction_exemption() {
+        let fresh = Duration::from_millis(200);
+        // Pursuing officers on foot materialize up to RELEVANT (400 m), unlike civilian walkers (120 m).
+        assert_eq!(
+            npc_replica_rank(false, Some(250.0), false, false, fresh),
+            None
+        );
+        assert_eq!(
+            npc_replica_rank(false, Some(250.0), false, true, fresh),
+            Some(250.0)
+        );
+        assert_eq!(
+            npc_replica_rank(false, Some(larp_net::server::RELEVANT), false, true, fresh),
+            Some(larp_net::server::RELEVANT)
+        );
+        assert_eq!(
+            npc_replica_rank(
+                false,
+                Some(larp_net::server::RELEVANT + 1.0),
+                false,
+                true,
+                fresh
+            ),
+            None
+        );
+
+        // Law officers are never evicted under people_short pressure.
+        assert!(npc_gives_way(300.0, false, false));
+        assert!(!npc_gives_way(300.0, false, true));
+
+        // New law peds sort ahead of new civilian NPCs, while existing work still goes first.
+        assert!(npc_admission_key(false, false, true) < npc_admission_key(false, false, false));
+        assert!(npc_admission_key(true, false, false) < npc_admission_key(false, false, true));
+        assert_eq!(npc_admission_key(true, true, true), (0, false));
+    }
+
+    #[test]
+    fn exact_seat_parent_applies_to_players_and_hosted_npcs_only() {
+        assert!(uses_exact_seat_parent(true, false, true, 7));
+        assert!(uses_exact_seat_parent(true, true, true, 7));
+        assert!(!uses_exact_seat_parent(false, false, true, 7));
+        assert!(uses_exact_seat_parent(false, true, true, 7));
+        assert!(!uses_exact_seat_parent(false, true, true, 0));
+        assert!(!uses_exact_seat_parent(false, true, false, 7));
+        assert!(!uses_exact_seat_parent(true, true, false, 7));
+    }
+
+    #[test]
+    fn law_fallback_hosts_and_in_vehicle_combat_guards() {
+        // Law officers without seat_parent may proximity-match law vehicles only, never civilian/player cars.
+        assert!(!host_allows_fallback(false, true, false));
+        assert!(host_allows_fallback(false, true, true));
+        assert!(host_allows_fallback(true, false, false));
+        assert!(host_allows_fallback(false, false, false));
+
+        let aim = [10.0, 20.0, 3.0];
+        let gun = 0x362c_337e;
+        assert!(in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::AIMING,
+            aim
+        ));
+        assert!(in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH - Duration::from_millis(1),
+            gun,
+            flags::AIMING,
+            aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            world::UNARMED,
+            flags::SHOOTING,
+            aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            0,
+            flags::SHOOTING,
+            aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            true,
+            true,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            false,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            true,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            true,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false, true, false, false, FRESH, gun, 0, aim
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            [0.0; 3]
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            [f32::NAN, 0.0, 0.0]
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            [100_000.1, 0.0, 0.0],
+        ));
+        assert!(!in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            [1e38, 0.0, 0.0],
+        ));
+        assert!(in_vehicle_combat_ready(
+            false,
+            true,
+            false,
+            false,
+            FRESH,
+            gun,
+            flags::SHOOTING,
+            [100_000.0, -100_000.0, 0.0],
+        ));
     }
 }
 

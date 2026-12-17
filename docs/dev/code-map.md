@@ -113,7 +113,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `anim.rs`: Animation clip synchronisation.
 - `carinput.rs`: Vehicle control input.
 - `car_tune.rs`: `car.tune`: the power and top speed of the car you drive (road cars and motorbikes only), put on while you drive and taken off when you leave it.
-- `combat.rs`: Combat and shared world events.
+- `combat.rs`: Combat, wanted AI and shared world events.
 - `console.rs`: In-game console logic.
 - `console_ui/`: HTML console assets.
 - `crash_place.rs`: Crash location reports.
@@ -125,6 +125,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `fivem.rs`: Compatibility script queries.
 - `game_input.rs`: Game input capture.
 - `keys.rs`: Local binding storage and handling.
+- `law.rs`: Synchronised law-enforcement pursuit vehicles and officers.
 - `menu.rs`: Welcome and server browser logic.
 - `model_swap.rs`: Remote character model transitions.
 - `native_guards.rs`: Build-specific native guards.

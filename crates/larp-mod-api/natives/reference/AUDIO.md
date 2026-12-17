@@ -252,7 +252,7 @@
 | FD2745E884486216 |  | slots `i i` -> `-` |  | title+0x4bf92e0 |
 | 9AAB62BB8D2F5ADE |  | slots `i` -> `-` |  | title+0x4bf9330 |
 | A620727E5E485B16 |  | slots `i` -> `-` |  | title+0x4bf9380 |
-| 04D0F85B323D4C0B |  | slots `v i` -> `-` |  | title+0x4bf93d0 |
+| 04D0F85B323D4C0B | SET_SIREN_BYPASS_MP_DRIVER_CHECK | void SET_SIREN_BYPASS_MP_DRIVER_CHECK(Vehicle vehicle, bool toggle) | untested | title+0x4bf93d0 (catalog.tsv: AUDIO, real, slots v i -> -), immediately before SET_SIREN_WITH_NO_DRIVER (title+0x4bf9430) in handler order. Bypasses the multiplayer driver check for vehicle sirens. Not individually live-tested in isolation yet. |
 | 4691430DE010F97C | SET_SIREN_WITH_NO_DRIVER | void SET_SIREN_WITH_NO_DRIVER(Entity p0, bool p1) | db | title+0x4bf9430 |
 | 1D82BA756DD3D2ED |  | slots `i i` -> `-` |  | title+0x4bf9490 |
 | 449EEE1BC16C2223 |  | slots `i f` -> `-` |  | title+0x4bf94e0 |

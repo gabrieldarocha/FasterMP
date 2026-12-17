@@ -156,4 +156,45 @@ mod tests {
         long.resize(LIMIT + 1, 0);
         assert!(unpack(&long).is_none());
     }
+
+    #[test]
+    fn object_with_sp01_di01_vl01_ar01_and_cf01_round_trips_losslessly() {
+        use crate::proto::{CombatState, combat_flags, light_flags};
+        let s = PlayerState {
+            vehicle: 0xDEAD_BEEF,
+            seat: 0,
+            seat_parent: 77,
+            flags: flags::IN_VEHICLE | flags::SHOOTING,
+            weapon: 0x1122_3344,
+            pitch: 1.5,
+            roll: -0.5,
+            doors: 0b0000_0101,
+            aim: [10.0, 20.0, 30.0],
+            driver_inputs: Some(DriverInputs {
+                steer: -1.0,
+                throttle: 1.0,
+                brake: 0.0,
+                handbrake: false,
+            }),
+            lights: Some(VehicleLights {
+                flags: light_flags::HEADLIGHTS | light_flags::SIREN,
+                siren: 4,
+            }),
+            armour: Some(80.0),
+            combat: Some(CombatState {
+                flags: combat_flags::IN_COMBAT | combat_flags::VEHICLE_COMBAT,
+                target: 5,
+            }),
+            ..on_foot()
+        };
+        for d in [
+            Datagram::Object { id: 42, state: s },
+            Datagram::State { from: 9, state: s },
+        ] {
+            let legacy = d.encode();
+            let compact = pack(&legacy).unwrap();
+            assert_eq!(unpack(&compact).unwrap(), legacy);
+            assert_eq!(Datagram::decode(&unpack(&compact).unwrap()), Some(d));
+        }
+    }
 }

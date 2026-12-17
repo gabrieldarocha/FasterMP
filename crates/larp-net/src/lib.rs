@@ -48,13 +48,14 @@ pub const BUILD: u32 = 194;
 pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
 pub use proto::{
-    Bundle, DriverInputs, EntityRef, Impact, ImpactKind, MAX_POSE, MAX_RADIO_TRACK_TIME_MS,
-    MAX_SIREN_LEVEL, MAX_VEHICLE_LOOKS_PARTS, MAX_WANTED_LEVEL, NO_SEAT, NetObject, ObjectKind,
-    PARKED_TAG, PlayerInfo, PlayerState, RADIO_ENABLED, RADIO_HAS_TRACK, ResourceRef,
-    UNRESOLVED_SEAT_PARENT, VEHICLE_LOOKS_SLOT_LIVERY, VEHICLE_LOOKS_SLOT_PAINT_PRIMARY,
-    VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, VEHICLE_LOOKS_SLOT_PAINT_TERTIARY,
-    VEHICLE_LOOKS_SLOT_PAINT_TRIM, VEHICLE_LOOKS_SLOT_STICKER, VehicleLights, VehicleLooks,
-    VehiclePaint, VehicleRadio, World, flags, light_flags, order_vehicle_looks_parts,
+    Bundle, CombatState, DriverInputs, EntityRef, Impact, ImpactKind, LAW_TAG, LawUnit, MAX_POSE,
+    MAX_RADIO_TRACK_TIME_MS, MAX_SIREN_LEVEL, MAX_VEHICLE_LOOKS_PARTS, MAX_WANTED_LEVEL, NO_SEAT,
+    NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, RADIO_ENABLED, RADIO_HAS_TRACK,
+    ResourceRef, UNRESOLVED_SEAT_PARENT, VEHICLE_LOOKS_SLOT_LIVERY,
+    VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, VEHICLE_LOOKS_SLOT_PAINT_SECONDARY,
+    VEHICLE_LOOKS_SLOT_PAINT_TERTIARY, VEHICLE_LOOKS_SLOT_PAINT_TRIM, VEHICLE_LOOKS_SLOT_STICKER,
+    VehicleLights, VehicleLooks, VehiclePaint, VehicleRadio, World, combat_flags, flags, law_flags,
+    light_flags, order_vehicle_looks_parts,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -2302,7 +2303,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::WANTED, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::WANTED | world::LAW_SYNC, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
@@ -4063,5 +4064,1539 @@ mod tests {
             "unchanged Some(true) sent redundant messages: {seen:?}",
         );
         drop((a, server));
+    }
+
+    #[test]
+    fn law_authority_elects_single_owner_blocks_double_spawn_and_relays_sp01_cf01() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = id_of(&a);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let ib = id_of(&b);
+        wait_for(&a, |v| v.players.contains_key(&ib));
+        wait_for(&b, |v| v.players.contains_key(&ia));
+
+        a.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        b.send_state(PlayerState {
+            seq: 1,
+            pos: [40.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| {
+            handle.player(ia).is_some_and(|p| p.1.is_some())
+                && handle.player(ib).is_some_and(|p| p.1.is_some())
+        });
+
+        // Bob triggers a pursuit: Bob is elected single owner for the cluster containing both.
+        let mut expected_involved = vec![ia, ib];
+        expected_involved.sort_unstable();
+        b.wanted_changed(4);
+        let vb = wait_for(&b, |v| {
+            v.law_owner == Some(ib)
+                && v.law_cluster_level == 4
+                && v.law_involved == expected_involved
+        });
+        assert_eq!((vb.law_owner, vb.law_cluster_level), (Some(ib), 4));
+        assert_eq!(vb.law_involved, expected_involved);
+        let va = wait_for(&a, |v| {
+            v.law_owner == Some(ib)
+                && v.law_cluster_level == 4
+                && v.law_involved == expected_involved
+        });
+        assert_eq!((va.law_owner, va.law_cluster_level), (Some(ib), 4));
+        assert_eq!(va.law_involved, expected_involved);
+
+        // Non-owner Alice cannot share law units or spoof LAW_TAG on a regular share.
+        let car_unit = LawUnit {
+            wanted_tier: 4,
+            target: Some(ib),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_0001,
+            [10.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            car_unit,
+        );
+        a.share(
+            ObjectKind::Vehicle,
+            0xC09_0002,
+            [10.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 2,
+        );
+        a.command("barrier");
+        assert!(
+            event(
+                &a,
+                |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")
+            )
+            .is_some()
+        );
+        assert!(
+            server.objects().is_empty(),
+            "non-owner law shares must be rejected"
+        );
+
+        // Elected owner Bob shares a law cruiser and a law officer inside it.
+        // Client-supplied `source` must be stripped and replaced by server-stamped provenance.
+        let spoofed_car_unit = LawUnit {
+            source: Some((ia, 999_999)),
+            ..car_unit
+        };
+        b.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1000,
+            [20.0, 0.0, 0.0],
+            90.0,
+            LAW_TAG | 1,
+            spoofed_car_unit,
+        );
+        let va = wait_for(&a, |v| v.objects.len() == 1);
+        let cruiser_id = *va.objects.keys().next().unwrap();
+        let vb = b.view();
+        let expected_source = Some((ib, vb.street_session.expect("street_session")));
+        assert!(va.objects[&cruiser_id].is_law());
+        assert_eq!(va.objects[&cruiser_id].paint_epoch, None);
+        assert_eq!(
+            va.objects[&cruiser_id].law,
+            Some(LawUnit {
+                source: expected_source,
+                ..car_unit
+            })
+        );
+        assert!(va.objects[&cruiser_id].claims_local_law(ib, vb.street_session));
+        assert!(!va.objects[&cruiser_id].claims_local_law(ia, va.street_session));
+
+        let ped_unit = LawUnit {
+            wanted_tier: 4,
+            target: Some(ib),
+            flags: law_flags::IN_COMBAT | law_flags::TACTICAL,
+            source: None,
+        };
+        b.share_law(
+            ObjectKind::Ped,
+            0xC09_2000,
+            [20.0, 0.0, 0.0],
+            90.0,
+            LAW_TAG | 1,
+            ped_unit,
+        );
+        let va = wait_for(&a, |v| v.objects.len() == 2);
+        let ped_id = *va.objects.keys().find(|&&oid| oid != cruiser_id).unwrap();
+        assert!(va.objects[&ped_id].is_law());
+        assert_eq!(
+            va.objects[&ped_id].law,
+            Some(LawUnit {
+                source: expected_source,
+                ..ped_unit
+            })
+        );
+
+        // Vehicle datagram relay always clears seat_parent.
+        let cruiser_lights = Some(VehicleLights {
+            flags: light_flags::SIREN,
+            siren: 3,
+        });
+        b.send_object_state(
+            cruiser_id,
+            PlayerState {
+                seq: 1,
+                pos: [22.0, 0.0, 0.0],
+                vehicle: 0xC09_1000,
+                seat: -1,
+                seat_parent: 999,
+                flags: flags::IN_VEHICLE | flags::DRIVER,
+                lights: cruiser_lights,
+                ..PlayerState::default()
+            },
+        );
+        let va = wait_for(&a, |v| v.object_states.contains_key(&cruiser_id));
+        assert_eq!(va.object_states[&cruiser_id].0.seat_parent, 0);
+        assert_eq!(va.object_states[&cruiser_id].0.lights, cruiser_lights);
+
+        // Ped datagram relay preserves valid SP01 vehicle parent and CF01 combat state.
+        let combat = CombatState {
+            flags: combat_flags::IN_COMBAT | combat_flags::VEHICLE_COMBAT,
+            target: ia,
+        };
+        let ped_state = PlayerState {
+            seq: 1,
+            pos: [22.0, 0.0, 0.0],
+            vehicle: 0xC09_1000,
+            seat: 0,
+            seat_parent: cruiser_id,
+            flags: flags::IN_VEHICLE | flags::SHOOTING,
+            armour: Some(50.0),
+            combat: Some(combat),
+            ..PlayerState::default()
+        };
+        b.send_object_state(ped_id, ped_state);
+        let va = wait_for(&a, |v| v.object_states.contains_key(&ped_id));
+        let got = va.object_states[&ped_id].0;
+        assert_eq!(got.seat_parent, cruiser_id);
+        assert_eq!(got.combat, Some(combat));
+        assert_eq!(got.armour, Some(50.0));
+
+        // Invalid SP01 parent on a law Ped becomes UNRESOLVED_SEAT_PARENT so receivers wait instead of falling back.
+        b.send_object_state(
+            ped_id,
+            PlayerState {
+                seq: 2,
+                seat_parent: 999_999,
+                ..ped_state
+            },
+        );
+        let va = wait_for(&a, |v| {
+            v.object_states
+                .get(&ped_id)
+                .is_some_and(|(s, _)| s.seq >= 2)
+        });
+        assert_eq!(
+            va.object_states[&ped_id].0.seat_parent,
+            UNRESOLVED_SEAT_PARENT
+        );
+        assert_eq!(va.object_states[&ped_id].0.combat, Some(combat));
+        drop((a, b, server));
+    }
+
+    #[test]
+    fn taking_a_law_vehicle_converts_it_to_normal_shared_car() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = id_of(&a);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let ib = id_of(&b);
+
+        a.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        b.send_state(PlayerState {
+            seq: 1,
+            pos: [5.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| {
+            handle.player(ia).is_some_and(|p| p.1.is_some())
+                && handle.player(ib).is_some_and(|p| p.1.is_some())
+        });
+
+        a.wanted_changed(3);
+        assert_eq!(
+            wait_for(&a, |v| v.law_owner == Some(ia)).law_owner,
+            Some(ia)
+        );
+        let model = 0xC09_3000;
+        let car_unit = LawUnit {
+            wanted_tier: 3,
+            target: Some(ia),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        a.share_law(
+            ObjectKind::Vehicle,
+            model,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            car_unit,
+        );
+        let vb = wait_for(&b, |v| v.objects.len() == 1);
+        let car_id = *vb.objects.keys().next().unwrap();
+        assert!(vb.objects[&car_id].is_law());
+        assert_ne!(vb.objects[&car_id].tag & LAW_TAG, 0);
+
+        // Bob enters the police cruiser as driver, then takes ownership.
+        b.send_state(PlayerState {
+            seq: 2,
+            pos: [5.0, 0.0, 0.0],
+            vehicle: model,
+            seat_parent: car_id,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..PlayerState::default()
+        });
+        until(|| handle.seat(ib) == Some(Some((car_id, true))));
+        b.take(car_id);
+
+        let va = wait_for(&a, |v| {
+            v.objects
+                .get(&car_id)
+                .is_some_and(|o| o.owner == ib && !o.is_law())
+        });
+        assert_eq!(va.objects[&car_id].law, None);
+        assert_eq!(va.objects[&car_id].tag & LAW_TAG, 0);
+
+        // Disabling wanted AI clears pursuit authority but keeps the stolen car alive.
+        handle.set_world(|w| w.wanted = Some(false));
+        assert_eq!(wait_for(&a, |v| v.law_owner.is_none()).law_owner, None);
+        assert!(
+            server
+                .objects()
+                .iter()
+                .any(|o| o.id == car_id && o.owner == ib && !o.is_law())
+        );
+        drop((a, b, server));
+    }
+
+    #[test]
+    fn legacy_client_without_law_sync_never_receives_law_authority_but_sees_objects() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let addr = server.addr.to_string();
+
+        let modern = Client::connect(&addr, "modern", Identity::generate().unwrap()).unwrap();
+        let im = id_of(&modern);
+        let legacy_wanted = Client::connect_with_mod_bits(
+            &addr,
+            "wanted-only-client",
+            Identity::generate().unwrap(),
+            Some(world::COMPACT_POSE | world::COMPACT_STATE | world::WANTED),
+        )
+        .unwrap();
+        let il = id_of(&legacy_wanted);
+        let legacy_b192 = Client::connect_with_mod_bits(
+            &addr,
+            "b192-client",
+            Identity::generate().unwrap(),
+            Some(world::COMPACT_POSE | world::COMPACT_STATE),
+        )
+        .unwrap();
+        let ib = id_of(&legacy_b192);
+
+        for (c, x) in [(&modern, 0.0), (&legacy_wanted, 10.0), (&legacy_b192, 20.0)] {
+            c.send_state(PlayerState {
+                seq: 1,
+                pos: [x, 0.0, 0.0],
+                ..PlayerState::default()
+            });
+        }
+        until(|| {
+            [im, il, ib]
+                .into_iter()
+                .all(|id| handle.player(id).is_some_and(|p| p.1.is_some()))
+        });
+        assert_eq!(legacy_wanted.view().mod_bits & world::LAW_SYNC, 0);
+        assert_eq!(legacy_b192.view().mod_bits & world::LAW_SYNC, 0);
+
+        modern.wanted_changed(3);
+        let vm = wait_for(&modern, |v| v.law_owner == Some(im));
+        assert_eq!(vm.law_involved, vec![im]);
+
+        let car_unit = LawUnit {
+            wanted_tier: 3,
+            target: Some(im),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        modern.share_law(
+            ObjectKind::Vehicle,
+            0xC09_4000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            car_unit,
+        );
+        let vl = wait_for(&legacy_wanted, |v| v.objects.len() == 1);
+        let vb = wait_for(&legacy_b192, |v| v.objects.len() == 1);
+        let car_id = *vl.objects.keys().next().unwrap();
+        assert!(vb.objects.contains_key(&car_id));
+
+        // Legacy clients also receive object motion updates, and never receive LawAuthority.
+        modern.send_object_state(
+            car_id,
+            PlayerState {
+                seq: 1,
+                pos: [7.0, 0.0, 0.0],
+                vehicle: 0xC09_4000,
+                ..Default::default()
+            },
+        );
+        assert!(
+            wait_for(&legacy_wanted, |v| v.object_states.contains_key(&car_id))
+                .object_states
+                .contains_key(&car_id)
+        );
+        assert!(
+            wait_for(&legacy_b192, |v| v.object_states.contains_key(&car_id))
+                .object_states
+                .contains_key(&car_id)
+        );
+
+        handle.set_world(|w| w.wanted = Some(false));
+        for c in [&legacy_wanted, &legacy_b192] {
+            let mut seen = Vec::new();
+            c.command("barrier");
+            until(|| {
+                seen.extend(c.events());
+                seen.iter()
+                    .any(|e| matches!(e, Event::Notice(t) if t == "this server runs no resources"))
+            });
+            assert!(
+                !seen.iter().any(|e| matches!(e, Event::LawAuthority { .. })),
+                "legacy client without LAW_SYNC received LawAuthority: {seen:?}",
+            );
+            let v = c.view();
+            assert_eq!((v.law_owner, v.law_cluster_level), (None, 0));
+            assert!(v.law_involved.is_empty());
+        }
+        drop((modern, legacy_wanted, legacy_b192, server));
+    }
+
+    #[test]
+    fn disabling_wanted_ai_removes_active_law_objects_and_clears_authority() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = id_of(&a);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let ib = id_of(&b);
+        until(|| handle.set_zone(ib, 7));
+
+        a.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        b.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| {
+            handle.player(ia).is_some_and(|p| p.1.is_some())
+                && handle.player(ib).is_some_and(|p| p.1.is_some())
+        });
+
+        a.wanted_changed(3);
+        b.wanted_changed(4);
+        let va = wait_for(&a, |v| v.law_owner == Some(ia) && v.law_cluster_level == 3);
+        assert_eq!((va.law_owner, va.law_cluster_level), (Some(ia), 3));
+        let vb = wait_for(&b, |v| v.law_owner == Some(ib) && v.law_cluster_level == 4);
+        assert_eq!((vb.law_owner, vb.law_cluster_level), (Some(ib), 4));
+
+        let unit_a = LawUnit {
+            wanted_tier: 3,
+            target: Some(ia),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        let unit_b = LawUnit {
+            wanted_tier: 4,
+            target: Some(ib),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_5000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            unit_a,
+        );
+        a.share_law(
+            ObjectKind::Ped,
+            0xC09_5001,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            unit_a,
+        );
+        a.spawn_object(ObjectKind::Vehicle, 0x1111_2222, [15.0, 0.0, 0.0], 0.0);
+        b.share_law(
+            ObjectKind::Vehicle,
+            0xC09_6000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            unit_b,
+        );
+        b.share_law(
+            ObjectKind::Ped,
+            0xC09_6001,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            unit_b,
+        );
+        assert_eq!(wait_for(&a, |v| v.objects.len() == 3).objects.len(), 3);
+        assert_eq!(wait_for(&b, |v| v.objects.len() == 2).objects.len(), 2);
+
+        // Zone override disables wanted AI in zone 7 only: zone 7's law units and authority clear.
+        handle.set_zone_wanted(7, Some(false));
+        let vb = wait_for(&b, |v| v.law_owner.is_none() && v.objects.is_empty());
+        assert_eq!((vb.law_owner, vb.law_cluster_level), (None, 0));
+        assert!(vb.law_involved.is_empty());
+        assert!(vb.objects.is_empty());
+        assert_eq!(a.view().law_owner, Some(ia));
+        assert_eq!(a.view().objects.len(), 3);
+
+        // Global disable clears zone 0's law units and authority while keeping Alice's normal car.
+        handle.set_world(|w| w.wanted = Some(false));
+        let va = wait_for(&a, |v| v.law_owner.is_none() && v.objects.len() == 1);
+        assert_eq!((va.law_owner, va.law_cluster_level), (None, 0));
+        assert!(va.law_involved.is_empty());
+        assert_eq!(va.objects.len(), 1);
+        let remaining = va.objects.values().next().unwrap();
+        assert!(!remaining.is_law());
+        assert_eq!(remaining.model, 0x1111_2222);
+        drop((a, b, server));
+    }
+
+    #[test]
+    fn law_share_reach_handoff_caps_and_take_conversion_cap_are_enforced() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let addr = server.addr.to_string();
+
+        let barrier = |c: &Client| {
+            c.command("barrier");
+            assert!(
+                event(
+                    c,
+                    |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")
+                )
+                .is_some()
+            );
+        };
+
+        // Connect Alice first so ia < ib (Alice deterministically wins sticky merge).
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = id_of(&a);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let ib = id_of(&b);
+        assert!(ia < ib);
+
+        a.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        b.send_state(PlayerState {
+            seq: 1,
+            pos: [500.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| {
+            handle.player(ia).is_some_and(|p| p.1.is_some())
+                && handle.player(ib).is_some_and(|p| p.1.is_some())
+        });
+
+        a.wanted_changed(4);
+        b.wanted_changed(3);
+        wait_for(&a, |v| v.law_owner == Some(ia));
+        wait_for(&b, |v| v.law_owner == Some(ib));
+
+        // Out-of-reach (>300 m) and extreme (>100_000 m) law shares are rejected.
+        let veh_unit = LawUnit {
+            wanted_tier: 5,
+            target: Some(999_999),
+            flags: 0,
+            source: None,
+        };
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1000,
+            [350.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            veh_unit,
+        );
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1000,
+            [200_000.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 2,
+            veh_unit,
+        );
+        barrier(&a);
+        assert!(
+            server.objects().is_empty(),
+            "out-of-reach law shares must be rejected"
+        );
+
+        // Alice shares 10 law vehicles + 25 law peds near x=10; Bob shares 5 vehicles + 6 peds at
+        // x=250 (within 300 m of Bob at 500 and within PURSUIT_LEAVE=330 m of Alice at 0).
+        let ped_unit = LawUnit {
+            wanted_tier: 5,
+            target: Some(ia),
+            flags: law_flags::VEHICLE | law_flags::IN_COMBAT,
+            source: None,
+        };
+        for i in 1..=10u32 {
+            a.share_law(
+                ObjectKind::Vehicle,
+                0xC09_1000,
+                [10.0, 0.0, 0.0],
+                0.0,
+                LAW_TAG | (10 + i),
+                veh_unit,
+            );
+        }
+        for i in 1..=25u32 {
+            a.share_law(
+                ObjectKind::Ped,
+                0xC09_2000,
+                [10.0, 0.0, 0.0],
+                0.0,
+                LAW_TAG | (10 + i),
+                ped_unit,
+            );
+        }
+        for i in 1..=5u32 {
+            b.share_law(
+                ObjectKind::Vehicle,
+                0xC09_1001,
+                [250.0, 0.0, 0.0],
+                0.0,
+                LAW_TAG | i,
+                LawUnit {
+                    wanted_tier: 3,
+                    target: Some(ib),
+                    flags: law_flags::VEHICLE,
+                    source: None,
+                },
+            );
+        }
+        for i in 1..=6u32 {
+            b.share_law(
+                ObjectKind::Ped,
+                0xC09_2001,
+                [250.0, 0.0, 0.0],
+                0.0,
+                LAW_TAG | i,
+                LawUnit {
+                    wanted_tier: 3,
+                    target: Some(ib),
+                    flags: law_flags::IN_COMBAT,
+                    source: None,
+                },
+            );
+        }
+        until(|| server.objects().len() == 46);
+
+        // Verify flag normalization, wanted_tier clamping, and invalid target stripping.
+        let sample_veh = server
+            .objects()
+            .into_iter()
+            .find(|o| o.owner == ia && o.kind == ObjectKind::Vehicle)
+            .unwrap();
+        let sample_veh_law = sample_veh.law.unwrap();
+        assert_ne!(sample_veh_law.flags & law_flags::VEHICLE, 0);
+        assert_eq!(sample_veh_law.wanted_tier, 4);
+        assert_eq!(sample_veh_law.target, None);
+        let sample_ped = server
+            .objects()
+            .into_iter()
+            .find(|o| o.owner == ia && o.kind == ObjectKind::Ped)
+            .unwrap();
+        assert_eq!(sample_ped.law.unwrap().flags & law_flags::VEHICLE, 0);
+
+        // Merge Bob into Alice's cluster: Alice wins and inherits up to cap (12 veh / 28 ped),
+        // while Bob's excess unoccupied law units are removed instead of overflowing Alice's cap.
+        b.send_state(PlayerState {
+            seq: 2,
+            pos: [100.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        wait_for(&b, |v| v.law_owner == Some(ia));
+        until(|| server.objects().iter().all(|o| o.owner == ia));
+        let objs = server.objects();
+        let a_vehs = objs
+            .iter()
+            .filter(|o| o.owner == ia && o.is_law() && o.kind == ObjectKind::Vehicle)
+            .count();
+        let a_peds = objs
+            .iter()
+            .filter(|o| o.owner == ia && o.is_law() && o.kind == ObjectKind::Ped)
+            .count();
+        assert_eq!(a_vehs, server::MAX_LAW_VEHICLES_EACH);
+        assert_eq!(a_peds, server::MAX_LAW_PEDS_EACH);
+        assert_eq!(
+            objs.len(),
+            server::MAX_LAW_VEHICLES_EACH + server::MAX_LAW_PEDS_EACH
+        );
+
+        // Take converting a law vehicle rejects when taker already owns MAX_OBJECTS_EACH cars.
+        let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+        let ic = id_of(&c);
+        c.send_state(PlayerState {
+            seq: 1,
+            pos: [10.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| handle.player(ic).is_some_and(|p| p.1.is_some()));
+        for i in 0..server::MAX_OBJECTS_EACH as u64 {
+            c.spawn_object(ObjectKind::Vehicle, 0x5000 + i, [10.0, 0.0, 0.0], 0.0);
+        }
+        let vc = wait_for(&c, |v| {
+            v.objects
+                .values()
+                .filter(|o| o.owner == ic && !o.is_law())
+                .count()
+                == server::MAX_OBJECTS_EACH
+        });
+        let car0 = vc
+            .objects
+            .values()
+            .find(|o| o.owner == ic && !o.is_law())
+            .unwrap()
+            .id;
+
+        c.send_state(PlayerState {
+            seq: 2,
+            pos: [10.0, 0.0, 0.0],
+            vehicle: sample_veh.model,
+            seat_parent: sample_veh.id,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..PlayerState::default()
+        });
+        until(|| handle.seat(ic) == Some(Some((sample_veh.id, true))));
+        c.take(sample_veh.id);
+        barrier(&c);
+        let still_law = server
+            .objects()
+            .into_iter()
+            .find(|o| o.id == sample_veh.id)
+            .unwrap();
+        assert_eq!(still_law.owner, ia, "take must reject at MAX_OBJECTS_EACH");
+        assert!(still_law.is_law());
+
+        // Dropping one normal vehicle lets the take succeed and convert the law vehicle.
+        c.remove_object(car0);
+        wait_for(&c, |v| !v.objects.contains_key(&car0));
+        c.take(sample_veh.id);
+        let vc = wait_for(&c, |v| {
+            v.objects
+                .get(&sample_veh.id)
+                .is_some_and(|o| o.owner == ic && !o.is_law())
+        });
+        assert_eq!(vc.objects[&sample_veh.id].law, None);
+
+        // Taking an already-regular vehicle (converts == false) is also rejected at MAX_OBJECTS_EACH,
+        // and give_up on disconnect removes excess regular cars when the only remaining peer is full.
+        b.spawn_object(ObjectKind::Vehicle, 0x6001, [10.0, 0.0, 0.0], 0.0);
+        let vc = wait_for(&c, |v| v.objects.values().any(|o| o.model == 0x6001));
+        let b_car = vc.objects.values().find(|o| o.model == 0x6001).unwrap().id;
+        c.send_state(PlayerState {
+            seq: 3,
+            pos: [10.0, 0.0, 0.0],
+            vehicle: 0x6001,
+            seat_parent: b_car,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..PlayerState::default()
+        });
+        until(|| handle.seat(ic) == Some(Some((b_car, true))));
+        c.take(b_car);
+        barrier(&c);
+        assert_eq!(
+            server
+                .objects()
+                .into_iter()
+                .find(|o| o.id == b_car)
+                .unwrap()
+                .owner,
+            ib,
+            "regular take must also enforce MAX_OBJECTS_EACH"
+        );
+        // Disconnect Alice first, then Bob: Carol is already at MAX_OBJECTS_EACH, so b_car is removed.
+        drop(a);
+        wait_for(&c, |v| !v.players.contains_key(&ia));
+        drop(b);
+        wait_for(&c, |v| !v.players.contains_key(&ib));
+        until(|| !server.objects().iter().any(|o| o.id == b_car));
+        let c_regular = server
+            .objects()
+            .into_iter()
+            .filter(|o| o.owner == ic && !o.is_law())
+            .count();
+        assert_eq!(c_regular, server::MAX_OBJECTS_EACH);
+        drop((c, server));
+    }
+
+    #[test]
+    fn taking_a_law_ped_is_rejected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = id_of(&a);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let ib = id_of(&b);
+        let legacy = Client::connect_caps(
+            &addr,
+            "legacy",
+            Identity::generate().unwrap(),
+            None,
+            Some(true),
+            false,
+        )
+        .unwrap();
+        let il = id_of(&legacy);
+
+        for (c, x) in [(&a, 0.0), (&b, 2.0), (&legacy, 2.0)] {
+            c.send_state(PlayerState {
+                seq: 1,
+                pos: [x, 0.0, 0.0],
+                ..PlayerState::default()
+            });
+        }
+        until(|| {
+            [ia, ib, il]
+                .into_iter()
+                .all(|id| handle.player(id).is_some_and(|p| p.1.is_some()))
+        });
+
+        a.wanted_changed(3);
+        wait_for(&a, |v| v.law_owner == Some(ia));
+        let ped_unit = LawUnit {
+            wanted_tier: 3,
+            target: Some(ia),
+            flags: law_flags::IN_COMBAT,
+            source: None,
+        };
+        a.share_law(
+            ObjectKind::Ped,
+            0xC09_2000,
+            [2.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            ped_unit,
+        );
+        let vb = wait_for(&b, |v| v.objects.len() == 1);
+        let ped_id = *vb.objects.keys().next().unwrap();
+        wait_for(&legacy, |v| v.objects.contains_key(&ped_id));
+
+        // Neither modern nor legacy peers within 15 m can Take or Remove a law ped.
+        for c in [&b, &legacy] {
+            c.take(ped_id);
+            c.remove_object(ped_id);
+            c.command("barrier");
+            assert!(
+                event(
+                    c,
+                    |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")
+                )
+                .is_some()
+            );
+        }
+        let ped = server
+            .objects()
+            .into_iter()
+            .find(|o| o.id == ped_id)
+            .unwrap();
+        assert_eq!(ped.owner, ia);
+        assert!(ped.is_law());
+        drop((a, b, legacy, server));
+    }
+
+    #[test]
+    fn datagram_object_and_state_sanitize_sp01_cf01_and_aim() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = id_of(&a);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let ib = id_of(&b);
+        let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+        let ic = id_of(&c);
+        until(|| handle.set_zone(ic, 7));
+
+        a.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        b.send_state(PlayerState {
+            seq: 1,
+            pos: [10.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        c.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| {
+            [ia, ib, ic]
+                .into_iter()
+                .all(|id| handle.player(id).is_some_and(|p| p.1.is_some()))
+        });
+
+        a.wanted_changed(4);
+        wait_for(&a, |v| v.law_owner == Some(ia));
+
+        let veh_unit = LawUnit {
+            wanted_tier: 4,
+            target: Some(ia),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        let ped_unit = LawUnit {
+            wanted_tier: 4,
+            target: Some(ia),
+            flags: law_flags::IN_COMBAT,
+            source: None,
+        };
+        a.spawn_object(ObjectKind::Vehicle, 0x1111, [5.0, 0.0, 0.0], 0.0);
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            veh_unit,
+        );
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1000,
+            [100.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 2,
+            veh_unit,
+        );
+        a.share_law(
+            ObjectKind::Ped,
+            0xC09_2000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            ped_unit,
+        );
+        a.share(ObjectKind::Ped, 0x2222, [5.0, 0.0, 0.0], 0.0, 1);
+
+        let vb = wait_for(&b, |v| v.objects.len() == 5);
+        let normal_car = vb.objects.values().find(|o| o.model == 0x1111).unwrap().id;
+        let near_cruiser = vb
+            .objects
+            .values()
+            .find(|o| o.is_law() && o.kind == ObjectKind::Vehicle && o.pos[0] < 50.0)
+            .unwrap()
+            .id;
+        let far_cruiser = vb
+            .objects
+            .values()
+            .find(|o| o.is_law() && o.kind == ObjectKind::Vehicle && o.pos[0] > 50.0)
+            .unwrap()
+            .id;
+        let law_ped = vb
+            .objects
+            .values()
+            .find(|o| o.is_law() && o.kind == ObjectKind::Ped)
+            .unwrap()
+            .id;
+        let civ_ped = vb.objects.values().find(|o| o.model == 0x2222).unwrap().id;
+
+        let base = PlayerState {
+            pos: [5.0, 0.0, 0.0],
+            seat: 0,
+            flags: flags::IN_VEHICLE | flags::SHOOTING,
+            ..PlayerState::default()
+        };
+
+        // 1. Non-law vehicle seat_parent, non-existent CF01 target, extreme aim -> all sanitized.
+        a.send_object_state(
+            law_ped,
+            PlayerState {
+                seq: 1,
+                vehicle: 0x1111,
+                seat_parent: normal_car,
+                aim: [1e38, 0.0, 0.0],
+                combat: Some(CombatState {
+                    flags: combat_flags::IN_COMBAT,
+                    target: 9999,
+                }),
+                ..base
+            },
+        );
+        let s1 = wait_for(&b, |v| {
+            v.object_states
+                .get(&law_ped)
+                .is_some_and(|(s, _)| s.seq >= 1)
+        })
+        .object_states[&law_ped]
+            .0;
+        assert_eq!(s1.seat_parent, UNRESOLVED_SEAT_PARENT);
+        assert_eq!(
+            s1.combat,
+            Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: 0
+            })
+        );
+        assert_eq!(s1.aim, [0.0; 3]);
+
+        // 2. Model mismatch on law cruiser & cross-zone CF01 target -> both sanitized.
+        a.send_object_state(
+            law_ped,
+            PlayerState {
+                seq: 2,
+                vehicle: 0xDEAD,
+                seat_parent: near_cruiser,
+                combat: Some(CombatState {
+                    flags: combat_flags::IN_COMBAT,
+                    target: ic,
+                }),
+                ..base
+            },
+        );
+        let s2 = wait_for(&b, |v| {
+            v.object_states
+                .get(&law_ped)
+                .is_some_and(|(s, _)| s.seq >= 2)
+        })
+        .object_states[&law_ped]
+            .0;
+        assert_eq!(s2.seat_parent, UNRESOLVED_SEAT_PARENT);
+        assert_eq!(
+            s2.combat,
+            Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: 0
+            })
+        );
+
+        // 3. Far (>35 m) law cruiser & NaN aim -> unresolved parent, while in-zone target is preserved.
+        a.send_object_state(
+            law_ped,
+            PlayerState {
+                seq: 3,
+                vehicle: 0xC09_1000,
+                seat_parent: far_cruiser,
+                aim: [f32::NAN, 1.0, 2.0],
+                combat: Some(CombatState {
+                    flags: combat_flags::IN_COMBAT,
+                    target: ib,
+                }),
+                ..base
+            },
+        );
+        let s3 = wait_for(&b, |v| {
+            v.object_states
+                .get(&law_ped)
+                .is_some_and(|(s, _)| s.seq >= 3)
+        })
+        .object_states[&law_ped]
+            .0;
+        assert_eq!(s3.seat_parent, UNRESOLVED_SEAT_PARENT);
+        assert_eq!(s3.aim, [0.0; 3]);
+        assert_eq!(
+            s3.combat,
+            Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: ib
+            })
+        );
+
+        // 4. Valid near law cruiser, matching model, finite in-bounds aim -> preserved.
+        a.send_object_state(
+            law_ped,
+            PlayerState {
+                seq: 4,
+                vehicle: 0xC09_1000,
+                seat_parent: near_cruiser,
+                aim: [10.0, 20.0, 30.0],
+                combat: Some(CombatState {
+                    flags: combat_flags::IN_COMBAT,
+                    target: ib,
+                }),
+                ..base
+            },
+        );
+        let s4 = wait_for(&b, |v| {
+            v.object_states
+                .get(&law_ped)
+                .is_some_and(|(s, _)| s.seq >= 4)
+        })
+        .object_states[&law_ped]
+            .0;
+        assert_eq!(s4.seat_parent, near_cruiser);
+        assert_eq!(s4.aim, [10.0, 20.0, 30.0]);
+        assert_eq!(
+            s4.combat,
+            Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: ib
+            })
+        );
+
+        // 5. Civilian (non-law) ped has both SP01 seat_parent and CF01 combat stripped.
+        a.send_object_state(
+            civ_ped,
+            PlayerState {
+                seq: 1,
+                vehicle: 0xC09_1000,
+                seat_parent: near_cruiser,
+                combat: Some(CombatState {
+                    flags: combat_flags::IN_COMBAT,
+                    target: ib,
+                }),
+                ..base
+            },
+        );
+        let sciv =
+            wait_for(&b, |v| v.object_states.contains_key(&civ_ped)).object_states[&civ_ped].0;
+        assert_eq!(sciv.seat_parent, 0);
+        assert_eq!(sciv.combat, None);
+
+        // 6. Datagram::State sanitizes extreme aim and cross-zone CF01 target.
+        a.send_state(PlayerState {
+            seq: 2,
+            time: 1000,
+            pos: [1.0, 0.0, 0.0],
+            aim: [1e38, 0.0, 0.0],
+            combat: Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: ic,
+            }),
+            ..PlayerState::default()
+        });
+        let sp2 =
+            wait_for(&b, |v| v.states.get(&ia).is_some_and(|(s, _)| s.seq >= 2)).states[&ia].0;
+        assert_eq!(sp2.aim, [0.0; 3]);
+        assert_eq!(
+            sp2.combat,
+            Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: 0
+            })
+        );
+
+        a.send_state(PlayerState {
+            seq: 3,
+            time: 2000,
+            pos: [2.0, 0.0, 0.0],
+            aim: [5.0, 6.0, 7.0],
+            combat: Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: ib,
+            }),
+            ..PlayerState::default()
+        });
+        let sp3 =
+            wait_for(&b, |v| v.states.get(&ia).is_some_and(|(s, _)| s.seq >= 3)).states[&ia].0;
+        assert_eq!(sp3.aim, [5.0, 6.0, 7.0]);
+        assert_eq!(
+            sp3.combat,
+            Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: ib
+            })
+        );
+        drop((a, b, c, server));
+    }
+
+    #[test]
+    fn client_ignores_unnegotiated_and_duplicate_law_authority() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let run_mock = |welcome_bits: Option<u32>,
+                        msgs: Vec<proto::ServerMsg>|
+         -> (Vec<Event>, View) {
+            let (config, _, _) = tls::server_config(None, false).unwrap();
+            let endpoint = rt
+                .block_on(async { quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()) })
+                .unwrap();
+            let at = endpoint.local_addr().unwrap();
+            rt.spawn(async move {
+                let conn = endpoint.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert!(matches!(
+                    proto::read_msg::<proto::ClientMsg>(&mut recv).await,
+                    Ok(Some(proto::ClientMsg::Hello { .. })),
+                ));
+                let challenge = proto::ServerMsg::Challenge {
+                    nonce: tls::hex(&[9; 32]),
+                    fluxer_required: None,
+                    catalogue: None,
+                };
+                proto::write_msg(&mut send, &challenge).await.unwrap();
+                assert!(matches!(
+                    proto::read_msg::<proto::ClientMsg>(&mut recv).await,
+                    Ok(Some(proto::ClientMsg::Proof { .. })),
+                ));
+                let welcome = proto::ServerMsg::Welcome {
+                    id: 1,
+                    players: Vec::new(),
+                    world: World::default(),
+                    objects: Vec::new(),
+                    resources: Vec::new(),
+                    street_session: None,
+                    vehicle_looks: Some(true),
+                    mod_v1: welcome_bits,
+                    things: None,
+                    same_build: None,
+                    console: None,
+                };
+                proto::write_msg(&mut send, &welcome).await.unwrap();
+                for msg in &msgs {
+                    proto::write_msg(&mut send, msg).await.unwrap();
+                }
+                let done = proto::ServerMsg::Notice {
+                    text: "done".into(),
+                };
+                proto::write_msg(&mut send, &done).await.unwrap();
+                conn.closed().await;
+            });
+
+            let c =
+                Client::connect(&at.to_string(), "tester", Identity::generate().unwrap()).unwrap();
+            let mut seen = Vec::new();
+            until(|| {
+                seen.extend(c.events());
+                seen.iter()
+                    .any(|e| matches!(e, Event::Notice(t) if t == "done"))
+            });
+            let view = c.view();
+            drop(c);
+            (seen, view)
+        };
+
+        // 1. Server did NOT negotiate LAW_SYNC: unsolicited LawAuthority is completely ignored.
+        let (seen, view) = run_mock(
+            Some(world::COMPACT_POSE | world::COMPACT_STATE | world::WANTED),
+            vec![proto::ServerMsg::LawAuthority {
+                owner: Some(1),
+                level: 4,
+                involved: vec![1],
+            }],
+        );
+        assert_eq!(view.mod_bits & world::LAW_SYNC, 0);
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::LawAuthority { .. })),
+            "unnegotiated LawAuthority must not emit events: {seen:?}",
+        );
+        assert_eq!((view.law_owner, view.law_cluster_level), (None, 0));
+        assert!(view.law_involved.is_empty());
+
+        // 2. Server negotiated LAW_SYNC: duplicate unchanged packets do not emit duplicate events.
+        let (seen, view) = run_mock(
+            world::offer(),
+            vec![
+                proto::ServerMsg::LawAuthority {
+                    owner: Some(1),
+                    level: 3,
+                    involved: vec![1, 2],
+                },
+                proto::ServerMsg::LawAuthority {
+                    owner: Some(1),
+                    level: 3,
+                    involved: vec![1, 2],
+                },
+                proto::ServerMsg::LawAuthority {
+                    owner: Some(1),
+                    level: 3,
+                    involved: vec![1, 2],
+                },
+                proto::ServerMsg::LawAuthority {
+                    owner: Some(1),
+                    level: 4,
+                    involved: vec![1, 2],
+                },
+                proto::ServerMsg::LawAuthority {
+                    owner: None,
+                    level: 0,
+                    involved: Vec::new(),
+                },
+                proto::ServerMsg::LawAuthority {
+                    owner: None,
+                    level: 0,
+                    involved: Vec::new(),
+                },
+            ],
+        );
+        let law_events: Vec<_> = seen
+            .into_iter()
+            .filter(|e| matches!(e, Event::LawAuthority { .. }))
+            .collect();
+        assert_eq!(
+            law_events,
+            vec![
+                Event::LawAuthority {
+                    owner: Some(1),
+                    level: 3,
+                    involved: vec![1, 2]
+                },
+                Event::LawAuthority {
+                    owner: Some(1),
+                    level: 4,
+                    involved: vec![1, 2]
+                },
+                Event::LawAuthority {
+                    owner: None,
+                    level: 0,
+                    involved: Vec::new()
+                },
+            ],
+        );
+        assert_eq!((view.law_owner, view.law_cluster_level), (None, 0));
+        assert!(view.law_involved.is_empty());
+    }
+
+    #[test]
+    fn quiet_zone_clears_law_objects_and_blocks_law_sharing_until_opted_in() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let ia = id_of(&a);
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let ib = id_of(&b);
+        until(|| handle.set_zone(ia, 7));
+
+        a.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        b.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| {
+            handle.player(ia).is_some_and(|p| p.1.is_some())
+                && handle.player(ib).is_some_and(|p| p.1.is_some())
+        });
+
+        a.wanted_changed(3);
+        b.wanted_changed(3);
+        wait_for(&a, |v| v.law_owner == Some(ia));
+        wait_for(&b, |v| v.law_owner == Some(ib));
+
+        let veh_a = LawUnit {
+            wanted_tier: 3,
+            target: Some(ia),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        let ped_a = LawUnit {
+            wanted_tier: 3,
+            target: Some(ia),
+            flags: law_flags::IN_COMBAT,
+            source: None,
+        };
+        let veh_b = LawUnit {
+            wanted_tier: 3,
+            target: Some(ib),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        let ped_b = LawUnit {
+            wanted_tier: 3,
+            target: Some(ib),
+            flags: law_flags::IN_COMBAT,
+            source: None,
+        };
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            veh_a,
+        );
+        a.share_law(
+            ObjectKind::Ped,
+            0xC09_2000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            ped_a,
+        );
+        b.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            veh_b,
+        );
+        b.share_law(
+            ObjectKind::Ped,
+            0xC09_2000,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            ped_b,
+        );
+        assert_eq!(wait_for(&a, |v| v.objects.len() == 2).objects.len(), 2);
+        assert_eq!(wait_for(&b, |v| v.objects.len() == 2).objects.len(), 2);
+
+        // set_zone_ambient(7, false) clears zone 7's law objects & authority, leaving zone 0 up.
+        handle.set_zone_ambient(7, false);
+        let va = wait_for(&a, |v| v.objects.is_empty() && v.law_owner.is_none());
+        assert!(va.objects.is_empty());
+        assert_eq!((va.law_owner, va.law_cluster_level), (None, 0));
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(b.view().objects.len(), 2);
+        assert_eq!(b.view().law_owner, Some(ib));
+
+        // While quiet without explicit opt-in, law sharing in zone 7 is rejected.
+        a.wanted_changed(3);
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1001,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 2,
+            veh_a,
+        );
+        a.command("barrier");
+        assert!(
+            event(
+                &a,
+                |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")
+            )
+            .is_some()
+        );
+        assert!(a.view().objects.is_empty());
+        assert_eq!(a.view().law_owner, None);
+
+        // Explicit opt-in re-enables law authority and law sharing while zone 7 remains quiet.
+        handle.set_zone_wanted(7, Some(true));
+        wait_for(&a, |v| v.world.is_some_and(|(w, _)| w.effective_wanted()));
+        a.wanted_changed(3);
+        wait_for(&a, |v| v.law_owner == Some(ia));
+        a.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1002,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 3,
+            veh_a,
+        );
+        a.share_law(
+            ObjectKind::Ped,
+            0xC09_2002,
+            [5.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 2,
+            ped_a,
+        );
+        assert_eq!(wait_for(&a, |v| v.objects.len() == 2).objects.len(), 2);
+
+        // Getting busted reconciles law authority immediately and cleans up unoccupied law units.
+        a.busted([0.0, 0.0, 0.0], 3);
+        let va = wait_for(&a, |v| v.law_owner.is_none() && v.objects.is_empty());
+        assert_eq!((va.law_owner, va.law_cluster_level), (None, 0));
+        assert!(va.objects.is_empty());
+        drop((a, b, server));
     }
 }

@@ -28,6 +28,8 @@ pub const EMPTY_WORLD: u32 = 1024;
 pub const STREAM_FILES: u32 = 2048;
 /// Extended wanted/police AI controls, arrest interception, and ped-kill events.
 pub const WANTED: u32 = 4096;
+/// Synchronized law-enforcement units and server pursuit ownership.
+pub const LAW_SYNC: u32 = 8192;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -38,9 +40,10 @@ const ENABLED: u32 = SHOVE
     | RADIO_VOICE
     | EMPTY_WORLD
     | STREAM_FILES
-    | WANTED; // MAP stays off
+    | WANTED
+    | LAW_SYNC; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 12] = [
+const FEATURES: [u32; 13] = [
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -53,6 +56,7 @@ const FEATURES: [u32; 12] = [
     EMPTY_WORLD,
     STREAM_FILES,
     WANTED,
+    LAW_SYNC,
 ];
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
@@ -151,6 +155,7 @@ mod tests {
                     | EMPTY_WORLD
                     | STREAM_FILES
                     | WANTED
+                    | LAW_SYNC
             )
         );
         let old = COMPACT_POSE | COMPACT_STATE;
@@ -158,8 +163,12 @@ mod tests {
         assert_eq!(negotiate(old, offer()), Some(old));
         assert_eq!(accepted(Some(SHARED_WANTED)), Some(SHARED_WANTED));
         assert_eq!(accepted(Some(WANTED)), Some(WANTED));
+        assert_eq!(accepted(Some(LAW_SYNC)), Some(LAW_SYNC));
         assert_eq!(negotiate(WANTED, None), None);
         assert_eq!(negotiate(WANTED, Some(WANTED)), Some(WANTED));
+        assert_eq!(negotiate(LAW_SYNC, None), None);
+        assert_eq!(negotiate(LAW_SYNC, Some(LAW_SYNC)), Some(LAW_SYNC));
+        assert_eq!(negotiate(WANTED, Some(LAW_SYNC)), None);
         assert_eq!(accepted(Some(COMPACT_STATE | SHOVE)), Some(COMPACT_STATE | SHOVE));
         assert_eq!(accepted(None), None);
         assert_eq!(accepted(Some(MAP)), None);
@@ -198,6 +207,7 @@ mod tests {
                     | EMPTY_WORLD
                     | STREAM_FILES
                     | WANTED
+                    | LAW_SYNC
             )
         );
     }
@@ -244,7 +254,7 @@ mod tests {
         assert_eq!(STREAM_FILES.count_ones(), 1);
     }
     #[test]
-    fn wanted_needs_both_sides() {
+    fn wanted_and_law_sync_need_both_sides() {
         let b193 = SHOVE
             | COMPACT_POSE
             | COMPACT_STATE
@@ -256,11 +266,15 @@ mod tests {
         let b194 = b193 | EMPTY_WORLD | STREAM_FILES;
         assert_eq!(accepted(Some(b193)), Some(b193));
         assert_eq!(accepted(Some(b194)), Some(b194));
-        assert_eq!(negotiate(b193, offer()).unwrap() & WANTED, 0);
-        assert_eq!(negotiate(b194, offer()).unwrap() & WANTED, 0);
-        assert_eq!(accepted(offer()).unwrap() & WANTED, WANTED);
+        assert_eq!(negotiate(b193, offer()).unwrap() & (WANTED | LAW_SYNC), 0);
+        assert_eq!(negotiate(b194, offer()).unwrap() & (WANTED | LAW_SYNC), 0);
+        assert_eq!(
+            accepted(offer()).unwrap() & (WANTED | LAW_SYNC),
+            WANTED | LAW_SYNC
+        );
         assert_eq!(offer_without(WANTED).unwrap() & WANTED, 0);
-        assert_eq!(WANTED & (MAP | b194), 0);
+        assert_eq!(offer_without(LAW_SYNC).unwrap() & LAW_SYNC, 0);
+        assert_eq!((WANTED | LAW_SYNC) & (MAP | b194), 0);
     }
     #[test]
     fn snapshot_checks() {

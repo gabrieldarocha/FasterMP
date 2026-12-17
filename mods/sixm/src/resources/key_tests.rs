@@ -447,6 +447,7 @@ fn shared_car(shared: &Rc<RefCell<Shared>>, id: u32, car: [u64; 2], owner: u32) 
         paint: None,
         owner_epoch: 0,
         looks: None,
+        law: None,
     };
     shared.borrow_mut().view.as_mut().unwrap().objects.insert(id, object.clone());
     crate::objects::bind_for_test(&object, Guid { low: car[0], high: car[1] });

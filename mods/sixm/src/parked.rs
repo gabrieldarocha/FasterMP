@@ -81,9 +81,11 @@ fn empty_car(m: &Mod, g: Guid) -> bool {
         && !puppets::is_puppet(g)
         && !crate::is_ours(g)
         && !protected_car(g)
+        && !crate::law::is_shared(g)
         && world::exists(m, g)
         // A clone on its way or a mission vehicle is not ours to take.
         && m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g)).is_some_and(|r| !r.bool())
+        && !(crate::law::is_active() && crate::law::is_law_vehicle(m, g))
         && stationary_and_unoccupied(m, g)
 }
 
@@ -114,7 +116,12 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
     let mine: Vec<(u32, [f32; 3])> = view
         .objects
         .values()
-        .filter(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && Some(o.owner) == view.id)
+        .filter(|o| {
+            o.kind == ObjectKind::Vehicle
+                && !o.is_law()
+                && o.tag & PARKED_TAG != 0
+                && Some(o.owner) == view.id
+        })
         .map(|o| (o.id, view.object_states.get(&o.id).map_or(o.pos, |s| s.0.pos)))
         .collect();
     // Ours that no one needs: off the list, the car staying here.
@@ -216,6 +223,10 @@ pub fn sweep_doubles(m: &Mod) {
     let mut kept: Vec<(u64, Vector3)> = Vec::new();
     let mut swept = 0u32;
     for (g, model, at, is_bound) in cars {
+        if crate::law::is_shared(g) || (crate::law::is_active() && crate::law::is_law_vehicle(m, g))
+        {
+            continue;
+        }
         let twice = kept.iter().any(|(md, c)| *md == model && c.distance(at) < 1.0);
         if !twice || is_bound {
             kept.push((model, at));
@@ -247,9 +258,9 @@ fn sweep_people(m: &Mod) {
             continue;
         }
         let (Some(model), Some(at)) = (world::model_of(m, g), game::coords(m, g)) else { continue };
-        if puppets::is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) {
+        if puppets::is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) || crate::law::is_shared(g) {
             ours.push((model, at));
-        } else {
+        } else if !(crate::law::is_active() && crate::law::is_law_ped(m, g)) {
             others.push((g, model, at));
         }
     }

@@ -158,6 +158,7 @@ impl Sharing {
         }
         if view.mod_bits & SHARED_WANTED == 0
             || !crate::combat::police_allowed_for(view, crate::race::current_lock().is_some())
+            || crate::combat::law_suppressed()
         {
             self.sent = None;
             self.handled = view.shared_wanted.map(|(_, _, _, at)| at);

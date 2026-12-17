@@ -52,6 +52,7 @@ impl Hub {
             || !seated(me, object)
             || !self.objects.contains_key(&object)
             || !self.wanted_enabled_in(me.zone)
+            || me.law_authority.0.is_some_and(|owner| owner != id)
         {
             return;
         }

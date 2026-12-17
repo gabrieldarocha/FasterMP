@@ -813,6 +813,16 @@ struct NpcSending {
 static NPC_SENDING: std::sync::LazyLock<std::sync::Mutex<NpcSending>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(NpcSending::default()));
 
+/// Orders nearby NPC pose candidates: law officers first, then civilian NPCs,
+/// nearest first within each group.
+fn order_npc_poses<T>(entries: &mut [(bool, f32, u32, T)]) {
+    entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+}
+
 /// The poses of the NPCs we run that another player is near enough to see,
 /// for their clones there (`larp_net` object poses: the server passes on
 /// only the owner's, to those near the NPC).
@@ -825,23 +835,35 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
     let others: Vec<[f32; 3]> = view.states.iter()
         .filter(|(id, (_, at))| Some(**id) != view.id && at.elapsed().as_secs() < 3)
         .map(|(_, (st, _))| st.pos).collect();
-    let running = crate::npcs::running();
-    s.rigs.retain(|id, _| running.iter().any(|(r, _)| r == id));
+    let running: Vec<(bool, u32, Guid)> = crate::law::running_peds()
+        .into_iter()
+        .map(|(id, g)| (true, id, g))
+        .chain(
+            crate::npcs::running()
+                .into_iter()
+                .map(|(id, g)| (false, id, g)),
+        )
+        .collect();
+    s.rigs
+        .retain(|id, _| running.iter().any(|(_, r, _)| r == id));
     s.last_round = (running.len(), 0, "no other player");
     if others.is_empty() {
         return;
     }
-    let mut near: Vec<(f32, u32, Guid)> = running.into_iter().filter_map(|(id, g)| {
+    let mut near: Vec<(bool, f32, u32, Guid)> = running.into_iter().filter_map(|(law, id, g)| {
         let c = larp_mod_api::game::coords(m, g)?;
         let d = others.iter().map(|p| (p[0] - c.x).hypot(p[1] - c.y)).fold(f32::INFINITY, f32::min);
-        (d < NPC_AUDIENCE_M).then_some((d, id, g))
+        (d < NPC_AUDIENCE_M).then_some((!law, d, id, g))
     }).collect();
-    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    order_npc_poses(&mut near);
     s.last_round = (s.last_round.0, near.len(), "");
     let now = Instant::now();
     s.resting.retain(|_, until| *until > now);
-    let near: Vec<_> = near.into_iter().filter(|(_, id, _)| !s.resting.contains_key(id)).collect();
-    for (_, id, g) in near.into_iter().take(NPC_PER_ROUND) {
+    let near: Vec<_> = near
+        .into_iter()
+        .filter(|(_, _, id, _)| !s.resting.contains_key(id))
+        .collect();
+    for (_, _, id, g) in near.into_iter().take(NPC_PER_ROUND) {
         let Some(model) = crate::world::model_of(m, g) else { s.no_model += 1; continue };
         let Some((print, locals, _, reach)) = sample(g) else {
             s.no_sample += 1;
@@ -1326,5 +1348,18 @@ mod tests {
         // A rig change takes nothing over.
         let other = Pose { q: vec![id; 2], t: vec![], age: Vec::new() };
         assert!(Pose { q: vec![id, None, None], t: vec![], age: Vec::new() }.held_over(&other, now, now).q[1].is_none());
+    }
+
+    #[test]
+    fn law_officers_get_pose_priority_over_closer_civilian_npcs() {
+        let mut entries = vec![
+            (true, 5.0, 1, ()),
+            (false, 40.0, 2, ()),
+            (true, 12.0, 3, ()),
+            (false, 18.0, 4, ()),
+        ];
+        order_npc_poses(&mut entries);
+        let ids: Vec<u32> = entries.into_iter().map(|(_, _, id, _)| id).collect();
+        assert_eq!(ids, [4, 2, 1, 3]);
     }
 }

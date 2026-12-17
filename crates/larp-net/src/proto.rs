@@ -393,6 +393,55 @@ impl Impact {
     }
 }
 
+/// [`LawUnit::flags`] bits.
+pub mod law_flags {
+    /// Synchronized law-enforcement vehicle.
+    pub const VEHICLE: u8 = 1 << 0;
+    /// Law unit is actively engaged in combat.
+    pub const IN_COMBAT: u8 = 1 << 1;
+    /// Tactical / SWAT / NOOSE unit.
+    pub const TACTICAL: u8 = 1 << 2;
+    /// Airborne law unit (helicopter).
+    pub const AIR: u8 = 1 << 3;
+    pub const ALL: u8 = VEHICLE | IN_COMBAT | TACTICAL | AIR;
+}
+
+/// Metadata identifying a synchronized law-enforcement unit carried on
+/// [`NetObject::law`] and [`ClientMsg::Share`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LawUnit {
+    #[serde(default)]
+    pub wanted_tier: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<u32>,
+    #[serde(default)]
+    pub flags: u8,
+    /// Immutable `(origin_player, street_session)` stamped by the server on
+    /// [`ClientMsg::Share`] so only the original connection can redeem its
+    /// local native handle. Always cleared by [`Self::sanitized`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<(u32, u64)>,
+}
+
+impl LawUnit {
+    /// Clamps [`Self::wanted_tier`] to `0..=MAX_WANTED_LEVEL`, clears
+    /// reserved bits from [`Self::flags`], and resets [`Self::source`] to `None`.
+    #[inline]
+    pub const fn sanitized(self) -> Self {
+        let wanted_tier = if self.wanted_tier > MAX_WANTED_LEVEL {
+            MAX_WANTED_LEVEL
+        } else {
+            self.wanted_tier
+        };
+        Self {
+            wanted_tier,
+            target: self.target,
+            flags: self.flags & law_flags::ALL,
+            source: None,
+        }
+    }
+}
+
 /// A thing every player sees (a car someone spawned). One player owns it:
 /// that player's game moves it and sends its state ([`Datagram::Object`]);
 /// everyone else shows a copy. The server hands it on when its owner
@@ -435,6 +484,10 @@ pub struct NetObject {
     /// Versioned full vehicle appearance (kit, preset, up to 256 fitted mod items).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub looks: Option<VehicleLooks>,
+    /// Synchronized law-enforcement unit metadata, when this object is an
+    /// active law ped or vehicle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub law: Option<LawUnit>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -621,6 +674,23 @@ pub(crate) enum LooksCacheResult {
 }
 
 impl NetObject {
+    /// Whether this object represents a synchronized law-enforcement unit.
+    pub fn is_law(&self) -> bool {
+        self.law.is_some()
+    }
+
+    /// Whether `owner` in `street_session` is the original connection that
+    /// shared this law entity (never true after handoff or reconnect).
+    pub fn claims_local_law(&self, owner: u32, street_session: Option<u64>) -> bool {
+        self.owner == owner
+            && self.owner_epoch == 0
+            && self.tag & LAW_TAG != 0
+            && self.law.is_some_and(|l| {
+                l.source
+                    .is_some_and(|(origin, sess)| origin == owner && street_session == Some(sess))
+            })
+    }
+
     /// Only the source connection can redeem its local parked-handle receipt.
     /// With older servers (no receipt field), retain their original behavior.
     pub fn claims_local_parked(&self, me:u32, session:Option<u64>) -> bool {
@@ -923,7 +993,15 @@ pub enum ClientMsg {
     /// Share an entity our game has already (an NPC of ours): it becomes a
     /// shared object, ours, whose [`NetObject::tag`] is `tag` (ours to
     /// pick, to know it when it comes back).
-    Share { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32 },
+    Share {
+        kind: ObjectKind,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        tag: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        law: Option<LawUnit>,
+    },
     /// Hand object `object` to us (we are at it, say in its driver's seat).
     Take { object: u32 },
     EnrollStreet { session:u64, request:u32, model:u64, pos:[f32;3], heading:f32 },
@@ -1055,6 +1133,12 @@ pub enum ServerMsg {
     },
     /// Clear the player's wanted level (gated by [`crate::world::WANTED`]).
     WantedClear,
+    /// Pursuit cluster authority for this peer's zone (gated by [`crate::world::LAW_SYNC`]).
+    LawAuthority {
+        owner: Option<u32>,
+        level: u8,
+        involved: Vec<u32>,
+    },
 }
 
 /// Real driver control inputs read from a road/bike vehicle's control
@@ -1152,8 +1236,44 @@ pub struct PlayerState {
     /// from an older build that omits it.
     pub lights: Option<VehicleLights>,
     /// The armour the game says the player wears (its own number, 0 when none),
-    /// in the `"AR01"` extension, last; `None` from an older build.
+    /// in the `"AR01"` extension; `None` from an older build.
     pub armour: Option<f32>,
+    /// Discrete combat state in the `"CF01"` extension, strictly last after
+    /// `"AR01"`; `None` when absent or from an older build.
+    pub combat: Option<CombatState>,
+}
+
+/// [`CombatState::flags`] bits.
+pub mod combat_flags {
+    /// Ped is actively engaged in combat.
+    pub const IN_COMBAT: u8 = 1 << 0;
+    /// Ped is fighting from inside a vehicle.
+    pub const VEHICLE_COMBAT: u8 = 1 << 1;
+    /// Ped is taking cover in combat.
+    pub const IN_COVER: u8 = 1 << 2;
+    pub const ALL: u8 = IN_COMBAT | VEHICLE_COMBAT | IN_COVER;
+}
+
+/// Discrete combat state carried in the trailing `"CF01"` datagram extension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CombatState {
+    /// Bit flags from [`combat_flags`].
+    #[serde(default)]
+    pub flags: u8,
+    /// Target player id (`0` if none / unspecified).
+    #[serde(default)]
+    pub target: u32,
+}
+
+impl CombatState {
+    /// Clears reserved bits from [`Self::flags`].
+    #[inline]
+    pub const fn sanitized(self) -> Self {
+        Self {
+            flags: self.flags & combat_flags::ALL,
+            target: self.target,
+        }
+    }
 }
 
 /// Maximum emergency siren level (`0..=5`).
@@ -1235,6 +1355,7 @@ impl Default for PlayerState {
             driver_inputs: None,
             lights: None,
             armour: None,
+            combat: None,
         }
     }
 }
@@ -1527,12 +1648,16 @@ impl Datagram {
         let capacity = match *self {
             Datagram::Echo { .. } => 17,
             Datagram::State { state: s, .. } | Datagram::Object { state: s, .. } => {
-                let parent = matches!(self, Datagram::State { .. }) && s.seat_parent != 0
-                    && s.vehicle != 0 && s.flags & flags::IN_VEHICLE != 0 && s.seat >= -1;
-                STATE_LEN + 8 * usize::from(parent)
+                let parent = s.seat_parent != 0
+                    && s.vehicle != 0
+                    && s.flags & flags::IN_VEHICLE != 0
+                    && s.seat >= -1;
+                STATE_LEN
+                    + 8 * usize::from(parent)
                     + 8 * usize::from(s.driver_inputs.is_some() && s.vehicle != 0)
                     + 6 * usize::from(s.lights.is_some())
                     + 8 * usize::from(s.armour.is_some())
+                    + 9 * usize::from(s.combat.is_some())
             }
         };
         let mut b = Vec::with_capacity(capacity);
@@ -1563,10 +1688,14 @@ impl Datagram {
                 }
                 b.push(s.doors);
                 // Old p11 readers consume the fixed prefix (plus SP01 at STATE_LEN);
-                // an old relay drops trailing extensions. Keep SP01 first so old
-                // builds continue reading seat_parent at STATE_LEN.
-                if matches!(self, Datagram::State { .. }) && s.seat_parent != 0
-                    && s.vehicle != 0 && s.flags & flags::IN_VEHICLE != 0 && s.seat >= -1 {
+                // Build 192 skips SP01 on Datagram::Object and continues reading
+                // DI01/VL01/AR01. Keep SP01 first so old builds continue reading
+                // seat_parent at STATE_LEN.
+                if s.seat_parent != 0
+                    && s.vehicle != 0
+                    && s.flags & flags::IN_VEHICLE != 0
+                    && s.seat >= -1
+                {
                     b.extend_from_slice(b"SP01");
                     b.extend_from_slice(&s.seat_parent.to_le_bytes());
                 }
@@ -1580,11 +1709,17 @@ impl Datagram {
                     b.push(lights.flags);
                     b.push(lights.siren);
                 }
-                // Last: a reader that stops at a tag it does not know has
-                // read every older extension by then.
                 if let Some(armour) = s.armour {
                     b.extend_from_slice(b"AR01");
                     b.extend_from_slice(&armour.to_le_bytes());
+                }
+                // Strictly last: a reader that stops at a tag it does not know has
+                // read every older extension (SP01, DI01, VL01, AR01) by then.
+                if let Some(combat) = s.combat {
+                    let combat = combat.sanitized();
+                    b.extend_from_slice(b"CF01");
+                    b.push(combat.flags);
+                    b.extend_from_slice(&combat.target.to_le_bytes());
                 }
             }
             Datagram::Echo { nonce, sent_micros } => {
@@ -1611,11 +1746,12 @@ impl Datagram {
                 let mut driver_inputs = None;
                 let mut lights = None;
                 let mut armour = None;
+                let mut combat = None;
                 let mut tail = &b[STATE_LEN..];
                 while tail.len() >= 4 {
                     match &tail[..4] {
                         b"SP01" => {
-                            if tag == STATE && vehicle != 0 && state_flags & flags::IN_VEHICLE != 0 && seat >= -1 {
+                            if vehicle != 0 && state_flags & flags::IN_VEHICLE != 0 && seat >= -1 {
                                 if tail.len() < 8 { return None; }
                                 seat_parent = u32::from_le_bytes(tail[4..8].try_into().ok()?);
                                 tail = &tail[8..];
@@ -1649,6 +1785,15 @@ impl Datagram {
                             });
                             tail = &tail[8..];
                         }
+                        b"CF01" => {
+                            if tail.len() < 9 {
+                                return None;
+                            }
+                            let flags = tail[4];
+                            let target = u32::from_le_bytes(tail[5..9].try_into().ok()?);
+                            combat = Some(CombatState { flags, target }.sanitized());
+                            tail = &tail[9..];
+                        }
                         _ => break,
                     }
                 }
@@ -1673,6 +1818,7 @@ impl Datagram {
                     driver_inputs,
                     lights,
                     armour,
+                    combat,
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -2017,6 +2163,7 @@ mod tests {
                 driver_inputs: None,
                 lights: None,
                 armour: None,
+                combat: None,
             },
         };
         assert_eq!(Datagram::decode(&s.encode()), Some(s));
@@ -2076,6 +2223,7 @@ mod tests {
                     driver_inputs: None,
                     lights: None,
                     armour: None,
+                    combat: None,
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -2408,6 +2556,7 @@ mod tests {
             driver_inputs: None,
             lights: None,
             armour: None,
+            combat: None,
             seat: NO_SEAT,
             aim: [0.0; 3],
             doors: 0,
@@ -2483,6 +2632,10 @@ mod tests {
 /// an NPC does (not kept far from everyone) until a driver takes it.
 pub const PARKED_TAG: u32 = 1 << 31;
 
+/// In a shared object's tag: a synchronized law-enforcement ped or vehicle
+/// owned by the active pursuit authority. Disjoint from [`PARKED_TAG`].
+pub const LAW_TAG: u32 = 1 << 30;
+
 #[cfg(test)]
 mod vehicle_paint_tests {
     use super::*;
@@ -2535,7 +2688,7 @@ mod vehicle_paint_tests {
     #[test]
     fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
         let mut o = NetObject { auto_place: true, id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
-            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, looks: None };
+            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, looks: None, law: None };
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!o.cache_paint(1, 1, 77, paint));
         assert!(!o.cache_paint(2, 1, 78, paint));
@@ -2854,6 +3007,7 @@ mod vehicle_paint_tests {
             paint: None,
             owner_epoch: 0,
             looks: None,
+            law: None,
         };
         let v1 = VehicleLooks {
             version: 1,
@@ -2907,6 +3061,7 @@ mod vehicle_paint_tests {
             paint: None,
             owner_epoch: 0,
             looks: None,
+            law: None,
         };
         let cop_car_looks = VehicleLooks {
             version: 1,
@@ -3155,5 +3310,455 @@ mod wanted_compat {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod law_sync_compat {
+    use super::*;
+
+    /// Frozen copy of Build 192's `Datagram::decode` to verify that a Build 192
+    /// reader handles `Datagram::Object` and `Datagram::State` carrying
+    /// `SP01 + DI01 + VL01 + AR01 + CF01` without losing `DI01`, `VL01`, or `AR01`.
+    fn decode_build192(b: &[u8]) -> Option<Datagram> {
+        let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+        let f32_at = |i: usize| u32_at(i).map(f32::from_bits);
+        let u16_at = |i: usize| Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?));
+        let u64_at = |i: usize| Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?));
+        let tag = *b.first()?;
+        match tag {
+            STATE | OBJECT if b.len() >= STATE_LEN => {
+                let state_flags = u16_at(47)?;
+                let vehicle = u64_at(57)?;
+                let seat = *b.get(81)? as i8;
+                let mut seat_parent = 0;
+                let mut driver_inputs = None;
+                let mut lights = None;
+                let mut armour = None;
+                let mut tail = &b[STATE_LEN..];
+                while tail.len() >= 4 {
+                    match &tail[..4] {
+                        b"SP01" => {
+                            if tag == STATE
+                                && vehicle != 0
+                                && state_flags & flags::IN_VEHICLE != 0
+                                && seat >= -1
+                            {
+                                if tail.len() < 8 {
+                                    return None;
+                                }
+                                seat_parent = u32::from_le_bytes(tail[4..8].try_into().ok()?);
+                                tail = &tail[8..];
+                            } else if tail.len() >= 8 {
+                                tail = &tail[8..];
+                            } else {
+                                break;
+                            }
+                        }
+                        b"DI01" => {
+                            if tail.len() < 8 {
+                                return None;
+                            }
+                            if vehicle != 0 {
+                                driver_inputs = Some(DriverInputs::from_bytes([
+                                    tail[4], tail[5], tail[6], tail[7],
+                                ]));
+                            }
+                            tail = &tail[8..];
+                        }
+                        b"VL01" => {
+                            if tail.len() < 6 {
+                                return None;
+                            }
+                            lights = Some(
+                                VehicleLights {
+                                    flags: tail[4],
+                                    siren: tail[5],
+                                }
+                                .sanitized(),
+                            );
+                            tail = &tail[6..];
+                        }
+                        b"AR01" => {
+                            if tail.len() < 8 {
+                                return None;
+                            }
+                            let value = f32::from_le_bytes(tail[4..8].try_into().ok()?);
+                            armour = Some(if value.is_finite() {
+                                value.max(0.0)
+                            } else {
+                                0.0
+                            });
+                            tail = &tail[8..];
+                        }
+                        _ => break,
+                    }
+                }
+                let state = PlayerState {
+                    seq: u32_at(5)?,
+                    time: u32_at(9)?,
+                    pos: [f32_at(13)?, f32_at(17)?, f32_at(21)?],
+                    heading: f32_at(25)?,
+                    speed: f32_at(29)?,
+                    velocity: [f32_at(33)?, f32_at(37)?, f32_at(41)?],
+                    health: u16_at(45)? as i16,
+                    flags: state_flags,
+                    weapon: u64_at(49)?,
+                    vehicle,
+                    model: u64_at(65)?,
+                    pitch: f32_at(73)?,
+                    roll: f32_at(77)?,
+                    seat,
+                    aim: [f32_at(82)?, f32_at(86)?, f32_at(90)?],
+                    doors: *b.get(94)?,
+                    seat_parent,
+                    driver_inputs,
+                    lights,
+                    armour,
+                    combat: None,
+                };
+                let who = u32_at(1)?;
+                Some(if tag == OBJECT {
+                    Datagram::Object { id: who, state }
+                } else {
+                    Datagram::State { from: who, state }
+                })
+            }
+            ECHO => Some(Datagram::Echo {
+                nonce: u64_at(1)?,
+                sent_micros: u64_at(9)?,
+            }),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn build192_preserves_di01_vl01_ar01_when_decoding_object_with_sp01_and_cf01() {
+        let inputs = DriverInputs {
+            steer: 0.0,
+            throttle: 1.0,
+            brake: 0.0,
+            handbrake: true,
+        };
+        let lights = VehicleLights {
+            flags: light_flags::HEADLIGHTS | light_flags::SIREN,
+            siren: 3,
+        };
+        let combat = CombatState {
+            flags: combat_flags::IN_COMBAT | combat_flags::VEHICLE_COMBAT,
+            target: 7,
+        };
+        let s = PlayerState {
+            seq: 42,
+            time: 9_000,
+            pos: [100.0, -200.5, 31.25],
+            heading: 180.0,
+            speed: 22.5,
+            velocity: [0.0, -22.5, 0.0],
+            health: 200,
+            flags: flags::IN_VEHICLE | flags::DRIVER | flags::SHOOTING,
+            weapon: 0x1234_5678,
+            vehicle: 0x9988_7766,
+            seat_parent: 512,
+            model: 0x5544_3322,
+            seat: -1,
+            aim: [105.0, -195.0, 32.0],
+            doors: 0b0000_0010,
+            driver_inputs: Some(inputs),
+            lights: Some(lights),
+            armour: Some(75.0),
+            combat: Some(combat),
+            ..Default::default()
+        };
+
+        // Datagram::Object with SP01 + DI01 + VL01 + AR01 + CF01:
+        let obj = Datagram::Object { id: 99, state: s };
+        let obj_bytes = obj.encode();
+        assert_eq!(obj_bytes.len(), STATE_LEN + 8 + 8 + 6 + 8 + 9);
+        assert_eq!(obj_bytes.capacity(), obj_bytes.len());
+        assert_eq!(&obj_bytes[STATE_LEN..STATE_LEN + 4], b"SP01");
+        assert_eq!(&obj_bytes[STATE_LEN + 8..STATE_LEN + 12], b"DI01");
+        assert_eq!(&obj_bytes[STATE_LEN + 16..STATE_LEN + 20], b"VL01");
+        assert_eq!(&obj_bytes[STATE_LEN + 22..STATE_LEN + 26], b"AR01");
+        assert_eq!(&obj_bytes[STATE_LEN + 30..STATE_LEN + 34], b"CF01");
+        assert_eq!(Datagram::decode(&obj_bytes), Some(obj));
+
+        // Build 192 skips SP01 on Object, keeps DI01 + VL01 + AR01, and stops at CF01.
+        let b192_obj = decode_build192(&obj_bytes);
+        assert_eq!(
+            b192_obj,
+            Some(Datagram::Object {
+                id: 99,
+                state: PlayerState {
+                    seat_parent: 0,
+                    combat: None,
+                    ..s
+                },
+            }),
+        );
+
+        // Datagram::State with SP01 + DI01 + VL01 + AR01 + CF01:
+        let st = Datagram::State { from: 4, state: s };
+        let st_bytes = st.encode();
+        assert_eq!(st_bytes.len(), STATE_LEN + 8 + 8 + 6 + 8 + 9);
+        assert_eq!(st_bytes.capacity(), st_bytes.len());
+        assert_eq!(Datagram::decode(&st_bytes), Some(st));
+        assert_eq!(
+            decode_build192(&st_bytes),
+            Some(Datagram::State {
+                from: 4,
+                state: PlayerState { combat: None, ..s }
+            }),
+        );
+    }
+
+    #[test]
+    fn sp01_on_object_and_cf01_round_trip_sanitize_and_reject_truncation() {
+        let ped_in_cruiser = PlayerState {
+            vehicle: 0xABCD,
+            seat_parent: 77,
+            seat: 0,
+            flags: flags::IN_VEHICLE | flags::AIMING,
+            combat: Some(CombatState {
+                flags: combat_flags::IN_COMBAT | combat_flags::IN_COVER,
+                target: 12,
+            }),
+            ..Default::default()
+        };
+        let obj = Datagram::Object {
+            id: 88,
+            state: ped_in_cruiser,
+        };
+        let bytes = obj.encode();
+        assert_eq!(bytes.len(), STATE_LEN + 8 + 9);
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(&bytes[STATE_LEN..STATE_LEN + 4], b"SP01");
+        assert_eq!(&bytes[STATE_LEN + 8..STATE_LEN + 12], b"CF01");
+        assert_eq!(Datagram::decode(&bytes), Some(obj));
+
+        // Truncated SP01 on Object is rejected.
+        assert_eq!(Datagram::decode(&bytes[..STATE_LEN + 7]), None);
+
+        // Truncated CF01 is rejected for every partial length (4..9 bytes).
+        for partial in 4..9 {
+            assert_eq!(
+                Datagram::decode(&bytes[..STATE_LEN + 8 + partial]),
+                None,
+                "partial={partial}",
+            );
+        }
+
+        // Unknown trailing extension after CF01 is ignored cleanly.
+        let mut with_future = bytes.clone();
+        with_future.extend_from_slice(b"ZZ99\x01\x02\x03\x04");
+        assert_eq!(Datagram::decode(&with_future), Some(obj));
+
+        // On-foot State with CF01 alone (no SP01): roundtrips, survives from_player,
+        // and masks reserved combat_flags bits on both encode and decode.
+        let dirty = CombatState {
+            flags: 0xFF,
+            target: 33,
+        };
+        let clean = dirty.sanitized();
+        assert_eq!(
+            clean,
+            CombatState {
+                flags: combat_flags::ALL,
+                target: 33
+            }
+        );
+        let foot = Datagram::State {
+            from: 0,
+            state: PlayerState {
+                combat: Some(dirty),
+                ..Default::default()
+            },
+        };
+        let mut foot_bytes = foot.encode();
+        assert_eq!(foot_bytes.len(), STATE_LEN + 9);
+        assert_eq!(foot_bytes.capacity(), foot_bytes.len());
+        assert_eq!(foot_bytes[STATE_LEN + 4], combat_flags::ALL);
+        let relayed = Datagram::decode(&foot_bytes).unwrap().from_player(5);
+        assert_eq!(
+            relayed,
+            Datagram::State {
+                from: 5,
+                state: PlayerState {
+                    combat: Some(clean),
+                    ..Default::default()
+                },
+            },
+        );
+        // Dirty bits injected directly on the wire are sanitized on decode too.
+        foot_bytes[STATE_LEN + 4] = 0xFF;
+        assert_eq!(
+            Datagram::decode(&foot_bytes),
+            Some(Datagram::State {
+                from: 0,
+                state: PlayerState {
+                    combat: Some(clean),
+                    ..Default::default()
+                },
+            }),
+        );
+    }
+
+    #[test]
+    fn law_json_fields_keep_build192_wire_shape_and_round_trip() {
+        assert_eq!(LAW_TAG & PARKED_TAG, 0);
+        assert_eq!(LAW_TAG, 1 << 30);
+
+        // NetObject without law serializes identically to Build 192.
+        let old_obj = r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0.0,0.0,0.0],"heading":0.0,"tag":0,"owner_epoch":0}"#;
+        let mut obj: NetObject = serde_json::from_str(old_obj).unwrap();
+        assert_eq!(obj.law, None);
+        assert!(!obj.is_law());
+        let re_encoded = serde_json::to_string(&obj).unwrap();
+        assert_eq!(re_encoded, old_obj);
+        assert!(!re_encoded.contains("law"));
+
+        // NetObject with law roundtrips cleanly and LawUnit::sanitized clamps tier, flags, and source.
+        let unit = LawUnit {
+            wanted_tier: 9,
+            target: Some(4),
+            flags: 0xFF,
+            source: Some((99, 12345)),
+        }
+        .sanitized();
+        assert_eq!(
+            unit,
+            LawUnit {
+                wanted_tier: MAX_WANTED_LEVEL,
+                target: Some(4),
+                flags: law_flags::ALL,
+                source: None,
+            },
+        );
+        obj.law = Some(unit);
+        obj.tag = LAW_TAG | 1;
+        assert!(obj.is_law());
+        let law_json = serde_json::to_string(&obj).unwrap();
+        assert!(!law_json.contains("source"));
+        assert_eq!(serde_json::from_str::<NetObject>(&law_json).unwrap(), obj);
+
+        // ClientMsg::Share with law: None serializes identically to Build 192.
+        let old_share =
+            r#"{"t":"share","kind":"ped","model":42,"pos":[1.0,2.0,3.0],"heading":90.0,"tag":7}"#;
+        let parsed_share: ClientMsg = serde_json::from_str(old_share).unwrap();
+        assert!(matches!(parsed_share, ClientMsg::Share { law: None, .. }));
+        let share_wire = serde_json::to_string(&parsed_share).unwrap();
+        assert_eq!(share_wire, old_share);
+        assert!(!share_wire.contains("law"));
+
+        // ClientMsg::Share with law: Some(...) roundtrips cleanly.
+        let law_share = ClientMsg::Share {
+            kind: ObjectKind::Vehicle,
+            model: 0xBEEF,
+            pos: [10.0, 20.0, 30.0],
+            heading: 45.0,
+            tag: LAW_TAG | 2,
+            law: Some(LawUnit {
+                wanted_tier: 3,
+                target: None,
+                flags: law_flags::VEHICLE | law_flags::TACTICAL,
+                source: None,
+            }),
+        };
+        let law_share_json = serde_json::to_string(&law_share).unwrap();
+        assert!(!law_share_json.contains("target"));
+        assert!(!law_share_json.contains("source"));
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(&law_share_json).unwrap(),
+            law_share
+        );
+
+        // ServerMsg::LawAuthority roundtrips cleanly.
+        let auth = ServerMsg::LawAuthority {
+            owner: Some(2),
+            level: 4,
+            involved: vec![1, 2, 5],
+        };
+        let auth_json = serde_json::to_string(&auth).unwrap();
+        assert_eq!(serde_json::from_str::<ServerMsg>(&auth_json).unwrap(), auth);
+        let cleared = ServerMsg::LawAuthority {
+            owner: None,
+            level: 0,
+            involved: Vec::new(),
+        };
+        let cleared_json = serde_json::to_string(&cleared).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ServerMsg>(&cleared_json).unwrap(),
+            cleared
+        );
+    }
+
+    #[test]
+    fn law_provenance_strips_client_source_and_requires_original_connection() {
+        // Client-supplied source is always stripped by sanitized().
+        let spoofed = LawUnit {
+            wanted_tier: 3,
+            target: Some(2),
+            flags: law_flags::VEHICLE,
+            source: Some((2, 999)),
+        };
+        let clean = spoofed.sanitized();
+        assert_eq!(clean.source, None);
+
+        let mut obj = NetObject {
+            auto_place: false,
+            id: 50,
+            owner: 2,
+            kind: ObjectKind::Vehicle,
+            model: 0xC09_1000,
+            pos: [1.0, 2.0, 3.0],
+            heading: 0.0,
+            tag: LAW_TAG | 1,
+            parked_source: None,
+            street: None,
+            paint_epoch: None,
+            paint: None,
+            owner_epoch: 0,
+            looks: None,
+            law: Some(LawUnit {
+                source: Some((2, 4242)),
+                ..clean
+            }),
+        };
+
+        // Round-trip preserves server-stamped source.
+        let wire = serde_json::to_string(&obj).unwrap();
+        assert!(wire.contains("\"source\":[2,4242]"));
+        assert_eq!(serde_json::from_str::<NetObject>(&wire).unwrap(), obj);
+
+        // Only matching (owner, owner_epoch == 0, LAW_TAG, matching origin & street_session) claims local handle.
+        assert!(obj.claims_local_law(2, Some(4242)));
+        assert!(
+            !obj.claims_local_law(2, Some(4243)),
+            "mismatched session (reconnect)"
+        );
+        assert!(!obj.claims_local_law(2, None), "missing session");
+        assert!(!obj.claims_local_law(3, Some(4242)), "wrong owner");
+
+        // Unstamped source is rejected.
+        let mut unstamped = obj.clone();
+        unstamped.law = Some(clean);
+        assert!(!unstamped.claims_local_law(2, Some(4242)));
+
+        // Missing LAW_TAG or cleared law metadata is rejected.
+        let mut no_tag = obj.clone();
+        no_tag.tag = 1;
+        assert!(!no_tag.claims_local_law(2, Some(4242)));
+        let mut no_law = obj.clone();
+        no_law.law = None;
+        assert!(!no_law.claims_local_law(2, Some(4242)));
+
+        // Handoff to another peer and even handoff back (owner_epoch > 0) never reclaims local handle.
+        obj.assign_owner(3);
+        assert_eq!(obj.owner_epoch, 1);
+        assert!(!obj.claims_local_law(3, Some(4242)));
+        assert!(!obj.claims_local_law(2, Some(4242)));
+        obj.assign_owner(2);
+        assert_eq!(obj.owner_epoch, 2);
+        assert!(!obj.claims_local_law(2, Some(4242)));
     }
 }

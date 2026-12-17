@@ -509,6 +509,7 @@ fn a_car_another_player_drives_is_not_tuned() {
         paint: None,
         owner_epoch: 0,
         looks: None,
+        law: None,
     };
     crate::objects::bind_for_test(
         &car,

@@ -11,7 +11,7 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [AITRANSPORT](AITRANSPORT.md) | 27 | 12 | 0 | 0 |
 | [ANIMSCENE](ANIMSCENE.md) | 3 | 2 | 0 | 0 |
 | [ATTRIBUTE](ATTRIBUTE.md) | 18 | 2 | 0 | 0 |
-| [AUDIO](AUDIO.md) | 290 | 56 | 0 | 0 |
+| [AUDIO](AUDIO.md) | 290 | 57 | 1 | 0 |
 | [BUILTIN](BUILTIN.md) | 3 | 1 | 0 | 0 |
 | [CAMERA](CAMERA.md) | 237 | 63 | 2 | 0 |
 | [CLOCK](CLOCK.md) | 65 | 16 | 2 | 0 |
@@ -55,7 +55,7 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [UIEVENTS](UIEVENTS.md) | 19 | 3 | 0 | 0 |
 | [UILOG](UILOG.md) | 6 | 2 | 0 | 0 |
 | [UNLOCK](UNLOCK.md) | 6 | 4 | 0 | 0 |
-| [VEHICLE](VEHICLE.md) | 623 | 155 | 29 | 4 |
+| [VEHICLE](VEHICLE.md) | 623 | 158 | 32 | 4 |
 | [VOLUME](VOLUME.md) | 98 | 19 | 0 | 1 |
 | [WATER](WATER.md) | 10 | 3 | 0 | 0 |
 | [WEAPON](WEAPON.md) | 215 | 64 | 8 | 0 |

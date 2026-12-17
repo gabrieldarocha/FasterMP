@@ -683,6 +683,19 @@
    "tested": true
   },
   {
+   "name": "IS_VEHICLE_SIREN_AUDIO_ON",
+   "hash": "0xc32047aeeaf9e21b",
+   "return_type": "bool",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    }
+   ],
+   "comment": "title+0x4a8a780 (catalog.tsv: VEHICLE, real, slots v -> q), between IS_VEHICLE_SEAT_FREE and IS_VEHICLE_SIREN_ON in handler order. Queries whether the vehicle's siren audio is on. Not individually live-tested in isolation yet.",
+   "tested": false
+  },
+  {
    "name": "SET_VEHICLE_SIREN",
    "hash": "0xbf8db1700ae93dc1",
    "return_type": "void",
@@ -723,6 +736,40 @@
    ],
    "comment": "title+0x4A8F360 -> worker +0x4AA26A0 (IDA on 1.0.2.1). Sets the emergency light pattern, state 0 (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the state was set can reset it. Tested in the game: states 1 to 5 each switch the emergency lights on, also with nobody in the car, and make no sound; the siren sound comes only from the game's own siren button. State 0 turns the lights off and leaves a sound the button started.",
    "tested": true
+  },
+  {
+   "name": "SET_VEHICLE_HAS_MUTED_SIRENS",
+   "hash": "0xa8f21f3c1960bf50",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    },
+    {
+     "type": "bool",
+     "name": "toggle"
+    }
+   ],
+   "comment": "title+0x4a93600 (catalog.tsv: VEHICLE, real, slots v i -> -), between SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER and SET_VEHICLE_HAS_STRONG_AXLES in handler order. Toggles muted sirens on the vehicle. Not individually live-tested in isolation yet.",
+   "tested": false
+  },
+  {
+   "name": "SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON",
+   "hash": "0x313396396bbc68b5",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    },
+    {
+     "type": "bool",
+     "name": "toggle"
+    }
+   ],
+   "comment": "title+0x4a91a20 (catalog.tsv: VEHICLE, real, slots v i -> -), between SET_VEHICLE_AI_CAN_USE_EXCLUSIVE_SEATS and SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON in handler order. Toggles acting as if the vehicle has its siren on. Not individually live-tested in isolation yet.",
+   "tested": false
   },
   {
    "name": "SET_VEHICLE_CHEAT_POWER_INCREASE",
@@ -2632,6 +2679,25 @@
    ],
    "comment": "`action` is a 32-bit INPUT_* hash, like game_prompt's INPUT_AIM 0xF84FA74F, not a small index. Takes effect for one frame: call it every frame. Used by input.block with control 0. Not called in the game yet: whether control 0 and each hash take effect is unchecked.",
    "refines": true,
+   "tested": false
+  }
+ ],
+ "AUDIO": [
+  {
+   "name": "SET_SIREN_BYPASS_MP_DRIVER_CHECK",
+   "hash": "0x04d0f85b323d4c0b",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    },
+    {
+     "type": "bool",
+     "name": "toggle"
+    }
+   ],
+   "comment": "title+0x4bf93d0 (catalog.tsv: AUDIO, real, slots v i -> -), immediately before SET_SIREN_WITH_NO_DRIVER (title+0x4bf9430) in handler order. Bypasses the multiplayer driver check for vehicle sirens. Not individually live-tested in isolation yet.",
    "tested": false
   }
  ]

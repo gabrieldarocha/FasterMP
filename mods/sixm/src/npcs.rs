@@ -377,10 +377,12 @@ fn ambient(m: &Mod, g: Guid, player: Guid) -> bool {
         && !crate::objects::is_object(g)
         && !crate::is_ours(g)
         && !is_shared(g)
+        && !crate::law::is_shared(g)
         && world::exists(m, g)
         && !is(m, n::IS_ENTITY_A_MISSION_ENTITY, g)
         && !game::in_any_vehicle(m, g).unwrap_or(true)
         && !made_by_a_script(m, g)
+        && !(crate::law::is_active() && crate::law::is_law_ped(m, g))
 }
 
 /// A ped a script made (a mod menu's, to switch its player into) before that
@@ -531,7 +533,7 @@ fn realized_population(m: &Mod, view: &View, now: Instant) -> RealizedPopulation
     let mut by_id = HashMap::new();
     let mut seen_cars = std::collections::HashSet::new();
     for (id, ped, vehicle) in puppets::bound_npc_guids() {
-        let Some(object) = view.objects.get(&id).filter(|o| Some(o.owner) != view.id && o.kind == ObjectKind::Ped) else {continue};
+        let Some(object) = view.objects.get(&id).filter(|o| Some(o.owner) != view.id && o.kind == ObjectKind::Ped && !o.is_law()) else {continue};
         let Some((state, seen)) = view.object_states.get(&id) else {continue};
         if now.saturating_duration_since(*seen) > REPLICA_MAX_AGE || state.flags & flags::DEAD != 0
             || world::existence(m, ped) != Some(true) || world::model_of(m, ped) != Some(object.model) {
@@ -578,7 +580,11 @@ fn leader_coverage(m: &Mod, view: &View, replicas: &RealizedPopulation, leader: 
     let mut expected = [0; LANES];
     let mut ready = [0; LANES];
     let nearby = |p: Vector3| p.distance(here) < COVERAGE_RADIUS;
-    for o in view.objects.values().filter(|o| o.owner == leader) {
+    for o in view
+        .objects
+        .values()
+        .filter(|o| o.owner == leader && !o.is_law())
+    {
         let state = view.object_states.get(&o.id);
         let lane = match o.kind {
             ObjectKind::Ped => {
@@ -674,7 +680,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         lanes[MOVING] || lanes[PARKED], lanes[FOOT]), false);
 
     // Our objects: shares answered, NPCs handed to us, and what went.
-    let ours: Vec<(u32, u32)> = view.objects.values().filter(|o| o.kind == ObjectKind::Ped && o.owner == me).map(|o| (o.id, o.tag)).collect();
+    let ours: Vec<(u32, u32)> = view
+        .objects
+        .values()
+        .filter(|o| o.kind == ObjectKind::Ped && o.owner == me && !o.is_law())
+        .map(|o| (o.id, o.tag))
+        .collect();
     for (id, tag) in &ours {
         if with(|s| s.mine.contains_key(id)) {
             continue;
@@ -955,7 +966,13 @@ pub fn delete_car(m: &Mod, car: Guid) {
 /// The game's own driver of `car`, if it is traffic nothing of ours claims
 /// and our player is not in it.
 fn traffic_driver(m: &Mod, car: Guid, player: Guid) -> Option<Guid> {
-    if puppets::is_puppet(car) || crate::objects::is_object(car) || crate::is_ours(car) || world::vehicle_of(m, player) == Some(car) {
+    if puppets::is_puppet(car)
+        || crate::objects::is_object(car)
+        || crate::is_ours(car)
+        || crate::law::is_shared(car)
+        || world::vehicle_of(m, player) == Some(car)
+        || (crate::law::is_active() && crate::law::is_law_vehicle(m, car))
+    {
         return None;
     }
     let driver = world::ped_in_seat(m, car, -1)?;
@@ -963,16 +980,23 @@ fn traffic_driver(m: &Mod, car: Guid, player: Guid) -> Option<Guid> {
         || puppets::is_puppet(driver)
         || crate::objects::is_object(driver)
         || crate::is_ours(driver)
-        || is(m, n::IS_ENTITY_A_MISSION_ENTITY, driver);
+        || crate::law::is_shared(driver)
+        || is(m, n::IS_ENTITY_A_MISSION_ENTITY, driver)
+        || (crate::law::is_active() && crate::law::is_law_ped(m, driver));
     (!claimed).then_some(driver)
 }
 
 /// A car of the game's own that nothing of ours claims, our player hasn't
 /// used and nobody is in (every seat read as empty), moving.
 fn empty_moving(m: &Mod, car: Guid, player: Guid) -> bool {
-    if puppets::is_puppet(car) || crate::objects::is_object(car) || crate::is_ours(car)
-        || world::vehicle_of(m, player) == Some(car) || crate::parked::protected_car(car)
+    if puppets::is_puppet(car)
+        || crate::objects::is_object(car)
+        || crate::is_ours(car)
+        || crate::law::is_shared(car)
+        || world::vehicle_of(m, player) == Some(car)
+        || crate::parked::protected_car(car)
         || !world::exists(m, car)
+        || (crate::law::is_active() && crate::law::is_law_vehicle(m, car))
     {
         return false;
     }
@@ -1101,7 +1125,7 @@ pub fn apply(m: &Mod, impact: &Impact, source: Option<Guid>) -> bool {
 /// For `mod sixm npcs`.
 pub fn report(view: Option<&View>) -> String {
     let Some(view) = view else { return "not connected".into() };
-    let theirs = view.objects.values().filter(|o| o.kind == ObjectKind::Ped && Some(o.owner) != view.id).count();
+    let theirs = view.objects.values().filter(|o| o.kind == ObjectKind::Ped && Some(o.owner) != view.id && !o.is_law()).count();
     let who = match view.population_leader {
         Some(l) => format!("one world with #{l} and those near"),
         None if view.population_followers > 0 => format!("one world with {} near", view.population_followers),

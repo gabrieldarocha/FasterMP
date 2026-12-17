@@ -78,6 +78,7 @@ mod modeswitch;
 mod net;
 mod noclip;
 mod arrival;
+mod law;
 mod npcs;
 mod map_visibility;
 mod live_pause;
@@ -620,7 +621,11 @@ fn found(m: &Mod, d: &Made) -> Option<Guid> {
         Kind::Ped => world::closest_ped(m, d.at, FIND_RADIUS)?,
         Kind::Vehicle => world::closest_vehicle(m, d.at, FIND_RADIUS, d.model)?,
     };
-    let ours = is_ours(g) || puppets::is_puppet(g) || objects::is_object(g) || npcs::is_shared(g);
+    let ours = is_ours(g)
+        || puppets::is_puppet(g)
+        || objects::is_object(g)
+        || npcs::is_shared(g)
+        || law::is_shared(g);
     let new = Some(g) != d.before && Some(g) != game::player_ped(m) && !ours;
     (new && world::model_of(m, g) == Some(d.model)).then_some(g)
 }

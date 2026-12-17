@@ -69,7 +69,17 @@ const LEAST: f64 = 2400.0;
 const MOST: usize = 2048;
 
 /// What a state says besides the place ([`said`]).
-pub(crate) type Said = (i16, u16, u64, u64, i8, u8, u32, Option<crate::proto::VehicleLights>);
+pub(crate) type Said = (
+    i16,
+    u16,
+    u64,
+    u64,
+    i8,
+    u8,
+    u32,
+    Option<crate::proto::VehicleLights>,
+    Option<crate::proto::CombatState>,
+);
 pub(crate) fn said(s: &crate::proto::PlayerState) -> Said {
     (
         s.health,
@@ -80,6 +90,7 @@ pub(crate) fn said(s: &crate::proto::PlayerState) -> Said {
         s.doors,
         s.seat_parent,
         s.lights.map(crate::proto::VehicleLights::sanitized),
+        s.combat.map(crate::proto::CombatState::sanitized),
     )
 }
 
@@ -310,5 +321,67 @@ mod tests {
         };
         assert_ne!(said(&absent), said(&all_off));
         assert_ne!(said(&all_off), said(&on));
+    }
+
+    #[test]
+    fn said_distinguishes_absent_active_and_target_changes_in_combat_state() {
+        use crate::proto::{CombatState, combat_flags};
+        let absent = PlayerState {
+            health: 200,
+            ..Default::default()
+        };
+        let idle = PlayerState {
+            combat: Some(CombatState::default()),
+            ..absent
+        };
+        let targeting_a = PlayerState {
+            combat: Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: 1,
+            }),
+            ..absent
+        };
+        let targeting_b = PlayerState {
+            combat: Some(CombatState {
+                flags: combat_flags::IN_COMBAT,
+                target: 2,
+            }),
+            ..absent
+        };
+        let dirty = PlayerState {
+            combat: Some(CombatState {
+                flags: 0xFF,
+                target: 2,
+            }),
+            ..absent
+        };
+        let sanitized = PlayerState {
+            combat: Some(CombatState {
+                flags: combat_flags::ALL,
+                target: 2,
+            }),
+            ..absent
+        };
+        assert_ne!(said(&absent), said(&idle));
+        assert_ne!(said(&idle), said(&targeting_a));
+        assert_ne!(said(&targeting_a), said(&targeting_b));
+        assert_eq!(said(&dirty), said(&sanitized));
+
+        let mut w = Waiting::default();
+        w.put(
+            Kind::State(Thing::Object(7), said(&absent)),
+            Bytes::from_static(b"idle"),
+        );
+        w.put(
+            Kind::State(Thing::Object(7), said(&targeting_a)),
+            Bytes::from_static(b"target1"),
+        );
+        w.put(
+            Kind::State(Thing::Object(7), said(&targeting_b)),
+            Bytes::from_static(b"target2"),
+        );
+        for want in ["idle", "target1", "target2"] {
+            assert_eq!(w.take().unwrap().1, want);
+        }
     }
 }

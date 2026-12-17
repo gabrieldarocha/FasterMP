@@ -188,6 +188,7 @@ fn shared_car(id: u32, owner: u32, kind: ObjectKind, car: [u64; 2]) -> NetObject
         paint: None,
         owner_epoch: 0,
         looks: None,
+        law: None,
     };
     crate::objects::bind_for_test(
         &net,

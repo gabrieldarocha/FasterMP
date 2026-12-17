@@ -28,7 +28,7 @@ use crate::feed::{Feed, Thing};
 use crate::identity;
 use crate::outbox::{GATHER, Kind, Lane, Outbox, Said, said};
 use crate::idle::{Go, Idle};
-use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, World, write_msg};
+use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, LAW_TAG, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, World, write_msg};
 use crate::{Error, tls};
 
 #[path = "character_names.rs"]
@@ -222,6 +222,7 @@ pub const IMPACT_LIMIT: Limit = Limit { burst: 30.0, every: Duration::from_milli
 const WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
 const PED_KILLED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
 const SCRIPT_WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(100) };
+const LAW_SHARE_LIMIT: Limit = Limit { burst: 40.0, every: Duration::from_millis(50) };
 const BUSTED_COOLDOWN: Duration = Duration::from_secs(2);
 const BUSTED_REACH: f32 = 50.0;
 const PED_KILLED_REACH: f32 = 150.0;
@@ -249,6 +250,14 @@ pub const MAX_OBJECTS_EACH: usize = 16;
 pub const MAX_PEDS_EACH: usize = 96;
 /// Parked cars one player's game may share at once.
 pub const MAX_PARKED_EACH: usize = 96;
+/// Law-enforcement vehicles one pursuit owner may share at once.
+pub const MAX_LAW_VEHICLES_EACH: usize = 12;
+/// Law-enforcement peds one pursuit owner may share at once.
+pub const MAX_LAW_PEDS_EACH: usize = 28;
+/// Distance (m) within which players join the same pursuit cluster.
+pub const PURSUIT_JOIN: f32 = 260.0;
+/// Hysteresis distance (m) within which players stay in an existing pursuit cluster.
+pub const PURSUIT_LEAVE: f32 = 330.0;
 /// Most times one connection is sent the same files of one resource.
 pub const MAX_SAME_RESOURCE: u8 = 4;
 
@@ -364,8 +373,8 @@ struct Peer {
     last_state_seq: Option<u32>,
     street_session:Option<u64>,
     last_enroll:u32,
-    /// Accepted monotonic Share tags, separate for ped, vehicle and parked vehicle.
-    last_share: [Option<u32>; 3],
+    /// Accepted monotonic Share tags: ped, vehicle, parked vehicle, law ped, law vehicle.
+    last_share: [Option<u32>; 5],
     // Never use the relay-corrected passenger pose to authorize a takeover.
     raw_pose: Option<([f32;3], Instant)>,
     driver_hold: Option<(u32, Instant)>,
@@ -418,7 +427,10 @@ struct Peer {
     wanted_limit: Allowance,
     ped_killed_limit: Allowance,
     script_wanted_allowance: Allowance,
+    law_share_allowance: Allowance,
     busted_at: Option<Instant>,
+    /// Last sent pursuit cluster authority `(owner, level, involved)`.
+    law_authority: (Option<u32>, u8, Vec<u32>),
 }
 
 /// How far (m) a voice carries.
@@ -784,7 +796,10 @@ impl Hub {
                 .objects
                 .values()
                 .filter(|o| {
-                    ambient(o) && self.zone_of(o.owner) == zone && !occupied_parked(self, o)
+                    ambient(o)
+                        && !o.is_law()
+                        && self.zone_of(o.owner) == zone
+                        && !occupied_parked(self, o)
                 })
                 .map(|o| o.id)
                 .collect();
@@ -813,18 +828,38 @@ impl Hub {
                     }
                 }
             }
+            if !on {
+                self.remove_zone_law_objects(zone);
+            }
+            self.reconcile_law_authority();
         }
         gone
     }
 
     fn spawn_object(&mut self, id: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, auto_place: bool) -> (String, Option<ServerMsg>) {
-        if self.objects.values().filter(|o| o.owner == id && !ambient(o)).count() >= MAX_OBJECTS_EACH {
+        if self.objects.values().filter(|o| o.owner == id && !ambient(o) && !o.is_law()).count() >= MAX_OBJECTS_EACH {
             bump(&mut self.object_window.spawn_cap, kind);
             return (format!("#{id} has {MAX_OBJECTS_EACH} objects already"), None);
         }
         let oid = self.next_object;
         self.next_object += 1;
-        let object = NetObject { auto_place: auto_place && kind == ObjectKind::Vehicle, id: oid, owner: id, kind, model, pos, heading, tag: 0, parked_source:None, street:None, paint_epoch: (kind == ObjectKind::Vehicle).then_some(1), paint: None, owner_epoch: 0, looks: None };
+        let object = NetObject {
+            auto_place: auto_place && kind == ObjectKind::Vehicle,
+            id: oid,
+            owner: id,
+            kind,
+            model,
+            pos,
+            heading,
+            tag: 0,
+            parked_source: None,
+            street: None,
+            paint_epoch: (kind == ObjectKind::Vehicle).then_some(1),
+            paint: None,
+            owner_epoch: 0,
+            looks: None,
+            law: None,
+        };
         self.objects.insert(oid, object.clone());
         bump(&mut self.object_window.spawn_ok, kind);
         (format!("#{id} made object {oid} ({kind:?} {model:x})"), Some(ServerMsg::Object { object }))
@@ -926,6 +961,246 @@ impl Hub {
         }
     }
 
+    /// Whether `owner` has capacity under the per-owner synchronized law cap for `kind`.
+    fn can_own_law(&self, owner: u32, kind: ObjectKind) -> bool {
+        let cap = match kind {
+            ObjectKind::Ped => MAX_LAW_PEDS_EACH,
+            ObjectKind::Vehicle => MAX_LAW_VEHICLES_EACH,
+        };
+        self.objects
+            .values()
+            .filter(|o| o.is_law() && o.owner == owner && o.kind == kind)
+            .count()
+            < cap
+    }
+
+    fn can_own_regular(&self, owner: u32) -> bool {
+        self.objects
+            .values()
+            .filter(|o| o.owner == owner && !ambient(o) && !o.is_law())
+            .count()
+            < MAX_OBJECTS_EACH
+    }
+
+    /// Removes all synchronized law-enforcement objects in `zone` and broadcasts removals.
+    fn remove_zone_law_objects(&mut self, zone: u32) {
+        let gone: Vec<u32> = self
+            .objects
+            .values()
+            .filter(|o| o.is_law() && self.zone_of(o.owner) == zone)
+            .map(|o| o.id)
+            .collect();
+        for object in gone {
+            if let Some(o) = self.remove_object(object) {
+                bump(&mut self.object_window.removed, o.kind);
+            }
+            self.tell_zone(zone, 0, &ServerMsg::Removed { object });
+        }
+    }
+
+    /// Recomputes pursuit cluster authority across all zones and emits
+    /// [`ServerMsg::LawAuthority`] to every [`crate::world::LAW_SYNC`] peer whose
+    /// assignment changed.
+    fn reconcile_law_authority(&mut self) {
+        self.reconcile_law_authority_filtered(None, None);
+    }
+
+    fn reconcile_law_authority_filtered(
+        &mut self,
+        only_zone: Option<u32>,
+        exclude_peer: Option<u32>,
+    ) {
+        let base = self.world_now();
+        let input: Vec<LawPeer> = self
+            .peers
+            .iter()
+            .filter(|(id, p)| exclude_peer != Some(**id) && only_zone.is_none_or(|z| p.zone == z))
+            .map(|(&id, p)| {
+                (
+                    id,
+                    p.zone,
+                    p.pos,
+                    p.wanted_level,
+                    p.mod_bits & crate::world::LAW_SYNC != 0,
+                    p.law_authority.0,
+                )
+            })
+            .collect();
+        let next = compute_law_clusters(&input, |zone| {
+            let w = self.world_for_zone(zone, base);
+            w.effective_wanted() && w.effective_max_wanted() > 0
+        });
+        for (&id, authority) in &next {
+            let Some(p) = self.peers.get_mut(&id) else {
+                continue;
+            };
+            if p.law_authority != *authority {
+                p.law_authority = authority.clone();
+                if p.mod_bits & crate::world::LAW_SYNC != 0 {
+                    let (owner, level, involved) = authority.clone();
+                    let _ = p.tx.send(ServerMsg::LawAuthority {
+                        owner,
+                        level,
+                        involved,
+                    });
+                }
+            }
+        }
+        // Reconcile existing law objects owned by any peer in `next` that is no
+        // longer the elected pursuit owner (cluster merge or pursuit end).
+        let stale_law: Vec<(u32, u32, Option<u32>)> = self
+            .objects
+            .values()
+            .filter(|o| o.is_law())
+            .filter_map(|o| {
+                let (new_owner, _, _) = next.get(&o.owner)?;
+                (*new_owner != Some(o.owner)).then_some((o.id, o.owner, *new_owner))
+            })
+            .collect();
+        for (oid, cid, new_owner) in stale_law {
+            let Some(o) = self.objects.get(&oid) else {
+                continue;
+            };
+            let zone = self.zone_of(cid);
+            let can_transfer = new_owner.filter(|&next_owner| {
+                !owner_driving(self, o)
+                    && self.can_own_law(next_owner, o.kind)
+                    && self.peers.get(&next_owner).is_some_and(|p| {
+                        p.zone == zone
+                            && p.mod_bits & crate::world::LAW_SYNC != 0
+                            && p.law_authority.0 == Some(next_owner)
+                            && p.pos.is_some_and(|pos| {
+                                let d = dist(pos, o.pos);
+                                d.is_finite() && d <= PURSUIT_LEAVE
+                            })
+                    })
+            });
+            if let Some(next_owner) = can_transfer {
+                let o = self.objects.get_mut(&oid).expect("object");
+                o.assign_owner(next_owner);
+                let kind = o.kind;
+                let msg = ServerMsg::Object { object: o.clone() };
+                bump(&mut self.object_window.transferred, kind);
+                self.tell_zone(zone, 0, &msg);
+            } else if !occupied_law(self, o) {
+                if let Some(removed) = self.remove_object(oid) {
+                    bump(&mut self.object_window.removed, removed.kind);
+                }
+                self.tell_zone(zone, 0, &ServerMsg::Removed { object: oid });
+            }
+        }
+    }
+
+    /// Reconciles synchronized law objects owned by `id` after a same-key
+    /// reconnect replaced `id`'s `Peer` entry in `zone`. Re-elects authority
+    /// among remaining peers first so an active pursuit owner can take over;
+    /// unoccupied objects with no elected owner in range are removed.
+    fn reconcile_reconnect_law(&mut self, id: u32, zone: u32) {
+        self.reconcile_law_authority_filtered(Some(zone), Some(id));
+        let old_law: Vec<u32> = self
+            .objects
+            .values()
+            .filter(|o| o.owner == id && o.is_law())
+            .map(|o| o.id)
+            .collect();
+        for oid in old_law {
+            let (at, kind) = (self.objects[&oid].pos, self.objects[&oid].kind);
+            let reach = if kind == ObjectKind::Ped {
+                PED_HANDOVER
+            } else {
+                PURSUIT_LEAVE
+            };
+            if let Some(next) = self.nearest_law_handoff(at, id, zone, reach, kind) {
+                let o = self.objects.get_mut(&oid).expect("object");
+                o.assign_owner(next);
+                let msg = ServerMsg::Object { object: o.clone() };
+                bump(&mut self.object_window.transferred, kind);
+                self.tell_zone(zone, id, &msg);
+            } else if !occupied_vehicle(self, &self.objects[&oid]) {
+                self.remove_object(oid);
+                bump(&mut self.object_window.removed, kind);
+                self.tell_zone(zone, id, &ServerMsg::Removed { object: oid });
+            }
+        }
+    }
+
+    /// Nearest eligible pursuit owner in `zone` (excluding `but`) within `reach` metres to
+    /// take over a synchronized law object: requires [`crate::world::LAW_SYNC`], active
+    /// elected pursuit ownership (`law_authority.0 == Some(cid)`), and room under the
+    /// per-owner cap for `kind`. Never hands off to a follower.
+    fn nearest_law_handoff(
+        &self,
+        at: [f32; 3],
+        but: u32,
+        zone: u32,
+        reach: f32,
+        kind: ObjectKind,
+    ) -> Option<u32> {
+        let mut best: Option<(u32, f32)> = None;
+        for (&cid, p) in &self.peers {
+            if cid == but
+                || p.zone != zone
+                || p.mod_bits & crate::world::LAW_SYNC == 0
+                || p.law_authority.0 != Some(cid)
+                || !self.can_own_law(cid, kind)
+            {
+                continue;
+            }
+            let Some(pos) = p.pos else {
+                continue;
+            };
+            let d = dist(pos, at);
+            if !d.is_finite() || d > reach {
+                continue;
+            }
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((cid, d));
+            }
+        }
+        best.map(|(cid, _)| cid)
+    }
+
+    /// Nearest peer in `zone` (excluding `but`) with room under [`MAX_OBJECTS_EACH`] for a
+    /// regular non-ambient, non-law vehicle handoff. When `require_pos` is true, peers without
+    /// a known position are skipped.
+    fn nearest_regular_handoff(
+        &self,
+        object: u32,
+        at: [f32; 3],
+        but: u32,
+        zone: u32,
+        street: bool,
+        reach: f32,
+        require_pos: bool,
+    ) -> Option<u32> {
+        let mut best: Option<(u32, f32)> = None;
+        for (&cid, p) in &self.peers {
+            if cid == but
+                || p.zone != zone
+                || (street && p.street_session.is_none())
+                || self.cull_blocked(object, cid)
+                || !self.can_own_regular(cid)
+            {
+                continue;
+            }
+            let d = match p.pos {
+                Some(q) => {
+                    let d = dist(q, at);
+                    if !d.is_finite() || d > reach {
+                        continue;
+                    }
+                    d
+                }
+                None if require_pos => continue,
+                None => f32::MAX,
+            };
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((cid, d));
+            }
+        }
+        best.map(|(cid, _)| cid)
+    }
+
     /// `id` is going from `zone`: each of its objects goes to the player
     /// there nearest it, or away. An NPC goes on only in a game near it
     /// (whose clone becomes the real one).
@@ -936,12 +1211,34 @@ impl Hub {
             // There is no safe position to hand over until the first owner reports one.
             if self.objects[&oid].auto_place || (self.objects[&oid].street.is_some() && !self.object_relays.contains_key(&oid)) { self.remove_object(oid); removed.push(oid); continue; }
             let at = self.objects[&oid].pos;
-            let reach = match &self.objects[&oid] {
-                o if o.kind == ObjectKind::Ped => PED_HANDOVER,
-                o if ambient(o) => HANDOVER_NEAR,
-                _ => f32::INFINITY,
+            let next_owner = if self.objects[&oid].is_law() {
+                let kind = self.objects[&oid].kind;
+                let reach = if kind == ObjectKind::Ped {
+                    PED_HANDOVER
+                } else {
+                    PURSUIT_LEAVE
+                };
+                self.nearest_law_handoff(at, id, zone, reach, kind)
+            } else if !ambient(&self.objects[&oid]) && !self.script_cars.contains(&oid) {
+                self.nearest_regular_handoff(
+                    oid,
+                    at,
+                    id,
+                    zone,
+                    self.objects[&oid].street.is_some(),
+                    f32::INFINITY,
+                    false,
+                )
+            } else {
+                let reach = match &self.objects[&oid] {
+                    o if o.kind == ObjectKind::Ped => PED_HANDOVER,
+                    o if ambient(o) => HANDOVER_NEAR,
+                    _ => f32::INFINITY,
+                };
+                self.nearest_unblocked(oid, at, id, zone, self.objects[&oid].street.is_some())
+                    .filter(|n| self.peers[n].pos.is_none_or(|p| dist(p, at) <= reach))
             };
-            match self.nearest_unblocked(oid, at, id, zone, self.objects[&oid].street.is_some()).filter(|n| self.peers[n].pos.is_none_or(|p| dist(p, at) <= reach)) {
+            match next_owner {
                 Some(n) => {
                     let o = self.objects.get_mut(&oid).expect("object");
                     o.assign_owner(n);
@@ -976,6 +1273,7 @@ impl Hub {
         // What was seen there goes from their game, and they from the others'.
         let seen: Vec<u32> = self.objects.values().filter(|o| self.zone_of(o.owner) == old).map(|o| o.id).collect();
         self.release_cars((id, self.peers[&id].conn.stable_id()), old);
+        self.reconcile_law_authority_filtered(Some(old), Some(id));
         let (handed, removed) = self.give_up(id, old);
         for object in seen {
             let _ = tx.send(ServerMsg::Removed { object });
@@ -1036,6 +1334,7 @@ impl Hub {
         for o in self.objects.values().filter(|o| o.owner != id && self.zone_of(o.owner) == zone && (o.street.is_none() || (modern && self.object_relays.contains_key(&o.id)))) {
             let _ = tx.send(ServerMsg::Object { object: o.clone() });
         }
+        self.reconcile_law_authority();
         self.sync_things();
         true
     }
@@ -1054,7 +1353,14 @@ impl Hub {
                 .collect();
             let objects = self.objects.values()
                 .filter(|o| o.owner != id && self.zone_of(o.owner) == zone)
-                .filter_map(|o| Some((o.id, near(o.pos)?, o.kind == ObjectKind::Ped, !ambient(o))))
+                .filter_map(|o| {
+                    Some((
+                        o.id,
+                        near(o.pos)?,
+                        o.kind == ObjectKind::Ped,
+                        !ambient(o) || o.is_law(),
+                    ))
+                })
                 .collect();
             if let Some(p) = self.peers.get_mut(&id) {
                 p.feed.rank(now, players, objects);
@@ -1242,7 +1548,9 @@ impl Hub {
     /// [`CULL_FILL`], as the games pick), then the nearest.
     fn heir_for_cull(&mut self, object: u32, culler: u32) -> Option<u32> {
         let o = self.objects.get(&object)?;
-        if o.kind != ObjectKind::Ped || o.street.is_some() || o.auto_place { return None; }
+        if o.kind != ObjectKind::Ped || o.street.is_some() || o.auto_place || o.is_law() {
+            return None;
+        }
         let (at, zone, now) = (o.pos, self.zone_of(culler), Instant::now());
         let blocked = self.cull_blocks.entry(object).or_default();
         blocked.retain(|(_, until)| *until > now);
@@ -1325,20 +1633,47 @@ fn a_take_is_refused_while_the_owner_sits_at_the_wheel() {
     assert!(!at_wheel(false, -1, here, Some((8, -1, s(0))), 7, [1.0, 0.0, 0.0]));
 }
 
+fn occupied_vehicle(h: &Hub, o: &NetObject) -> bool {
+    o.kind == ObjectKind::Vehicle
+        && h.peers.values().any(|p| {
+            h.zone_of(o.owner) == p.zone
+                && p.seat_parent == Some(o.id)
+                && p.driver_at
+                    .into_iter()
+                    .chain(p.passenger_at)
+                    .any(|t| t.elapsed() < Duration::from_secs(2))
+        })
+}
+
 // A parked tag describes creation, not current occupancy. A fresh exact
 // seat receipt must beat ambient retirement (including cross-channel races).
 fn occupied_parked(h: &Hub, o: &NetObject) -> bool {
-    o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && h.peers.values().any(|p|
-        h.zone_of(o.owner) == p.zone && p.seat_parent == Some(o.id)
-            && p.driver_at.into_iter().chain(p.passenger_at).any(|t| t.elapsed() < Duration::from_secs(2)))
+    o.tag & PARKED_TAG != 0 && occupied_vehicle(h, o)
 }
 
-fn share_class(kind: ObjectKind, tag: u32) -> usize {
-    if kind == ObjectKind::Ped { 0 } else if tag & PARKED_TAG != 0 { 2 } else { 1 }
+/// Whether `o` is a synchronized law vehicle with a live occupant or owner driver.
+fn occupied_law(h: &Hub, o: &NetObject) -> bool {
+    o.is_law() && (owner_driving(h, o) || occupied_vehicle(h, o))
+}
+
+fn share_class(kind: ObjectKind, tag: u32, is_law: bool) -> usize {
+    if is_law {
+        if kind == ObjectKind::Ped { 3 } else { 4 }
+    } else if kind == ObjectKind::Ped {
+        0
+    } else if tag & PARKED_TAG != 0 {
+        2
+    } else {
+        1
+    }
 }
 
 fn newer_share_tag(class: usize, last: Option<u32>, tag: u32) -> bool {
-    let mask = if class == 2 { !PARKED_TAG } else { u32::MAX };
+    let mask = match class {
+        2 => !PARKED_TAG,
+        3 | 4 => !(PARKED_TAG | LAW_TAG),
+        _ => u32::MAX,
+    };
     let delta = last.map_or(1, |old| tag.wrapping_sub(old) & mask);
     delta != 0 && delta <= (mask >> 1)
 }
@@ -1813,6 +2148,20 @@ impl Handle {
                 p.wanted_level = max;
             }
         }
+        let disabled_zones: std::collections::BTreeSet<u32> = h
+            .objects
+            .values()
+            .filter(|o| o.is_law())
+            .map(|o| h.zone_of(o.owner))
+            .filter(|&z| {
+                let eff = h.world_for_zone(z, world);
+                !eff.effective_wanted() || eff.effective_max_wanted() == 0
+            })
+            .collect();
+        for zone in disabled_zones {
+            h.remove_zone_law_objects(zone);
+        }
+        h.reconcile_law_authority();
         world
     }
 
@@ -1966,6 +2315,7 @@ impl Handle {
             return false;
         }
         p.wanted_level = clamped;
+        h.reconcile_law_authority();
         true
     }
 
@@ -1987,6 +2337,7 @@ impl Handle {
             return false;
         }
         p.wanted_level = 0;
+        h.reconcile_law_authority();
         true
     }
 
@@ -2029,6 +2380,10 @@ impl Handle {
                 p.wanted_level = max;
             }
         }
+        if disabled || max == 0 {
+            h.remove_zone_law_objects(zone);
+        }
+        h.reconcile_law_authority();
     }
 
     /// The wanted/police AI override for `zone` (`None` inherits the server world).
@@ -2045,7 +2400,18 @@ impl Handle {
             let (at, r) = (p.pos?, p.heading.to_radians());
             ([at[0] - r.sin() * ahead, at[1] + r.cos() * ahead, at[2]], p.heading)
         };
-        let (said, msg) = object_msg(&self.hub, owner, ClientMsg::Spawn { auto_place: true, kind: ObjectKind::Vehicle, model, pos, heading });
+        let (said, msg) = object_msg(
+            &self.hub,
+            owner,
+            None,
+            ClientMsg::Spawn {
+                auto_place: true,
+                kind: ObjectKind::Vehicle,
+                model,
+                pos,
+                heading,
+            },
+        );
         (self.log)(said);
         let msg = msg?;
         let ServerMsg::Object { object } = &msg else { return None };
@@ -2325,6 +2691,7 @@ async fn keep(shared: Shared, log: Log) {
                     told.push((*id, leader, followers));
                 }
             }
+            h.reconcile_law_authority();
             told
         };
         for (id, leader, followers) in told {
@@ -2353,6 +2720,36 @@ async fn keep(shared: Shared, log: Log) {
                 };
                 if due { registry[class] += 1; }
                 let owner_at = h.peers.get(&o.owner).and_then(|p| p.pos);
+                if o.is_law() {
+                    let far_limit = if o.kind == ObjectKind::Ped {
+                        PED_FAR
+                    } else {
+                        HANDOVER_FAR
+                    };
+                    let owner_far = owner_at.is_some_and(|p| dist(p, o.pos) > far_limit);
+                    let occupied = occupied_law(&h, o);
+                    if owner_far && !occupied {
+                        let (owner, at, kind) = (o.owner, o.pos, o.kind);
+                        let near =
+                            h.nearest_law_handoff(at, owner, h.zone_of(owner), PED_HANDOVER, kind);
+                        match near {
+                            Some(n) => {
+                                let o = h.objects.get_mut(&id).expect("object");
+                                o.assign_owner(n);
+                                moved.push(o.clone());
+                            }
+                            None => {
+                                h.remove_object(id);
+                                bump(&mut h.object_window.removed, kind);
+                                if due {
+                                    registry[class] -= 1;
+                                }
+                                gone_peds.push((owner, id));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if ambient(o) {
                     if owner_at.is_some_and(|p| dist(p, o.pos) > PED_FAR) && !occupied_parked(&h, o) {
                         let (owner, at, ped) = (o.owner, o.pos, o.kind == ObjectKind::Ped);
@@ -2383,7 +2780,20 @@ async fn keep(shared: Shared, log: Log) {
                     continue;
                 }
                 let at = o.pos;
-                let near = h.nearest_for(at, o.owner, h.zone_of(o.owner),o.street.is_some()).filter(|n| h.peers[n].pos.is_some_and(|p| dist(p, at) <= HANDOVER_NEAR));
+                let near = if !ambient(o) && !h.script_cars.contains(&id) {
+                    h.nearest_regular_handoff(
+                        id,
+                        at,
+                        o.owner,
+                        h.zone_of(o.owner),
+                        o.street.is_some(),
+                        HANDOVER_NEAR,
+                        true,
+                    )
+                } else {
+                    h.nearest_for(at, o.owner, h.zone_of(o.owner), o.street.is_some())
+                        .filter(|n| h.peers[n].pos.is_some_and(|p| dist(p, at) <= HANDOVER_NEAR))
+                };
                 if let Some(n) = near {
                     let o = h.objects.get_mut(&id).expect("object");
                     o.assign_owner(n);
@@ -2495,6 +2905,219 @@ fn populations_of(at: &[(u32, [f32; 3])], before: &BTreeMap<u32, Option<u32>>) -
             }
         }
     }
+    out
+}
+
+/// Input tuple for [`compute_law_clusters`]:
+/// `(id, zone, pos, wanted_level, law_sync, prev_owner)`.
+pub type LawPeer = (u32, u32, Option<[f32; 3]>, u8, bool, Option<u32>);
+
+/// Output authority for one peer: `(owner, cluster_level, involved_ids)`.
+pub type LawCluster = (Option<u32>, u8, Vec<u32>);
+
+/// Computes pursuit clusters and sticky pursuit-owner election per enabled zone.
+pub fn compute_law_clusters(
+    peers: &[LawPeer],
+    zone_enabled: impl Fn(u32) -> bool,
+) -> BTreeMap<u32, LawCluster> {
+    #[derive(Clone, Copy)]
+    struct Member {
+        id: u32,
+        pos: [f32; 3],
+        wanted_level: u8,
+        prev_owner: Option<u32>,
+    }
+
+    let finite_pos = |pos: Option<[f32; 3]>| pos.filter(|p| p.iter().all(|v| v.is_finite()));
+
+    let mut out: BTreeMap<u32, LawCluster> = peers
+        .iter()
+        .map(|&(id, ..)| (id, (None, 0, Vec::new())))
+        .collect();
+
+    let mut by_zone: BTreeMap<u32, Vec<LawPeer>> = BTreeMap::new();
+    for &peer in peers {
+        by_zone.entry(peer.1).or_default().push(peer);
+    }
+
+    for (zone, group) in by_zone {
+        if !zone_enabled(zone) {
+            continue;
+        }
+        let mut wanted: Vec<Member> = Vec::new();
+        let mut bystanders: Vec<Member> = Vec::new();
+        for (id, _, pos, wanted_level, law_sync, prev_owner) in group {
+            if !law_sync {
+                continue;
+            }
+            let Some(pos) = finite_pos(pos) else {
+                continue;
+            };
+            let wanted_level = wanted_level.min(crate::proto::MAX_WANTED_LEVEL);
+            if wanted_level > 0 {
+                wanted.push(Member {
+                    id,
+                    pos,
+                    wanted_level,
+                    prev_owner,
+                });
+            } else {
+                bystanders.push(Member {
+                    id,
+                    pos,
+                    wanted_level: 0,
+                    prev_owner,
+                });
+            }
+        }
+        if wanted.is_empty() {
+            continue;
+        }
+        wanted.sort_by_key(|m| m.id);
+        bystanders.sort_by_key(|m| m.id);
+
+        // Connected components among wanted peers.
+        let mut comp_of = vec![usize::MAX; wanted.len()];
+        let mut components: Vec<Vec<usize>> = Vec::new();
+        let mut queue = VecDeque::new();
+        for start in 0..wanted.len() {
+            if comp_of[start] != usize::MAX {
+                continue;
+            }
+            let cid = components.len();
+            comp_of[start] = cid;
+            queue.push_back(start);
+            let mut members = Vec::new();
+            while let Some(i) = queue.pop_front() {
+                members.push(i);
+                let pi = wanted[i].pos;
+                for j in 0..wanted.len() {
+                    if comp_of[j] != usize::MAX {
+                        continue;
+                    }
+                    let pj = wanted[j].pos;
+                    let d = dist(pi, pj);
+                    if !d.is_finite() {
+                        continue;
+                    }
+                    let same_prev = wanted[i].prev_owner.is_some()
+                        && wanted[i].prev_owner == wanted[j].prev_owner;
+                    if d <= PURSUIT_JOIN || (same_prev && d <= PURSUIT_LEAVE) {
+                        comp_of[j] = cid;
+                        queue.push_back(j);
+                    }
+                }
+            }
+            components.push(members);
+        }
+
+        // Attach nearby non-wanted law_sync peers to their matching cluster.
+        let mut attached: Vec<Vec<Member>> = vec![Vec::new(); components.len()];
+        for b in bystanders {
+            let bp = b.pos;
+            let mut chosen: Option<usize> = None;
+            if let Some(po) = b.prev_owner {
+                let mut best: Option<(bool, f32, u32, usize)> = None;
+                for (cid, w_idxs) in components.iter().enumerate() {
+                    let has_owner_id = w_idxs.iter().any(|&i| wanted[i].id == po);
+                    let matches_prev =
+                        has_owner_id || w_idxs.iter().any(|&i| wanted[i].prev_owner == Some(po));
+                    if !matches_prev {
+                        continue;
+                    }
+                    let min_d = w_idxs
+                        .iter()
+                        .map(|&i| dist(bp, wanted[i].pos))
+                        .filter(|d| d.is_finite() && *d <= PURSUIT_LEAVE)
+                        .min_by(f32::total_cmp);
+                    let Some(d) = min_d else { continue };
+                    let min_id = w_idxs
+                        .iter()
+                        .map(|&i| wanted[i].id)
+                        .min()
+                        .unwrap_or(u32::MAX);
+                    let candidate = (!has_owner_id, d, min_id, cid);
+                    if best.is_none_or(|cur| {
+                        candidate
+                            .0
+                            .cmp(&cur.0)
+                            .then_with(|| candidate.1.total_cmp(&cur.1))
+                            .then_with(|| candidate.2.cmp(&cur.2))
+                            .is_lt()
+                    }) {
+                        best = Some(candidate);
+                    }
+                }
+                chosen = best.map(|(_, _, _, cid)| cid);
+            }
+            if chosen.is_none() {
+                let mut best: Option<(f32, u32, usize)> = None;
+                for (cid, w_idxs) in components.iter().enumerate() {
+                    for &i in w_idxs {
+                        let d = dist(bp, wanted[i].pos);
+                        if !d.is_finite() || d > PURSUIT_JOIN {
+                            continue;
+                        }
+                        let wid = wanted[i].id;
+                        if best.is_none_or(|(bd, bid, _)| {
+                            d.total_cmp(&bd).then_with(|| wid.cmp(&bid)).is_lt()
+                        }) {
+                            best = Some((d, wid, cid));
+                        }
+                    }
+                }
+                chosen = best.map(|(_, _, cid)| cid);
+            }
+            if let Some(cid) = chosen {
+                attached[cid].push(b);
+            }
+        }
+
+        // Elect sticky owner, cluster level, and involved list for each component.
+        for (cid, w_idxs) in components.into_iter().enumerate() {
+            let wanted_members: Vec<Member> = w_idxs.iter().map(|&i| wanted[i]).collect();
+            let mut all_members = wanted_members.clone();
+            all_members.extend(attached[cid].iter().copied());
+
+            let prev_owners: std::collections::BTreeSet<u32> =
+                wanted_members.iter().filter_map(|w| w.prev_owner).collect();
+
+            // A previous owner retains sticky priority only while it still has wanted_level > 0,
+            // preventing a 0-star peer from starving genuinely wanted players.
+            let sticky_wanted = wanted_members
+                .iter()
+                .filter(|m| prev_owners.contains(&m.id))
+                .map(|m| m.id)
+                .min();
+            let owner = sticky_wanted.unwrap_or_else(|| {
+                wanted_members
+                    .iter()
+                    .min_by_key(|m| (std::cmp::Reverse(m.wanted_level), m.id))
+                    .expect("non-empty cluster")
+                    .id
+            });
+
+            let level = wanted_members
+                .iter()
+                .map(|w| w.wanted_level)
+                .max()
+                .unwrap_or(0);
+            let mut involved: Vec<u32> = all_members.iter().map(|m| m.id).collect();
+            involved.sort_unstable();
+            involved.dedup();
+            if involved.len() > 64 {
+                involved.truncate(64);
+                if !involved.contains(&owner) {
+                    involved[63] = owner;
+                    involved.sort_unstable();
+                }
+            }
+            for m in all_members {
+                out.insert(m.id, (Some(owner), level, involved.clone()));
+            }
+        }
+    }
+
     out
 }
 
@@ -2911,7 +3534,7 @@ fn console_refusal(shared: &Shared, roles: &Roles, id: u32, msg: &ClientMsg) -> 
             Some((format!("#{id} may not remove object {object}: a server script's car"), "A car a server script made can't be dropped.")),
         ClientMsg::Remove { object, .. } => {
             let made = h.objects.get(object).is_some_and(|o| o.kind == ObjectKind::Vehicle
-                && o.street.is_none() && o.parked_source.is_none() && o.tag == 0);
+                && o.street.is_none() && o.parked_source.is_none() && o.tag == 0 && !o.is_law());
             if !made { return None; }
             closed(admin()).map(|tell| (format!("#{id} may not remove object {object} ([console] cars)"), tell))
         }
@@ -2921,46 +3544,184 @@ fn console_refusal(shared: &Shared, roles: &Roles, id: u32, msg: &ClientMsg) -> 
 
 /// Player `id` asks for something with a shared object: an answer to log,
 /// and what to tell everyone.
-fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
+fn object_msg(
+    shared: &Shared,
+    id: u32,
+    session: Option<u64>,
+    msg: ClientMsg,
+) -> (String, Option<ServerMsg>) {
     let mut h = hub(shared);
+    if let Some(session) = session
+        && !h.peers.get(&id).is_some_and(|p| p.session == session)
+    {
+        return (String::new(), None);
+    }
     let result = match msg {
         ClientMsg::Spawn { kind, model, pos, heading, auto_place } => h.spawn_object(id, kind, model, pos, heading, auto_place),
-        ClientMsg::Share { kind, model, pos, heading, tag } => {
-            // Reliable Share commands carry a client-generated serial, not a
-            // model-based identity. A retry/replay must not allocate another
-            // object, even after the first object was handed off or removed.
-            let class = share_class(kind, tag);
-            if !h.peers.get(&id).is_some_and(|p| newer_share_tag(class, p.last_share[class], tag)) {
-                return (String::new(), None);
+        ClientMsg::Share { kind, model, pos, heading, tag, law } => {
+            if let Some(unit) = law {
+                let owner_zone = h.zone_of(id);
+                let zone_world = h.world_for_zone(owner_zone, h.world_now());
+                let Some((authority_level, street_session)) = h
+                    .peers
+                    .get(&id)
+                    .filter(|p| {
+                        zone_world.effective_wanted()
+                            && zone_world.effective_max_wanted() > 0
+                            && p.mod_bits & crate::world::LAW_SYNC != 0
+                            && p.law_authority.0 == Some(id)
+                            && p.street_session.is_some()
+                            && pos.iter().all(|v| v.is_finite() && v.abs() <= 100_000.0)
+                            && p.pos.is_some_and(|at| {
+                                let d = dist(at, pos);
+                                d.is_finite() && d <= 300.0
+                            })
+                    })
+                    .map(|p| (p.law_authority.1, p.street_session.expect("checked")))
+                else {
+                    return (String::new(), None);
+                };
+                if model == 0 || !heading.is_finite() || tag & LAW_TAG == 0 || tag & PARKED_TAG != 0
+                {
+                    return (String::new(), None);
+                }
+                let class = share_class(kind, tag, true);
+                if !h
+                    .peers
+                    .get(&id)
+                    .is_some_and(|p| newer_share_tag(class, p.last_share[class], tag))
+                {
+                    return (String::new(), None);
+                }
+                let allowed = h
+                    .peers
+                    .get_mut(&id)
+                    .is_some_and(|p| p.law_share_allowance.take());
+                if !allowed {
+                    return (String::new(), None);
+                }
+                let full = !h.can_own_law(id, kind);
+                if h.object_window.reject_share(kind, full, tag, &pos) {
+                    return (String::new(), None);
+                }
+                let mut law = unit.sanitized();
+                if kind == ObjectKind::Vehicle {
+                    law.flags |= crate::proto::law_flags::VEHICLE;
+                } else {
+                    law.flags &= !crate::proto::law_flags::VEHICLE;
+                }
+                law.wanted_tier = law
+                    .wanted_tier
+                    .min(zone_world.effective_max_wanted())
+                    .min(authority_level.max(1));
+                if let Some(tid) = law.target
+                    && !h.peers.get(&tid).is_some_and(|p| p.zone == owner_zone)
+                {
+                    law.target = None;
+                }
+                law.source = Some((id, street_session));
+                let oid = h.next_object;
+                h.next_object += 1;
+                let object = NetObject {
+                    auto_place: false,
+                    id: oid,
+                    owner: id,
+                    kind,
+                    model,
+                    pos,
+                    heading,
+                    tag,
+                    parked_source: None,
+                    street: None,
+                    paint_epoch: None,
+                    paint: None,
+                    owner_epoch: 0,
+                    looks: None,
+                    law: Some(law),
+                };
+                h.objects.insert(oid, object.clone());
+                if let Some(peer) = h.peers.get_mut(&id) {
+                    peer.last_share[class] = Some(tag);
+                }
+                bump(&mut h.object_window.share_ok, kind);
+                (String::new(), Some(ServerMsg::Object { object }))
+            } else {
+                if tag & LAW_TAG != 0 {
+                    return (String::new(), None);
+                }
+                // Reliable Share commands carry a client-generated serial, not a
+                // model-based identity. A retry/replay must not allocate another
+                // object, even after the first object was handed off or removed.
+                let class = share_class(kind, tag, false);
+                if !h
+                    .peers
+                    .get(&id)
+                    .is_some_and(|p| newer_share_tag(class, p.last_share[class], tag))
+                {
+                    return (String::new(), None);
+                }
+                let parked = kind == ObjectKind::Vehicle && tag & PARKED_TAG != 0;
+                let have = h
+                    .objects
+                    .values()
+                    .filter(|o| {
+                        o.owner == id
+                            && !o.is_law()
+                            && o.kind == kind
+                            && (kind == ObjectKind::Ped || ambient(o) == parked)
+                    })
+                    .count();
+                let most = match kind {
+                    ObjectKind::Ped => MAX_PEDS_EACH,
+                    _ if parked => MAX_PARKED_EACH,
+                    _ => MAX_OBJECTS_EACH,
+                };
+                if h.object_window.reject_share(kind, have >= most, tag, &pos) {
+                    return (String::new(), None);
+                }
+                if (kind == ObjectKind::Ped || parked) && h.quiet_zones.contains(&h.zone_of(id)) {
+                    bump(&mut h.object_window.share_quiet_zone, kind);
+                    return (String::new(), None);
+                }
+                if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
+                    bump(&mut h.object_window.share_follower_overlap, kind);
+                    return (String::new(), None);
+                }
+                let oid = h.next_object;
+                h.next_object += 1;
+                let object = NetObject {
+                    auto_place: false,
+                    id: oid,
+                    owner: id,
+                    kind,
+                    model,
+                    pos,
+                    heading,
+                    tag,
+                    parked_source: parked.then(|| (id, h.peers[&id].street_session.unwrap_or(0))),
+                    street: None,
+                    paint_epoch: None,
+                    paint: None,
+                    owner_epoch: 0,
+                    looks: None,
+                    law: None,
+                };
+                h.objects.insert(oid, object.clone());
+                if let Some(peer) = h.peers.get_mut(&id) {
+                    peer.last_share[class] = Some(tag);
+                }
+                bump(&mut h.object_window.share_ok, kind);
+                // Shared NPCs come and go by the dozen: not logged.
+                (String::new(), Some(ServerMsg::Object { object }))
             }
-            let parked = kind == ObjectKind::Vehicle && tag & PARKED_TAG != 0;
-            let have = h.objects.values().filter(|o| o.owner == id && o.kind == kind && (kind == ObjectKind::Ped || ambient(o) == parked)).count();
-            let most = match kind {
-                ObjectKind::Ped => MAX_PEDS_EACH,
-                _ if parked => MAX_PARKED_EACH,
-                _ => MAX_OBJECTS_EACH,
-            };
-            if h.object_window.reject_share(kind, have >= most, tag, &pos) {
-                return (String::new(), None);
-            }
-            if (kind == ObjectKind::Ped || parked) && h.quiet_zones.contains(&h.zone_of(id)) {
-                bump(&mut h.object_window.share_quiet_zone, kind);
-                return (String::new(), None);
-            }
-            if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
-                bump(&mut h.object_window.share_follower_overlap, kind);
-                return (String::new(), None);
-            }
-            let oid = h.next_object;
-            h.next_object += 1;
-            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
-            h.objects.insert(oid, object.clone());
-            if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
-            bump(&mut h.object_window.share_ok, kind);
-            // Shared NPCs come and go by the dozen: not logged.
-            (String::new(), Some(ServerMsg::Object { object }))
         }
         ClientMsg::Take { object } => {
+            if h.objects
+                .get(&object)
+                .is_some_and(|o| o.kind != ObjectKind::Vehicle)
+            {
+                return (String::new(), None);
+            }
             let zone = h.zone_of(id);
             if h.objects.get(&object).is_some_and(|o|o.auto_place || (o.street.is_some() && !h.object_relays.contains_key(&object))){return (String::new(),None);}
             if h.objects.get(&object).is_some_and(|o|o.street.is_some()) && !h.peers.get(&id).is_some_and(|p|p.street_session.is_some()) {return (String::new(),None);}
@@ -2982,6 +3743,15 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                 && claimant.street_session.is_some()
                 && !(claimant.seat_parent==Some(object) && claimant.driver_at.is_some_and(|t|t.elapsed()<Duration::from_secs(2)))
             {return (String::new(),None)}
+            if h.objects.get(&object).is_some_and(|o| o.owner != id)
+                && !h.script_cars.contains(&object)
+                && !h.can_own_regular(id)
+            {
+                return (
+                    format!("#{id} has {MAX_OBJECTS_EACH} objects already"),
+                    None,
+                );
+            }
             let Some(o) = h.objects.get_mut(&object) else { return (format!("#{id} asked for object {object}, gone"), None) };
             if o.owner == id {
                 return (String::new(), None);
@@ -2992,12 +3762,19 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             o.assign_owner(id);
             // A driver's now: kept like any car.
             o.tag &= !PARKED_TAG;
+            if o.kind == ObjectKind::Vehicle && o.is_law() {
+                o.law = None;
+                o.tag &= !LAW_TAG;
+            }
             let updated = o.clone();
             bump(&mut h.object_window.transferred, updated.kind);
             (format!("object {object} taken by #{id}"), Some(ServerMsg::Object { object: updated }))
         }
         ClientMsg::Remove { object, culled } => {
-            if h.objects.get(&object).is_some_and(|o| o.owner == id && !occupied_parked(&h, o)) {
+            if h.objects
+                .get(&object)
+                .is_some_and(|o| o.owner == id && !occupied_parked(&h, o) && !occupied_law(&h, o))
+            {
                 // The owner's game culled an NPC: another game that sees it
                 // keeps it, and its copy there becomes the real one.
                 if culled == Some(true) && let Some(heir) = h.heir_for_cull(object, id) {
@@ -3568,7 +4345,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             last_state_seq: None,
             street_session,
             last_enroll:0,
-            last_share:[None;3],
+            last_share:[None; 5],
             raw_pose:None,
             driver_hold:None,
             seat_parent: None,
@@ -3603,8 +4380,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             wanted_limit: Allowance::new(Some(WANTED_LIMIT)),
             ped_killed_limit: Allowance::new(Some(PED_KILLED_LIMIT)),
             script_wanted_allowance: Allowance::new(Some(SCRIPT_WANTED_LIMIT)),
+            law_share_allowance: Allowance::new(Some(LAW_SHARE_LIMIT)),
             busted_at: None,
+            law_authority: (None, 0, Vec::new()),
         });
+        if let Some(prev) = &stale {
+            h.reconcile_reconnect_law(id, prev.zone);
+        }
         // Serialize the tail and initial looks with all later zone updates.
         let tx = &h.peers[&id].tx;
         let visible = h.objects.values().filter(|o| h.zone_of(o.owner) == zone
@@ -3659,6 +4441,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         };
         peer.announced = true;
         h.tell_zone(h.zone_of(id), id, &ServerMsg::Joined { player: me.clone() });
+        h.reconcile_law_authority();
     }
     let scripts = || hub(&shared).scripts.clone();
     if let Some(s) = scripts() {
@@ -3941,14 +4724,14 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             else {let _=p.tx.send(ServerMsg::StreetDenied{request});} continue
                         }
                         if !street_limit.take() || request==0 || request<=p.last_enroll || model==0 || !heading.is_finite() || !pos.iter().all(|v|v.is_finite()) ||
-                           h.objects.values().filter(|o|o.owner==id && !ambient(o)).count()>=MAX_OBJECTS_EACH {
+                           h.objects.values().filter(|o|o.owner==id && !ambient(o) && !o.is_law()).count()>=MAX_OBJECTS_EACH {
                             let _=p.tx.send(ServerMsg::StreetDenied{request}); continue
                         }
                         h.peers.get_mut(&id).unwrap().last_enroll=request;
                         let oid=h.next_object;
                         h.next_object+=1;
                         let object=NetObject { auto_place: false,id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
-                            parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,looks:None};
+                            parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,looks:None,law:None};
                         h.objects.insert(oid,object.clone());
                         // Nothing is visible to observers until the original handle has produced a real baseline.
                         let _=origin.send(ServerMsg::Object{object});
@@ -4012,7 +4795,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             send_to(&shared, id, ServerMsg::Notice { text: tell.into() });
                             continue;
                         }
-                        let (said, _) = object_msg(&shared, id, m);
+                        let (said, _) = object_msg(&shared, id, Some(session), m);
                         if !said.is_empty() {
                             log(said);
                         }
@@ -4043,6 +4826,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 let previous = p.wanted_level;
                                 p.wanted_level = clamped;
                                 let info = p.info.clone();
+                                h.reconcile_law_authority();
                                 h.scripts.clone().map(|s| (s, info, clamped, previous))
                             }
                         };
@@ -4094,6 +4878,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             p.wanted_level = 0;
                             p.wanted = None;
                             let info = p.info.clone();
+                            h.reconcile_law_authority();
                             h.scripts.clone().map(|s| (s, info, wanted))
                         };
                         if let Some((s, info, wanted)) = notify {
@@ -4248,6 +5033,19 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 || peer.last_state_seq.is_some_and(|prev| {
                                     let d=state.seq.wrapping_sub(prev); d==0 || d >= 1u32<<31
                                 }) { continue; }
+                            let peer_zone = peer.zone;
+                            if state.aim.iter().any(|v| !v.is_finite() || v.abs() > 100_000.0) {
+                                state.aim = [0.0; 3];
+                            }
+                            if let Some(combat) = &mut state.combat
+                                && combat.target != 0
+                                && !h
+                                    .peers
+                                    .get(&combat.target)
+                                    .is_some_and(|p| p.zone == peer_zone)
+                            {
+                                combat.target = 0;
+                            }
                             // A passenger's independent world pose is not the authority on
                             // where the car is. Admit new links near the car; maintain an
                             // already-admitted link using the owner's accepted pose when fresh.
@@ -4300,6 +5098,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             peer.passenger_at=(admitted.is_some() && state.seat>=0).then(Instant::now);
                             peer.car=(state.vehicle!=0 && state.flags & crate::proto::flags::IN_VEHICLE!=0)
                                 .then(|| (state.vehicle, state.seat==-1 && state.flags & driving==driving, state.seat, Instant::now()));
+                            let first_pos = peer.pos.is_none();
+                            let has_wanted = peer.wanted_level > 0;
                             peer.pos=Some(state.pos);
                             peer.weapon=state.weapon;
                             peer.heading=state.heading;
@@ -4308,6 +5108,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             if peer.things.is_some() && before!=peer.things_ready {
                                 if peer.things_ready!=Some(true) { h.retire_things(id); }
                                 h.sync_things();
+                            }
+                            if first_pos && has_wanted {
+                                h.reconcile_law_authority();
                             }
                             // Standing still: one now and then (crate::idle). The
                             // server's own record above is kept up all the same.
@@ -4347,12 +5150,53 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 None
                             } else if let Some(seq) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq) {
                                 state.seq = seq;
+                                if state.aim.iter().any(|v| !v.is_finite() || v.abs() > 100_000.0) {
+                                    state.aim = [0.0; 3];
+                                }
+                                let (kind, is_law, owner_zone) = {
+                                    let o = &h.objects[&oid];
+                                    (o.kind, o.is_law(), h.zone_of(o.owner))
+                                };
+                                if !is_law || kind != ObjectKind::Ped {
+                                    state.seat_parent = 0;
+                                    state.combat = None;
+                                } else {
+                                    if state.seat_parent != 0 || state.vehicle != 0 {
+                                        let valid_parent = state.seat_parent != 0
+                                            && h.objects.get(&state.seat_parent).is_some_and(
+                                                |parent| {
+                                                    parent.kind == ObjectKind::Vehicle
+                                                        && parent.is_law()
+                                                        && parent.model == state.vehicle
+                                                        && h.zone_of(parent.owner) == owner_zone
+                                                        && parent.pos.iter().all(|c| c.is_finite())
+                                                        && {
+                                                            let d = dist(parent.pos, state.pos);
+                                                            d.is_finite() && d <= 35.0
+                                                        }
+                                                },
+                                            );
+                                        if !valid_parent {
+                                            state.seat_parent =
+                                                crate::proto::UNRESOLVED_SEAT_PARENT;
+                                        }
+                                    }
+                                    if let Some(combat) = &mut state.combat
+                                        && combat.target != 0
+                                        && !h
+                                            .peers
+                                            .get(&combat.target)
+                                            .is_some_and(|p| p.zone == owner_zone)
+                                    {
+                                        combat.target = 0;
+                                    }
+                                }
                                 let o = h.objects.get_mut(&oid).expect("registered object");
                                 let placed = std::mem::take(&mut o.auto_place);
                                 o.pos = state.pos;
                                 o.heading = state.heading;
                                 let street=o.street.is_some();
-                                if o.kind == ObjectKind::Ped {
+                                if kind == ObjectKind::Ped {
                                     use crate::proto::flags::{DRIVER, IN_VEHICLE};
                                     let driving = state.vehicle != 0 && state.seat == -1
                                         && state.flags & (DRIVER | IN_VEHICLE) == (DRIVER | IN_VEHICLE);
@@ -4483,6 +5327,7 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
             h.ids.remove(&me.key);
         }
         h.release_cars((id, connection), zone);
+        h.reconcile_law_authority();
         let (handed, removed) = h.give_up(id, zone);
         if peer.announced { h.tell_zone(zone, id, &ServerMsg::Left { id }); }
         for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
@@ -4500,13 +5345,13 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 #[test]
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     use crate::world::{
-        CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, COMPACT_VOICE, EMPTY_WORLD, LARGE_LOOKS,
+        CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, COMPACT_VOICE, EMPTY_WORLD, LARGE_LOOKS, LAW_SYNC,
         RADIO_VOICE, SHARED_WANTED, SHOVE, STREAM_FILES, WANTED, offer,
     };
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | WANTED));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | WANTED | LAW_SYNC));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);
@@ -4575,6 +5420,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
             parts: (0..64).map(|j| (1234567890 + j, 2234567890 + j)).collect(),
             ..VehicleLooks::default()
         }),
+        law: None,
     }).collect();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut small = envelope(Vec::new());
@@ -4764,6 +5610,867 @@ fn a_chosen_start_zone_is_for_new_connections_only() {
         join_zone("new", None, Some((u32::MAX, false)), 1),
         Some(u32::MAX)
     );
+}
+
+#[cfg(test)]
+mod law_cluster_tests {
+    use super::*;
+
+    #[test]
+    fn clusters_join_split_with_hysteresis_and_keep_sticky_owner() {
+        let p = |x: f32| Some([x, 0.0, 0.0]);
+        // Two wanted peers within PURSUIT_JOIN form one cluster; highest wanted level wins.
+        let peers = [
+            (1, 0, p(0.0), 2, true, None),
+            (2, 0, p(100.0), 4, true, None),
+            (3, 0, p(200.0), 0, true, None), // bystander within 260m of #2
+            (4, 0, p(50.0), 5, false, None), // legacy peer without LAW_SYNC
+            (5, 0, p(800.0), 0, true, None), // far bystander
+            (6, 0, None, 3, true, None),     // wanted peer with no pos -> ignored
+            (7, 1, p(0.0), 4, true, None),   // wanted peer in disabled zone 1
+        ];
+        let res = compute_law_clusters(&peers, |z| z == 0);
+        assert_eq!(res[&1], (Some(2), 4, vec![1, 2, 3]));
+        assert_eq!(res[&2], (Some(2), 4, vec![1, 2, 3]));
+        assert_eq!(res[&3], (Some(2), 4, vec![1, 2, 3]));
+        assert_eq!(res[&4], (None, 0, Vec::new()));
+        assert_eq!(res[&5], (None, 0, Vec::new()));
+        assert_eq!(res[&6], (None, 0, Vec::new()));
+        assert_eq!(res[&7], (None, 0, Vec::new()));
+
+        // Sticky owner: #1 rises to level 5 and moves to 300m (between JOIN=260 and LEAVE=330);
+        // because they previously shared owner #2, cluster holds and #2 stays owner.
+        // Bystander #3 moves to 320m from #2 (within LEAVE=330) and stays in the cluster.
+        let next = [
+            (1, 0, p(0.0), 5, true, Some(2)),
+            (2, 0, p(300.0), 2, true, Some(2)),
+            (3, 0, p(620.0), 0, true, Some(2)),
+        ];
+        let res2 = compute_law_clusters(&next, |_| true);
+        assert_eq!(res2[&1], (Some(2), 5, vec![1, 2, 3]));
+        assert_eq!(res2[&2], (Some(2), 5, vec![1, 2, 3]));
+        assert_eq!(res2[&3], (Some(2), 5, vec![1, 2, 3]));
+
+        // Beyond PURSUIT_LEAVE (330m): cluster splits and bystander drops out.
+        let split = [
+            (1, 0, p(0.0), 5, true, Some(2)),
+            (2, 0, p(340.0), 2, true, Some(2)),
+            (3, 0, p(700.0), 0, true, Some(2)),
+        ];
+        let res3 = compute_law_clusters(&split, |_| true);
+        assert_eq!(res3[&1], (Some(1), 5, vec![1]));
+        assert_eq!(res3[&2], (Some(2), 2, vec![2]));
+        assert_eq!(res3[&3], (None, 0, Vec::new()));
+    }
+
+    #[test]
+    fn sticky_owner_prefers_wanted_previous_owner_and_caps_involved_at_64() {
+        let p = |x: f32| Some([x, 0.0, 0.0]);
+        // Previous owner #1 lost stars while #2 stayed wanted: 0-star #1 must not retain
+        // sticky ownership and starve wanted #2 (#1 stays attached as a nearby bystander).
+        let tier2 = [
+            (1, 0, p(0.0), 0, true, Some(1)),
+            (2, 0, p(280.0), 3, true, Some(1)),
+        ];
+        let res = compute_law_clusters(&tier2, |_| true);
+        assert_eq!(res[&1], (Some(2), 3, vec![1, 2]));
+        assert_eq!(res[&2], (Some(2), 3, vec![1, 2]));
+
+        // Merging cluster where #1 is non-wanted prev_owner and #5 is wanted prev_owner:
+        // wanted previous owner #5 is preferred over non-wanted #1.
+        let merge = [
+            (1, 0, p(0.0), 0, true, Some(1)),
+            (2, 0, p(100.0), 3, true, Some(1)),
+            (5, 0, p(200.0), 2, true, Some(5)),
+        ];
+        let res = compute_law_clusters(&merge, |_| true);
+        assert_eq!(res[&1], (Some(5), 3, vec![1, 2, 5]));
+        assert_eq!(res[&2], (Some(5), 3, vec![1, 2, 5]));
+        assert_eq!(res[&5], (Some(5), 3, vec![1, 2, 5]));
+
+        // 70 peers in one cluster with highest-level owner at id 70: involved capped at 64
+        // and always includes the owner.
+        let mut crowd: Vec<LawPeer> = (1..=69).map(|id| (id, 0, p(0.0), 1, true, None)).collect();
+        crowd.push((70, 0, p(0.0), 5, true, None));
+        let res = compute_law_clusters(&crowd, |_| true);
+        let (owner, level, involved) = &res[&70];
+        assert_eq!((*owner, *level, involved.len()), (Some(70), 5, 64));
+        assert!(involved.contains(&70));
+        assert!(involved.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn law_share_tags_use_dedicated_monotonic_slots() {
+        assert_eq!(share_class(ObjectKind::Ped, 1, false), 0);
+        assert_eq!(share_class(ObjectKind::Vehicle, 1, false), 1);
+        assert_eq!(share_class(ObjectKind::Vehicle, PARKED_TAG | 1, false), 2);
+        assert_eq!(share_class(ObjectKind::Ped, LAW_TAG | 1, true), 3);
+        assert_eq!(share_class(ObjectKind::Vehicle, LAW_TAG | 1, true), 4);
+        assert!(newer_share_tag(3, None, LAW_TAG | 1));
+        assert!(!newer_share_tag(3, Some(LAW_TAG | 1), LAW_TAG | 1));
+        assert!(newer_share_tag(3, Some(LAW_TAG | 1), LAW_TAG | 2));
+        assert!(!newer_share_tag(3, Some(LAW_TAG | 2), LAW_TAG | 1));
+    }
+
+    fn wait_client(c: &crate::Client, cond: impl Fn(&crate::View) -> bool) -> crate::View {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let v = c.view();
+            if cond(&v) {
+                return v;
+            }
+            assert!(Instant::now() < end, "timed out waiting for client view");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn start_law_server() -> (tokio::runtime::Runtime, Server, String) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let addr = server.addr.to_string();
+        (rt, server, addr)
+    }
+
+    fn law_object(
+        id: u32,
+        owner: u32,
+        kind: ObjectKind,
+        pos: [f32; 3],
+        tag: u32,
+        sess: u64,
+    ) -> NetObject {
+        use crate::proto::{LawUnit, law_flags};
+        let flags = if kind == ObjectKind::Vehicle {
+            law_flags::VEHICLE
+        } else {
+            law_flags::IN_COMBAT
+        };
+        NetObject {
+            auto_place: false,
+            id,
+            owner,
+            kind,
+            model: if kind == ObjectKind::Vehicle {
+                0xC09_1000
+            } else {
+                0xC09_2000
+            },
+            pos,
+            heading: 0.0,
+            tag,
+            parked_source: None,
+            street: None,
+            paint_epoch: None,
+            paint: None,
+            owner_epoch: 0,
+            looks: None,
+            law: Some(LawUnit {
+                wanted_tier: 3,
+                target: Some(owner),
+                flags,
+                source: Some((owner, sess)),
+            }),
+        }
+    }
+
+    #[test]
+    fn nearest_law_handoff_requires_elected_owner_and_never_uses_followers() {
+        let (_rt, server, addr) = start_law_server();
+        let a =
+            crate::Client::connect(&addr, "alice", crate::Identity::generate().unwrap()).unwrap();
+        let b = crate::Client::connect(&addr, "bob", crate::Identity::generate().unwrap()).unwrap();
+        let c =
+            crate::Client::connect(&addr, "carol", crate::Identity::generate().unwrap()).unwrap();
+        let ia = wait_client(&a, |v| v.id.is_some()).id.unwrap();
+        let ib = wait_client(&b, |v| v.id.is_some()).id.unwrap();
+        let ic = wait_client(&c, |v| v.id.is_some()).id.unwrap();
+
+        let mut h = hub(&server.hub);
+        h.peers.get_mut(&ia).unwrap().pos = Some([0.0, 0.0, 0.0]);
+        h.peers.get_mut(&ia).unwrap().law_authority = (Some(ia), 3, vec![ia, ib]);
+        // Bob is a follower standing right on top of the object (0 m away).
+        h.peers.get_mut(&ib).unwrap().pos = Some([10.0, 0.0, 0.0]);
+        h.peers.get_mut(&ib).unwrap().law_authority = (Some(ia), 3, vec![ia, ib]);
+        // Carol is idle (no pursuit authority yet).
+        h.peers.get_mut(&ic).unwrap().pos = Some([100.0, 0.0, 0.0]);
+        h.peers.get_mut(&ic).unwrap().law_authority = (None, 0, Vec::new());
+
+        assert_eq!(
+            h.nearest_law_handoff([10.0, 0.0, 0.0], ia, 0, PURSUIT_LEAVE, ObjectKind::Vehicle),
+            None,
+            "must never hand off a law object to a follower"
+        );
+
+        // Once Carol is an elected pursuit owner, Carol is selected even though follower Bob is closer.
+        h.peers.get_mut(&ic).unwrap().law_authority = (Some(ic), 2, vec![ic]);
+        assert_eq!(
+            h.nearest_law_handoff([10.0, 0.0, 0.0], ia, 0, PURSUIT_LEAVE, ObjectKind::Vehicle),
+            Some(ic)
+        );
+        assert_eq!(
+            h.nearest_law_handoff([10.0, 0.0, 0.0], ia, 0, 50.0, ObjectKind::Vehicle),
+            None,
+            "respects reach"
+        );
+
+        // Peers without LAW_SYNC or in another zone are ineligible.
+        h.peers.get_mut(&ic).unwrap().mod_bits &= !crate::world::LAW_SYNC;
+        assert_eq!(
+            h.nearest_law_handoff([10.0, 0.0, 0.0], ia, 0, PURSUIT_LEAVE, ObjectKind::Vehicle),
+            None
+        );
+        h.peers.get_mut(&ic).unwrap().mod_bits |= crate::world::LAW_SYNC;
+        h.peers.get_mut(&ic).unwrap().zone = 2;
+        assert_eq!(
+            h.nearest_law_handoff([10.0, 0.0, 0.0], ia, 0, PURSUIT_LEAVE, ObjectKind::Vehicle),
+            None
+        );
+        // A peer at MAX_LAW_VEHICLES_EACH is skipped for vehicles but still eligible for peds.
+        h.peers.get_mut(&ic).unwrap().zone = 0;
+        for i in 0..MAX_LAW_VEHICLES_EACH as u32 {
+            let oid = 500 + i;
+            h.objects.insert(
+                oid,
+                law_object(
+                    oid,
+                    ic,
+                    ObjectKind::Vehicle,
+                    [100.0, 0.0, 0.0],
+                    LAW_TAG | (i + 1),
+                    1,
+                ),
+            );
+        }
+        assert_eq!(
+            h.nearest_law_handoff([10.0, 0.0, 0.0], ia, 0, PURSUIT_LEAVE, ObjectKind::Vehicle),
+            None,
+            "must not hand off law vehicle past MAX_LAW_VEHICLES_EACH"
+        );
+        assert_eq!(
+            h.nearest_law_handoff([10.0, 0.0, 0.0], ia, 0, PURSUIT_LEAVE, ObjectKind::Ped),
+            Some(ic),
+            "law ped cap is tracked independently from vehicle cap"
+        );
+        drop(h);
+        drop((a, b, c, server));
+    }
+
+    #[test]
+    fn reconcile_law_authority_transfers_on_merge_and_cleans_up_on_pursuit_end() {
+        let (_rt, server, addr) = start_law_server();
+        let a =
+            crate::Client::connect(&addr, "alice", crate::Identity::generate().unwrap()).unwrap();
+        let b = crate::Client::connect(&addr, "bob", crate::Identity::generate().unwrap()).unwrap();
+        let c =
+            crate::Client::connect(&addr, "carol", crate::Identity::generate().unwrap()).unwrap();
+        let ia = wait_client(&a, |v| v.id.is_some()).id.unwrap();
+        let ib = wait_client(&b, |v| v.id.is_some()).id.unwrap();
+        let ic = wait_client(&c, |v| v.id.is_some()).id.unwrap();
+        let (winner, loser) = if ia < ib { (ia, ib) } else { (ib, ia) };
+
+        let now = Instant::now();
+        {
+            let mut h = hub(&server.hub);
+            // Two separate pursuit clusters initially: `winner` at x=0 and `loser` at x=500.
+            {
+                let pw = h.peers.get_mut(&winner).unwrap();
+                pw.pos = Some([0.0, 0.0, 0.0]);
+                pw.wanted_level = 3;
+                pw.law_authority = (Some(winner), 3, vec![winner]);
+            }
+            {
+                let pl = h.peers.get_mut(&loser).unwrap();
+                pl.pos = Some([500.0, 0.0, 0.0]);
+                pl.wanted_level = 2;
+                pl.law_authority = (Some(loser), 2, vec![loser]);
+            }
+            {
+                let pc = h.peers.get_mut(&ic).unwrap();
+                pc.pos = Some([500.0, 0.0, 0.0]);
+                pc.wanted_level = 0;
+                pc.law_authority = (Some(loser), 2, vec![loser]);
+            }
+
+            // Loser owns 4 law objects:
+            // 101: near ped (within PURSUIT_LEAVE of winner) -> transfers to winner on merge.
+            // 102: far unoccupied vehicle (> PURSUIT_LEAVE from winner) -> removed on merge.
+            // 103: near vehicle driven by loser -> kept until loser exits, then transfers.
+            // 104: far vehicle occupied by carol -> kept until carol vacates, then removed.
+            for (oid, kind, pos, seq) in [
+                (101, ObjectKind::Ped, [150.0, 0.0, 0.0], 1),
+                (102, ObjectKind::Vehicle, [450.0, 0.0, 0.0], 2),
+                (103, ObjectKind::Vehicle, [160.0, 0.0, 0.0], 3),
+                (104, ObjectKind::Vehicle, [460.0, 0.0, 0.0], 4),
+            ] {
+                h.objects
+                    .insert(oid, law_object(oid, loser, kind, pos, LAW_TAG | seq, 77));
+                h.object_relays.insert(oid, ObjectRelay::default());
+            }
+            {
+                let pl = h.peers.get_mut(&loser).unwrap();
+                pl.driver_hold = Some((103, now));
+                pl.seat_parent = Some(103);
+                pl.driver_at = Some(now);
+            }
+            {
+                let pc = h.peers.get_mut(&ic).unwrap();
+                pc.seat_parent = Some(104);
+                pc.passenger_at = Some(now);
+            }
+
+            // Move loser within PURSUIT_JOIN of winner -> clusters merge, winner elected (lower ID sticky).
+            h.peers.get_mut(&loser).unwrap().pos = Some([200.0, 0.0, 0.0]);
+            h.reconcile_law_authority();
+
+            assert_eq!(h.peers[&winner].law_authority.0, Some(winner));
+            assert_eq!(h.peers[&loser].law_authority.0, Some(winner));
+            assert_eq!(h.objects[&101].owner, winner);
+            assert_eq!(h.objects[&101].owner_epoch, 1);
+            assert!(
+                !h.objects.contains_key(&102),
+                "out-of-range unoccupied vehicle removed"
+            );
+            assert!(!h.object_relays.contains_key(&102));
+            assert_eq!(
+                h.objects[&103].owner, loser,
+                "vehicle driven by demoted owner not yanked"
+            );
+            assert_eq!(h.objects[&103].owner_epoch, 0);
+            assert!(
+                h.objects.contains_key(&104),
+                "occupied far vehicle preserved"
+            );
+
+            // Loser exits vehicle 103 -> next reconciliation transfers it to winner.
+            {
+                let pl = h.peers.get_mut(&loser).unwrap();
+                pl.driver_hold = None;
+                pl.seat_parent = None;
+                pl.driver_at = None;
+            }
+            h.reconcile_law_authority();
+            assert_eq!(h.objects[&103].owner, winner);
+            assert_eq!(h.objects[&103].owner_epoch, 1);
+
+            // Pursuit ends -> unoccupied law units (101, 103) are removed; occupied 104 survives.
+            h.peers.get_mut(&winner).unwrap().wanted_level = 0;
+            h.peers.get_mut(&loser).unwrap().wanted_level = 0;
+            h.reconcile_law_authority();
+            assert_eq!(h.peers[&winner].law_authority.0, None);
+            assert!(!h.objects.contains_key(&101));
+            assert!(!h.object_relays.contains_key(&101));
+            assert!(!h.objects.contains_key(&103));
+            assert!(!h.object_relays.contains_key(&103));
+            assert!(
+                h.objects.contains_key(&104),
+                "occupied vehicle survives pursuit end"
+            );
+
+            // Carol vacates 104 -> next reconciliation cleans it up.
+            {
+                let pc = h.peers.get_mut(&ic).unwrap();
+                pc.seat_parent = None;
+                pc.passenger_at = None;
+            }
+            h.reconcile_law_authority();
+            assert!(!h.objects.contains_key(&104));
+            assert!(!h.object_relays.contains_key(&104));
+        }
+        drop((a, b, c, server));
+    }
+
+    #[test]
+    fn occupied_law_vehicle_is_protected_from_client_remove() {
+        use crate::proto::{LawUnit, law_flags};
+
+        let (_rt, server, addr) = start_law_server();
+        let a =
+            crate::Client::connect(&addr, "alice", crate::Identity::generate().unwrap()).unwrap();
+        let b = crate::Client::connect(&addr, "bob", crate::Identity::generate().unwrap()).unwrap();
+        let ia = wait_client(&a, |v| v.id.is_some()).id.unwrap();
+        let ib = wait_client(&b, |v| v.id.is_some()).id.unwrap();
+
+        let (sess_a, conn_session) = {
+            let mut h = hub(&server.hub);
+            let pa = h.peers.get_mut(&ia).unwrap();
+            pa.pos = Some([0.0, 0.0, 0.0]);
+            pa.wanted_level = 3;
+            pa.law_authority = (Some(ia), 3, vec![ia, ib]);
+            (pa.street_session.expect("street_session"), pa.session)
+        };
+
+        // Stale session from a replaced connection is rejected before mutating objects.
+        let (_, stale_reply) = object_msg(
+            &server.hub,
+            ia,
+            Some(conn_session.wrapping_add(1)),
+            ClientMsg::Share {
+                kind: ObjectKind::Vehicle,
+                model: 0xC09_1000,
+                pos: [5.0, 0.0, 0.0],
+                heading: 0.0,
+                tag: LAW_TAG | 1,
+                law: Some(LawUnit {
+                    wanted_tier: 3,
+                    target: Some(ia),
+                    flags: law_flags::VEHICLE,
+                    source: None,
+                }),
+            },
+        );
+        assert_eq!(stale_reply, None);
+
+        let (_, Some(ServerMsg::Object { object: car })) = object_msg(
+            &server.hub,
+            ia,
+            Some(conn_session),
+            ClientMsg::Share {
+                kind: ObjectKind::Vehicle,
+                model: 0xC09_1000,
+                pos: [5.0, 0.0, 0.0],
+                heading: 0.0,
+                tag: LAW_TAG | 1,
+                law: Some(LawUnit {
+                    wanted_tier: 3,
+                    target: Some(ia),
+                    flags: law_flags::VEHICLE,
+                    source: Some((999, 888)), // spoofed; must be stripped & replaced
+                }),
+            },
+        ) else {
+            panic!("law vehicle share should succeed");
+        };
+        assert_eq!(car.paint_epoch, None);
+        assert_eq!(car.law.unwrap().source, Some((ia, sess_a)));
+        assert!(car.claims_local_law(ia, Some(sess_a)));
+
+        let (_, Some(ServerMsg::Object { object: ped })) = object_msg(
+            &server.hub,
+            ia,
+            Some(conn_session),
+            ClientMsg::Share {
+                kind: ObjectKind::Ped,
+                model: 0xC09_2000,
+                pos: [5.0, 0.0, 0.0],
+                heading: 0.0,
+                tag: LAW_TAG | 1,
+                law: Some(LawUnit {
+                    wanted_tier: 3,
+                    target: Some(ia),
+                    flags: law_flags::IN_COMBAT,
+                    source: None,
+                }),
+            },
+        ) else {
+            panic!("law ped share should succeed");
+        };
+
+        // Another peer sitting in the law vehicle blocks ClientMsg::Remove.
+        {
+            let mut h = hub(&server.hub);
+            let pb = h.peers.get_mut(&ib).unwrap();
+            pb.seat_parent = Some(car.id);
+            pb.passenger_at = Some(Instant::now());
+        }
+        let (_, removed) = object_msg(
+            &server.hub,
+            ia,
+            Some(conn_session),
+            ClientMsg::Remove {
+                object: car.id,
+                culled: None,
+            },
+        );
+        assert_eq!(
+            removed, None,
+            "law vehicle occupied by another peer cannot be removed"
+        );
+        assert!(hub(&server.hub).objects.contains_key(&car.id));
+
+        // Owner driving the law vehicle also blocks ClientMsg::Remove.
+        {
+            let mut h = hub(&server.hub);
+            let pb = h.peers.get_mut(&ib).unwrap();
+            pb.seat_parent = None;
+            pb.passenger_at = None;
+            h.peers.get_mut(&ia).unwrap().driver_hold = Some((car.id, Instant::now()));
+        }
+        let (_, removed) = object_msg(
+            &server.hub,
+            ia,
+            Some(conn_session),
+            ClientMsg::Remove {
+                object: car.id,
+                culled: None,
+            },
+        );
+        assert_eq!(
+            removed, None,
+            "law vehicle driven by owner cannot be removed"
+        );
+        assert!(hub(&server.hub).objects.contains_key(&car.id));
+
+        // Law ped can still be removed by owner.
+        let (_, removed) = object_msg(
+            &server.hub,
+            ia,
+            Some(conn_session),
+            ClientMsg::Remove {
+                object: ped.id,
+                culled: None,
+            },
+        );
+        assert_eq!(removed, Some(ServerMsg::Removed { object: ped.id }));
+
+        // Once vacated, owner can remove the law vehicle.
+        hub(&server.hub).peers.get_mut(&ia).unwrap().driver_hold = None;
+        let (_, removed) = object_msg(
+            &server.hub,
+            ia,
+            Some(conn_session),
+            ClientMsg::Remove {
+                object: car.id,
+                culled: None,
+            },
+        );
+        assert_eq!(removed, Some(ServerMsg::Removed { object: car.id }));
+        assert!(!hub(&server.hub).objects.contains_key(&car.id));
+        drop((a, b, server));
+    }
+
+    #[test]
+    fn culled_law_ped_is_removed_instead_of_handed_to_nearby_follower() {
+        use crate::proto::{LawUnit, law_flags};
+
+        let (_rt, server, addr) = start_law_server();
+        let a =
+            crate::Client::connect(&addr, "alice", crate::Identity::generate().unwrap()).unwrap();
+        let b = crate::Client::connect(&addr, "bob", crate::Identity::generate().unwrap()).unwrap();
+        let ia = wait_client(&a, |v| v.id.is_some()).id.unwrap();
+        let ib = wait_client(&b, |v| v.id.is_some()).id.unwrap();
+        wait_client(&a, |v| v.players.contains_key(&ib));
+
+        {
+            let mut h = hub(&server.hub);
+            let pa = h.peers.get_mut(&ia).unwrap();
+            pa.pos = Some([0.0, 0.0, 0.0]);
+            pa.wanted_level = 3;
+            pa.law_authority = (Some(ia), 3, vec![ia, ib]);
+            // Bob is a nearby non-owner follower standing right next to the ped.
+            let pb = h.peers.get_mut(&ib).unwrap();
+            pb.pos = Some([5.0, 0.0, 0.0]);
+            pb.wanted_level = 0;
+            pb.law_authority = (Some(ia), 3, vec![ia, ib]);
+            assert!(pb.announced);
+        }
+
+        let (_, Some(ServerMsg::Object { object: civ })) = object_msg(
+            &server.hub,
+            ia,
+            None,
+            ClientMsg::Share {
+                kind: ObjectKind::Ped,
+                model: 0x111_2000,
+                pos: [5.0, 0.0, 0.0],
+                heading: 0.0,
+                tag: 1,
+                law: None,
+            },
+        ) else {
+            panic!("civilian ped share should succeed");
+        };
+
+        let (_, Some(ServerMsg::Object { object: ped })) = object_msg(
+            &server.hub,
+            ia,
+            None,
+            ClientMsg::Share {
+                kind: ObjectKind::Ped,
+                model: 0xC09_2000,
+                pos: [5.0, 0.0, 0.0],
+                heading: 0.0,
+                tag: LAW_TAG | 1,
+                law: Some(LawUnit {
+                    wanted_tier: 3,
+                    target: Some(ia),
+                    flags: law_flags::IN_COMBAT,
+                    source: None,
+                }),
+            },
+        ) else {
+            panic!("law ped share should succeed");
+        };
+
+        // Civilian ped would hand over to nearby Bob; law ped must never use cull hand-over.
+        assert_eq!(hub(&server.hub).heir_for_cull(civ.id, ia), Some(ib));
+        assert_eq!(hub(&server.hub).heir_for_cull(ped.id, ia), None);
+
+        let (_, reply) = object_msg(
+            &server.hub,
+            ia,
+            None,
+            ClientMsg::Remove {
+                object: ped.id,
+                culled: Some(true),
+            },
+        );
+        assert_eq!(
+            reply,
+            Some(ServerMsg::Removed { object: ped.id }),
+            "culled law ped must be removed instead of handed over to a nearby non-owner follower",
+        );
+        assert!(!hub(&server.hub).objects.contains_key(&ped.id));
+        assert!(!hub(&server.hub).cull_blocks.contains_key(&ped.id));
+        drop((a, b, server));
+    }
+
+    #[test]
+    fn reconnect_reconciles_owned_law_objects_via_handoff_or_removal() {
+        use crate::proto::{LawUnit, flags, law_flags};
+
+        let (_rt, server, addr) = start_law_server();
+        let key_a = crate::Identity::generate().unwrap();
+        let connect_a = || {
+            crate::Client::connect(
+                &addr,
+                "alice",
+                crate::Identity::from_pkcs8(key_a.pkcs8()).unwrap(),
+            )
+            .unwrap()
+        };
+
+        let a1 = connect_a();
+        let b = crate::Client::connect(&addr, "bob", crate::Identity::generate().unwrap()).unwrap();
+        let ia = wait_client(&a1, |v| v.id.is_some()).id.unwrap();
+        let ib = wait_client(&b, |v| v.id.is_some()).id.unwrap();
+        wait_client(&b, |v| v.players.contains_key(&ia));
+
+        a1.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        b.send_state(PlayerState {
+            seq: 1,
+            pos: [40.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        let end = Instant::now() + Duration::from_secs(5);
+        while hub(&server.hub)
+            .peers
+            .get(&ia)
+            .and_then(|p| p.pos)
+            .is_none()
+            || hub(&server.hub)
+                .peers
+                .get(&ib)
+                .and_then(|p| p.pos)
+                .is_none()
+        {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Case 1: Both wanted; Alice triggers pursuit first (elected sticky owner), then Bob
+        // becomes wanted in the same cluster (follower). Alice shares near vehicle, near ped,
+        // and far ped (> PED_HANDOVER from Bob).
+        a1.wanted_changed(4);
+        wait_client(&a1, |v| v.law_owner == Some(ia));
+        b.wanted_changed(2);
+        wait_client(&b, |v| v.law_owner == Some(ia));
+        let end = Instant::now() + Duration::from_secs(5);
+        while hub(&server.hub).peers.get(&ib).map(|p| p.wanted_level) != Some(2) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let veh_unit = LawUnit {
+            wanted_tier: 4,
+            target: Some(ia),
+            flags: law_flags::VEHICLE,
+            source: None,
+        };
+        let ped_unit = LawUnit {
+            wanted_tier: 4,
+            target: Some(ia),
+            flags: law_flags::IN_COMBAT,
+            source: None,
+        };
+        a1.share_law(
+            ObjectKind::Vehicle,
+            0xC09_1000,
+            [20.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            veh_unit,
+        );
+        a1.share_law(
+            ObjectKind::Ped,
+            0xC09_2000,
+            [20.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            ped_unit,
+        );
+        a1.share_law(
+            ObjectKind::Ped,
+            0xC09_2001,
+            [260.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 2,
+            ped_unit,
+        );
+        let vb = wait_client(&b, |v| v.objects.len() == 3);
+        let car_id = vb
+            .objects
+            .values()
+            .find(|o| o.kind == ObjectKind::Vehicle)
+            .unwrap()
+            .id;
+        let near_ped_id = vb
+            .objects
+            .values()
+            .find(|o| o.model == 0xC09_2000)
+            .unwrap()
+            .id;
+        let far_ped_id = vb
+            .objects
+            .values()
+            .find(|o| o.model == 0xC09_2001)
+            .unwrap()
+            .id;
+
+        // Same-key reconnect while held: Bob becomes pursuit owner and inherits near units;
+        // far ped is removed.
+        a1.close_for_now();
+        let a2 = connect_a();
+        let va2 = wait_client(&a2, |v| v.id == Some(ia));
+        let vb = wait_client(&b, |v| {
+            v.law_owner == Some(ib)
+                && v.objects.get(&car_id).is_some_and(|o| o.owner == ib)
+                && v.objects.get(&near_ped_id).is_some_and(|o| o.owner == ib)
+                && !v.objects.contains_key(&far_ped_id)
+        });
+        assert_eq!(vb.objects[&car_id].owner_epoch, 1);
+        assert_eq!(vb.objects[&near_ped_id].owner_epoch, 1);
+        assert!(!va2.objects.contains_key(&far_ped_id));
+        assert_eq!(va2.objects[&car_id].owner, ib);
+        assert!(!va2.objects[&car_id].claims_local_law(ia, va2.street_session));
+
+        // Case 2: Bob is no longer wanted (follower only); Alice owns an unoccupied cruiser,
+        // an unoccupied ped, and a cruiser occupied by Bob.
+        b.wanted_changed(0);
+        wait_client(&b, |v| v.law_owner.is_none() && v.objects.is_empty());
+
+        a2.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        let end = Instant::now() + Duration::from_secs(5);
+        while hub(&server.hub)
+            .peers
+            .get(&ia)
+            .and_then(|p| p.pos)
+            .is_none()
+        {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        a2.wanted_changed(3);
+        wait_client(&a2, |v| v.law_owner == Some(ia));
+        wait_client(&b, |v| v.law_owner == Some(ia));
+
+        a2.share_law(
+            ObjectKind::Vehicle,
+            0xC09_3000,
+            [10.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            veh_unit,
+        );
+        a2.share_law(
+            ObjectKind::Vehicle,
+            0xC09_3001,
+            [40.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 2,
+            veh_unit,
+        );
+        a2.share_law(
+            ObjectKind::Ped,
+            0xC09_4000,
+            [10.0, 0.0, 0.0],
+            0.0,
+            LAW_TAG | 1,
+            ped_unit,
+        );
+        let vb = wait_client(&b, |v| v.objects.len() == 3);
+        let free_car_id = vb
+            .objects
+            .values()
+            .find(|o| o.model == 0xC09_3000)
+            .unwrap()
+            .id;
+        let occ_car_id = vb
+            .objects
+            .values()
+            .find(|o| o.model == 0xC09_3001)
+            .unwrap()
+            .id;
+        let free_ped_id = vb
+            .objects
+            .values()
+            .find(|o| o.model == 0xC09_4000)
+            .unwrap()
+            .id;
+
+        // Bob sits as passenger in occ_car_id.
+        b.send_state(PlayerState {
+            seq: 2,
+            pos: [40.0, 0.0, 0.0],
+            vehicle: 0xC09_3001,
+            seat_parent: occ_car_id,
+            seat: 0,
+            flags: flags::IN_VEHICLE,
+            ..PlayerState::default()
+        });
+        let end = Instant::now() + Duration::from_secs(5);
+        while hub(&server.hub).peers.get(&ib).and_then(|p| p.seat_parent) != Some(occ_car_id) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Alice reconnects: unoccupied law units are removed (never handed to non-wanted Bob),
+        // while Bob's occupied law cruiser survives with stale provenance (cannot claim locally).
+        a2.close_for_now();
+        let a3 = connect_a();
+        let va3 = wait_client(&a3, |v| v.id == Some(ia));
+        wait_client(&b, |v| {
+            v.law_owner.is_none()
+                && !v.objects.contains_key(&free_car_id)
+                && !v.objects.contains_key(&free_ped_id)
+                && v.objects.contains_key(&occ_car_id)
+        });
+        assert!(!va3.objects.contains_key(&free_car_id));
+        assert!(!va3.objects.contains_key(&free_ped_id));
+        assert!(va3.objects.contains_key(&occ_car_id));
+        assert!(
+            !va3.objects[&occ_car_id].claims_local_law(ia, va3.street_session),
+            "reconnected peer must not claim local law handle from previous session"
+        );
+        drop((a3, b, server));
+    }
 }
 
 #[cfg(test)]

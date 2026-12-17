@@ -40,6 +40,89 @@ const TAKE_EVERY: Duration = Duration::from_secs(1);
 const SPAWN_NOTICE: Duration = Duration::from_secs(8);
 const PARKED_INNER: f32 = 160.0;
 const PARKED_OUTER_SLOTS: usize = 8;
+/// Maximum time a brand-new remote law vehicle copy holds steering and
+/// boarding so `vehicle_looks` can switch civilian->police preset kit and fit
+/// police livery & lightbar while still stopped and empty (releases immediately
+/// once `looks_receiver.is_law_settled()` is true, typically ~500 ms).
+const LAW_LOOKS_HOLD: Duration = Duration::from_millis(2500);
+
+fn hold_law_looks(
+    is_law: bool,
+    has_looks: bool,
+    settled: bool,
+    hold_until: Option<Instant>,
+    now: Instant,
+) -> bool {
+    is_law && !(has_looks && settled) && hold_until.is_some_and(|until| now < until)
+}
+
+fn step_law_looks_hold(
+    is_law: bool,
+    has_looks: bool,
+    settled: bool,
+    steered: bool,
+    armed: &mut bool,
+    hold_until: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if is_law && !steered && !*armed {
+        *hold_until = Some(now + LAW_LOOKS_HOLD);
+        *armed = true;
+    }
+    let holding = hold_law_looks(is_law, has_looks, settled, *hold_until, now);
+    if !holding {
+        *hold_until = None;
+    }
+    holding
+}
+
+fn restore_law_siren(m: &Mod, veh: Guid) {
+    use larp_mod_api::{Args, natives as n};
+    if m.native_exists(n::SET_VEHICLE_SIREN) {
+        m.call(n::SET_VEHICLE_SIREN, &Args::new().guid(veh).bool(true));
+    }
+}
+
+/// Hides or reveals a freshly spawned remote law vehicle replica while its
+/// civilian->police preset kit swap settles so players never see a plain car
+/// transform or sit frozen before snapping onto the live pursuit track.
+fn set_law_staging_hidden(m: &Mod, veh: Guid, hidden: bool) {
+    use larp_mod_api::{Args, natives as n};
+    m.call(
+        n::SET_ENTITY_VISIBLE,
+        &Args::new().guid(veh).bool(!hidden).bool(false),
+    );
+    m.call(
+        n::SET_ENTITY_COLLISION,
+        &Args::new().guid(veh).bool(!hidden).bool(!hidden),
+    );
+    m.call(
+        n::FREEZE_ENTITY_POSITION,
+        &Args::new().guid(veh).bool(hidden),
+    );
+}
+
+/// Unfreezes and restores collision just before steering snaps the staged law
+/// replica onto its live pursuit position, keeping it invisible until revealed.
+fn prepare_law_staging_reveal(m: &Mod, veh: Guid) {
+    use larp_mod_api::{Args, natives as n};
+    m.call(
+        n::FREEZE_ENTITY_POSITION,
+        &Args::new().guid(veh).bool(false),
+    );
+    m.call(
+        n::SET_ENTITY_COLLISION,
+        &Args::new().guid(veh).bool(true).bool(true),
+    );
+}
+
+fn reveal_law_staging(m: &Mod, veh: Guid) {
+    use larp_mod_api::{Args, natives as n};
+    m.call(
+        n::SET_ENTITY_VISIBLE,
+        &Args::new().guid(veh).bool(true).bool(false),
+    );
+}
 
 fn parked_spawn_near(distance: Option<f32>) -> bool {
     distance.is_some_and(|d| (0.0..=larp_net::server::RELEVANT).contains(&d))
@@ -92,10 +175,21 @@ fn tick_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>, only: Option<u32>
 
 fn ordered_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>) -> impl Iterator<Item = (&u32, &larp_net::NetObject)> {
     // Parked cars and owner-driven replicas can share the same native
-    // creation throttle. Give explicit spawn requests first use of it.
-    objects.iter().filter(|(_, n)| manual(n)).chain(objects.iter().filter(|(_, n)| {
-        n.kind == larp_net::ObjectKind::Vehicle && !manual(n)
-    }))
+    // creation throttle. Give explicit spawn requests first use of it, then
+    // active law vehicles, then parked/street traffic.
+    objects
+        .iter()
+        .filter(|(_, n)| manual(n))
+        .chain(
+            objects.iter().filter(|(_, n)| {
+                n.kind == larp_net::ObjectKind::Vehicle && !manual(n) && n.is_law()
+            }),
+        )
+        .chain(
+            objects.iter().filter(|(_, n)| {
+                n.kind == larp_net::ObjectKind::Vehicle && !manual(n) && !n.is_law()
+            }),
+        )
 }
 
 // The current grant may be inherited. It is not the player's /car record.
@@ -337,6 +431,10 @@ struct Local {
     parked_native: bool,
     /// Exact street vehicle originally belonging to this game (not a disposable clone).
     street_native:bool,
+    /// Exact law enforcement vehicle originally belonging to this game (not a disposable clone).
+    law_native: bool,
+    /// Whether this shared object is a law-enforcement vehicle (`NetObject::is_law`).
+    is_law: bool,
     /// Its driver took it far off ([`gone_far`]): our copy was taken away.
     away: bool,
     /// Our copy was taken away to make room for a player's car
@@ -360,6 +458,9 @@ struct Local {
     paint_playback: crate::vehicle_paint::Playback,
     looks_sender: crate::vehicle_looks::LocalVehicleLooksTracker,
     looks_receiver: crate::vehicle_looks::RemoteVehicleLooksState,
+    looks_hold_until: Option<Instant>,
+    looks_hold_armed: bool,
+    law_looks_hidden: bool,
     local_sync: crate::vehicle_lights::LocalOwnerSync,
 }
 
@@ -402,7 +503,8 @@ impl StreetBook {
 pub(crate) fn private_car(view: &View, car: Guid) -> bool {
     if objects().by_id.values().any(|l| matches!(l.slot,
         Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } if guid == car))
-        || crate::parked::pending_car(car) { return false; }
+        || crate::parked::pending_car(car)
+        || crate::law::pending_vehicle(car) { return false; }
     !street_book().pending(view, car)
 }
 
@@ -433,7 +535,7 @@ pub fn enroll_driver(m:&Mod,c:&Client,ped:Guid,car:Guid,s:&larp_net::PlayerState
     if s.seat!=-1 || s.vehicle==0 || world::seat_occupant(m,car,-1)!=Some(Some(ped)) {return false}
     // No claim against mission/script cars, existing parking grants, or locally generated replicas.
     if crate::parked::pending_car(car) {return true}
-    if crate::is_ours(car)||crate::puppets::is_puppet(car)||crate::npcs::is_shared(car) {return false}
+    if crate::is_ours(car)||crate::puppets::is_puppet(car)||crate::npcs::is_shared(car)||crate::law::is_shared(car) {return false}
     match m.call(larp_mod_api::natives::IS_ENTITY_A_MISSION_ENTITY,&larp_mod_api::Args::new().guid(car)).map(|r|r.bool()) {Some(true)=>return false,None=>return true,_=>{}}
     let Some((request,new))=street_book().request(session,car,s.vehicle) else{return true};
     if c.street_denied(request){return false}
@@ -452,9 +554,9 @@ fn objects() -> std::sync::MutexGuard<'static, Objects> {
 #[cfg(test)]
 pub(crate) fn bind_for_test(net: &larp_net::NetObject, car: Guid) {
     let slot = Slot::Have { guid: car, model: net.model };
-    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, law_native: false, is_law: net.is_law(), away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
         received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: true, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
-        looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() });
+        looks_sender: Default::default(), looks_receiver: Default::default(), looks_hold_until: None, looks_hold_armed: false, law_looks_hidden: false, local_sync: Default::default() });
 }
 
 #[cfg(test)]
@@ -480,6 +582,31 @@ pub fn bound_vehicles() -> Vec<Guid> {
 
 pub fn is_object(g: Guid) -> bool {
     objects().by_id.values().any(|l| l.slot.guid() == Some(g))
+}
+
+/// Whether `g` matches a live or verifying shared law-enforcement vehicle object.
+pub(crate) fn is_law_object(g: Guid) -> bool {
+    if !g.is_some() {
+        return false;
+    }
+    objects().by_id.values().any(|l| {
+        (l.is_law || l.law_native)
+            && matches!(
+                l.slot,
+                Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } if guid == g
+            )
+    })
+}
+
+/// Whether shared object `id` is currently inside an active initial law
+/// `VehicleLooks` hold window (`until > Instant::now()`), or is a freshly
+/// created remote law ground vehicle whose hold has not yet armed on its first tick.
+pub(crate) fn holding_law_looks(id: u32) -> bool {
+    let now = Instant::now();
+    objects().by_id.get(&id).is_some_and(|l| {
+        l.looks_hold_until.is_some_and(|until| until > now)
+            || (l.is_law && !l.law_native && !l.looks_hold_armed && l.steered.is_none())
+    })
 }
 
 /// Never bind a relay-rejected seat claim even if a lookup key could collide.
@@ -556,7 +683,10 @@ pub fn clear(m: &Mod) {
             if !crate::story::free(m) && !puppets::story_car(m,g) { continue; }
             l.copied.stop_horn_and_reset_lights(m, g);
             crate::vehicle_lights::forget_vehicle(g);
-            if !l.street_native && !(l.parked_native && l.parked && l.doing == "ours") {
+            if !l.street_native
+                && !(l.parked_native && l.parked && l.doing == "ours")
+                && !(l.law_native && l.doing == "ours")
+            {
                 crate::puppets::retire_car(m, g);
             }
         }
@@ -714,7 +844,7 @@ pub(crate) fn tick_own(m: &Mod, client: &Client, view: &View, id: u32) {
 fn only_our_own_asked_for_cars_near_us_are_made_mid_teleport() {
     use larp_net::{NetObject, ObjectKind};
     let car = |id, owner, tag, x| NetObject { auto_place: false, id, kind: ObjectKind::Vehicle, tag, owner, model: 1,
-        pos: [x, 0.0, 0.0], heading: 0.0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+        pos: [x, 0.0, 0.0], heading: 0.0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, law: None };
     let mut ped = car(5, 1, 0, 0.0);
     ped.kind = ObjectKind::Ped;
     let objects = BTreeMap::from([
@@ -877,7 +1007,7 @@ fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
     let mut o = objects();
     let copies: Vec<(f32, u32)> = o.by_id.iter().filter_map(|(id, l)| {
         let net = view.objects.get(id)?;
-        if manual(net) || net.owner == me || l.street_native || l.parked_native || driven_by_owner(view, *id, net.owner) {
+        if manual(net) || net.is_law() || net.owner == me || l.street_native || l.parked_native || l.law_native || driven_by_owner(view, *id, net.owner) {
             return None;
         }
         let g = l.slot.guid()?;
@@ -893,6 +1023,9 @@ fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
         l.slot = Slot::None;
         l.copied = Default::default();
         l.looks_receiver = Default::default();
+        l.looks_hold_until = None;
+        l.looks_hold_armed = false;
+        l.law_looks_hidden = false;
         l.paint_playback = Default::default();
         l.room_until = Some(Instant::now() + ROOM_HOLD);
         taken.push(g);
@@ -938,7 +1071,10 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             if !crate::story::free(m) && !puppets::story_car(m,g) { continue; }
             l.copied.stop_horn_and_reset_lights(m, g);
             crate::vehicle_lights::forget_vehicle(g);
-            if !l.street_native && !(l.parked_native && l.parked && l.owner == me) {
+            if !l.street_native
+                && !(l.parked_native && l.parked && l.owner == me)
+                && !(l.law_native && l.owner == me)
+            {
                 crate::puppets::retire_car(m, g);
             }
         }
@@ -955,9 +1091,18 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         for (id, net) in tick_vehicles(&view.objects, only) {
             // No native street/parked claims, even from older peers.
             if !crate::story::free(m) && (!manual(net) || net.street.is_some() || net.claims_local_parked(me,view.street_session)) { continue; }
-            let parked = net.tag & larp_net::PARKED_TAG != 0 && net.street.is_none()
+            let law = net.is_law();
+            let parked = !law
+                && net.tag & larp_net::PARKED_TAG != 0
+                && net.street.is_none()
                 && !driven_by_owner(view, *id, net.owner);
-            let priority = if manual(net) { 0 } else if !parked { 1 } else { 2 };
+            let priority = if manual(net) {
+                0
+            } else if law || !parked {
+                1
+            } else {
+                2
+            };
             let pos = view.object_states.get(id).map_or(net.pos, |(s, _)| s.pos);
             let distance = here.map(|at| at.distance(Vector3::new(pos[0], pos[1], pos[2])));
             let continuing = locals.by_id.get(id).is_some_and(|l| !matches!(l.slot, Slot::None));
@@ -995,11 +1140,22 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         // off the list. Making it would put a second one on top of the first.
         let mut original=None;
         let mut parked_original=None;
+        let mut law_original=None;
         if kept.is_none() && net.claims_local_parked(me,view.street_session) {
             match crate::parked::claim(m,net.tag,net.model,net.pos) {
                 crate::parked::Claim::Bound(g)=>parked_original=Some(g),
                 crate::parked::Claim::Defer=>continue,
                 crate::parked::Claim::Reject=>{client.remove_object(*id);continue;}
+            }
+        }
+        if kept.is_none() && net.claims_local_law(me, view.street_session) {
+            match crate::law::claim_vehicle(m, net.tag, net.model, net.pos) {
+                crate::parked::Claim::Bound(g) => law_original = Some(g),
+                crate::parked::Claim::Defer => continue,
+                crate::parked::Claim::Reject => {
+                    client.remove_object(*id);
+                    continue;
+                }
             }
         }
         let mut promoted=None;
@@ -1032,24 +1188,36 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         }
         let mut l = kept.unwrap_or_else(|| {
             // One we shared ourselves is already here.
-            let own = original.or(parked_original);
+            let own = original.or(parked_original).or(law_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
-            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), law_native: law_original.is_some(), is_law: net.is_law(), away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
-                looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
+                looks_sender: Default::default(), looks_receiver: Default::default(), looks_hold_until: None, looks_hold_armed: false, law_looks_hidden: false, local_sync: Default::default() }
         });
-        // Taken by a driver, it is parked no more.
-        l.parked = net.tag & larp_net::PARKED_TAG != 0;
+        // Taken by a driver (or a law vehicle), it is parked no more.
+        l.parked = !net.is_law() && net.tag & larp_net::PARKED_TAG != 0;
+        l.is_law = net.is_law();
         if (l.owner, l.owner_epoch) != (net.owner, net.owner_epoch) {
+            let had_body_active = l.owner == me || l.steered.is_some();
             l.owner_epoch = net.owner_epoch;
             l.granted_at = Some(Instant::now());
             l.last_sent = None;
             l.steered = None;
             l.settle = None;
+            l.looks_hold_until = None;
+            l.looks_hold_armed = had_body_active;
             m.log(&format!("objects: {id} now #{}'s{}", net.owner, if net.owner == me { " (ours)" } else { "" }));
             if let Some(g) = l.slot.guid() {
+                if l.law_looks_hidden {
+                    set_law_staging_hidden(m, g, false);
+                    l.law_looks_hidden = false;
+                }
+                let had_siren = net.owner == me && net.is_law() && world::is_siren_on(m, g);
                 l.copied.stop_horn_and_reset_lights(m, g);
+                if had_siren {
+                    restore_law_siren(m, g);
+                }
             }
             l.owner = net.owner;
             l.copied = Default::default();
@@ -1065,7 +1233,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         let (pos, heading) = state.map_or((net.pos, net.heading), |s| (s.pos, s.heading));
         let at = Vector3::new(pos[0], pos[1], pos[2]);
         // Ours that the game itself took away is gone, not to be made again.
-        if net.owner == me && (net.street.is_some() || (l.parked && l.parked_native))
+        if net.owner == me
+            && (net.street.is_some()
+                || (l.parked && l.parked_native)
+                || l.law_native
+                || net.is_law())
             && let Some(g) = l.slot.guid()
             && world::existence(m, g) == Some(false)
         {
@@ -1102,8 +1274,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 // The next one is a new car, made for us: nothing is on it yet.
                 l.copied = Default::default();
                 l.looks_receiver = Default::default();
+                l.looks_hold_until = None;
+                l.looks_hold_armed = false;
+                l.law_looks_hidden = false;
                 l.paint_playback = Default::default();
-                (l.street_native, l.parked_native) = (false, false);
+                (l.street_native, l.parked_native, l.law_native) = (false, false, false);
                 l.away = true;
                 m.log(&format!("objects: {id} went far with #{}: our copy is taken away", net.owner));
             }
@@ -1113,7 +1288,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 continue;
             }
         }
-        let background = !manual(net) && net.street.is_none() && !owner_driving;
+        let background = !manual(net) && !net.is_law() && net.street.is_none() && !owner_driving;
         if matches!(l.slot, Slot::None) && l.room_until.is_some_and(|until| Instant::now() < until) {
             l.doing = "taken away to make room for a player's car";
             objects().by_id.insert(*id, l);
@@ -1166,15 +1341,18 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             }
             l.blocked_until = None;
         }
-        l.copied.far_tier = (net.owner != me && !l.street_native && !l.parked_native
+        l.copied.far_tier = (net.owner != me && !l.street_native && !l.parked_native && !l.law_native
             && view.players.contains_key(&net.owner)).then_some((net.owner,
-            if owner_driving { crate::far_cars::Tier::Driven } else { crate::far_cars::Tier::Traffic }));
+            if owner_driving || net.is_law() { crate::far_cars::Tier::Driven } else { crate::far_cars::Tier::Traffic }));
         if l.copied.far_tier.is_none() && let Some(car) = l.slot.guid() {
             crate::far_cars::forget(m, car);
         }
         crate::low_fps::span("car_slot", || puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background));
         let Some(veh) = l.slot.guid() else {
             l.settle = None;
+            l.looks_hold_until = None;
+            l.looks_hold_armed = false;
+            l.law_looks_hidden = false;
             if manual(net) && !l.bound
                 && let Some(text) = queue_notice(*id, l.slot, net.owner == me, &mut l.queue_notice)
             {
@@ -1207,6 +1385,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             use larp_mod_api::{Args, natives as n};
             if (first_owner(net.owner == me, net.owner_epoch, state.is_some())
                     || copy_settles(net.owner == me, state.as_ref().map(|s| s.speed)))
+                && !net.is_law()
                 && net.street.is_none() && net.model != 0
                 && [n::IS_THIS_MODEL_A_HELI, n::IS_THIS_MODEL_A_PLANE, n::IS_THIS_MODEL_A_BOAT]
                     .iter().all(|&q| m.call(q, &Args::new().u64(net.model)).is_some_and(|r| !r.bool()))
@@ -1218,6 +1397,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             l.bound = true;
         }
         if net.owner == me {
+            if l.law_looks_hidden {
+                set_law_staging_hidden(m, veh, false);
+                l.law_looks_hidden = false;
+            }
+            l.looks_hold_until = None;
+            l.looks_hold_armed = true;
             let first = l.granted_at.is_some();
             if first && !reconcile(m, veh, net.model, at, heading) {
                 l.doing = "waiting for grant pose";
@@ -1225,7 +1410,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 continue;
             }
             crate::drive::release(m, veh, false);
+            let had_siren = first && net.is_law() && world::is_siren_on(m, veh);
             l.copied.stop_horn_and_reset_lights(m, veh);
+            if had_siren && !world::is_siren_on(m, veh) {
+                restore_law_siren(m, veh);
+            }
             l.doing = "ours";
             // Capture on initial ownership only for now. Do not overwrite the
             // retained owner appearance with a newly generated local copy.
@@ -1237,6 +1426,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             // it sent) goes with the car into the handover.
             l.looks_sender.carry_owed(l.looks_receiver.take_owed());
             if view.vehicle_looks {
+                let looks_priority = active_driver || net.is_law();
                 crate::low_fps::span("car_looks", || crate::vehicle_looks::drive_local(
                     m,
                     client,
@@ -1245,7 +1435,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     veh,
                     net.model,
                     net.looks.as_ref(),
-                    active_driver,
+                    looks_priority,
                 ));
             } else if let Some(epoch) = net.paint_epoch
                 && net.paint.is_none() && l.bound && now >= l.next_paint_read
@@ -1315,6 +1505,8 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 s.aim = crate::low_fps::span("car_damage", || crate::damage::of(m, veh));
                 if driving_here {
                     s.aim[1] = crate::drive::read(m);
+                }
+                if driving_here || net.is_law() {
                     s.driver_inputs = crate::drive::read_inputs(m, veh, net.model);
                 }
                 if first {
@@ -1352,8 +1544,8 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 }
             }
             if let Some(looks) = net.looks.as_ref() {
-                let priority = manual(net) || net.street.is_some();
-                let _ = crate::vehicle_looks::drive_remote(
+                let priority = manual(net) || net.street.is_some() || net.is_law();
+                let looks_step = crate::vehicle_looks::drive_remote(
                     m,
                     &mut l.looks_receiver,
                     *id,
@@ -1362,7 +1554,14 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     net.model,
                     looks,
                     priority,
+                    net.is_law(),
                 );
+                // Applying a police preset or lightbar mod resets `CVehicleLightsComponent`
+                // (turning off headlights and emergency siren state); re-arm the lights
+                // tracker so the next steer tick immediately restores them.
+                if looks_step.counted_applied {
+                    l.copied.rearm_lights();
+                }
             } else if manual(net) && let Some(paint) = net.paint {
                 l.paint_playback.apply(m, veh, net.model, paint);
             }
@@ -1379,7 +1578,28 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             // its owner's states.
             let driving = player.is_some_and(|p| crate::low_fps::span("car_vehicle", || world::vehicle_of(m, p)) == Some(veh) && crate::low_fps::span("car_seat", || world::seat_of(m, p, veh)) == Some(-1))
                 && !crate::ride::is_remotely_driven(m, view, veh, Some(*id));
+            let hold_law_ground =
+                net.is_law() && crate::flight::kind(m, net.model) == crate::flight::Kind::Ground;
+            let holding_looks = if driving || !hold_law_ground {
+                l.looks_hold_until = None;
+                l.looks_hold_armed = true;
+                false
+            } else {
+                step_law_looks_hold(
+                    true,
+                    net.looks.is_some(),
+                    l.looks_receiver.is_law_settled(),
+                    l.steered.is_some(),
+                    &mut l.looks_hold_armed,
+                    &mut l.looks_hold_until,
+                    Instant::now(),
+                )
+            };
             if driving {
+                if l.law_looks_hidden {
+                    set_law_staging_hidden(m, veh, false);
+                    l.law_looks_hidden = false;
+                }
                 crate::drive::release(m, veh, false);
                 l.copied.stop_horn_and_reset_lights(m, veh);
                 l.doing = "asked for (we drive it)";
@@ -1387,38 +1607,73 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     client.take(*id);
                     l.asked_take = Some(Instant::now());
                 }
-            } else if let Some(far) = far_place(*id, motion.map(|(_, at)| at.elapsed()),
-                    view.states.get(&net.owner).map(|(s, at)| (s, at.elapsed())), here)
-                && puppets::place_far(m, veh, *id, &far, &mut l.copied)
-            {
-                l.doing = "far off: moved by its driver's state";
-                l.steered = Some(Instant::now());
-            } else if let Some(s) = state {
-                // Marked as parked, but its owner sits at the wheel: a player's
-                // car like any other, not street traffic.
-                let standing = l.parked && !owner_driving;
-                let slow_window = standing && l.steered.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
-                let settled = slow_window && s.speed < 0.3 && l.copied.switches_match(veh, &s) && parked_copy_settled(
-                    s.speed, game::coords(m, veh).map(|c| c.distance(at)),
-                    world::velocity_read(m, veh).map(|v| v.x.hypot(v.y).hypot(v.z)));
-                if !settled {
-                    let rtt = view.player_rtt.get(&net.owner).copied();
-                    if let Some(doing) = view.object_history.get(id).and_then(|history| {
-                        let current: std::collections::VecDeque<_>;
-                        let h = if let Some(grant) = l.granted_at {
-                            current = history.iter().filter(|(_, t)| *t > grant).copied().collect();
-                            if current.len() == history.len() { l.granted_at = None; }
-                            &current
-                        } else { history };
-                        let _damage = crate::damage::observe(Some(veh), view, EntityRef::Object(*id), h);
-                        puppets::steer_copy(m, veh, *id, h, rtt, standing, &mut l.copied)
-                    }) {
-                        l.doing = doing;
-                        l.steered = Some(Instant::now());
-                    }
+            } else if holding_looks {
+                if !l.law_looks_hidden {
+                    set_law_staging_hidden(m, veh, true);
+                    l.law_looks_hidden = true;
                 }
+                l.doing = "applying law vehicle looks";
             } else {
-                l.doing = "parked (no state yet)";
+                let reveal_after_steer = l.law_looks_hidden;
+                if reveal_after_steer {
+                    prepare_law_staging_reveal(m, veh);
+                }
+                if let Some(far) = far_place(
+                    *id,
+                    motion.map(|(_, at)| at.elapsed()),
+                    view.states.get(&net.owner).map(|(s, at)| (s, at.elapsed())),
+                    here,
+                ) && puppets::place_far(m, veh, *id, &far, &mut l.copied)
+                {
+                    l.doing = "far off: moved by its driver's state";
+                    l.steered = Some(Instant::now());
+                } else if let Some(s) = state {
+                    // Marked as parked, but its owner sits at the wheel: a player's
+                    // car like any other, not street traffic.
+                    let standing = l.parked && !owner_driving;
+                    let slow_window = standing
+                        && l.steered
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+                    let settled = slow_window
+                        && s.speed < 0.3
+                        && l.copied.switches_match(veh, &s)
+                        && parked_copy_settled(
+                            s.speed,
+                            game::coords(m, veh).map(|c| c.distance(at)),
+                            world::velocity_read(m, veh).map(|v| v.x.hypot(v.y).hypot(v.z)),
+                        );
+                    if !settled {
+                        let rtt = view.player_rtt.get(&net.owner).copied();
+                        if let Some(doing) = view.object_history.get(id).and_then(|history| {
+                            let current: std::collections::VecDeque<_>;
+                            let h = if let Some(grant) = l.granted_at {
+                                current = history
+                                    .iter()
+                                    .filter(|(_, t)| *t > grant)
+                                    .copied()
+                                    .collect();
+                                if current.len() == history.len() {
+                                    l.granted_at = None;
+                                }
+                                &current
+                            } else {
+                                history
+                            };
+                            let _damage =
+                                crate::damage::observe(Some(veh), view, EntityRef::Object(*id), h);
+                            puppets::steer_copy(m, veh, *id, h, rtt, standing, &mut l.copied)
+                        }) {
+                            l.doing = doing;
+                            l.steered = Some(Instant::now());
+                        }
+                    }
+                } else {
+                    l.doing = "parked (no state yet)";
+                }
+                if reveal_after_steer {
+                    reveal_law_staging(m, veh);
+                    l.law_looks_hidden = false;
+                }
             }
         }
         objects().by_id.insert(*id, l);
@@ -1536,7 +1791,7 @@ mod spawn_tests {
     #[test]
     fn manual_vehicles_run_before_parked_traffic() {
         let entry = |id, kind, tag| NetObject { auto_place: false, id, kind, tag, owner: 1, model: 123,
-            pos: [0.0; 3], heading: 0.0, parked_source:None,street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            pos: [0.0; 3], heading: 0.0, parked_source:None,street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, law: None };
         let objects = BTreeMap::from([
             (1, entry(1, ObjectKind::Vehicle, PARKED_TAG | 1)),
             (2, entry(2, ObjectKind::Ped, 0)),
@@ -1550,5 +1805,179 @@ mod spawn_tests {
             assert_eq!(tick_vehicles(&objects, only).map(|(id, _)| *id).collect::<Vec<_>>(), expected);
         }
         assert_eq!(ordered_vehicles(&objects).map(|(id, _)| *id).collect::<Vec<_>>(), [3, 4, 1, 5]);
+    }
+
+    #[test]
+    fn manual_then_law_then_parked_vehicle_order() {
+        use larp_net::{LAW_TAG, LawUnit, law_flags};
+        let entry = |id, kind, tag, law| NetObject {
+            auto_place: false,
+            id,
+            kind,
+            tag,
+            owner: 1,
+            model: 123,
+            pos: [0.0; 3],
+            heading: 0.0,
+            parked_source: None,
+            street: None,
+            paint_epoch: None,
+            paint: None,
+            owner_epoch: 0,
+            looks: None,
+            law,
+        };
+        let law_car = Some(LawUnit {
+            wanted_tier: 2,
+            target: Some(1),
+            flags: law_flags::VEHICLE,
+            source: None,
+        });
+        let objects = BTreeMap::from([
+            (1, entry(1, ObjectKind::Vehicle, PARKED_TAG | 1, None)),
+            (2, entry(2, ObjectKind::Vehicle, LAW_TAG | 1, law_car)),
+            (3, entry(3, ObjectKind::Ped, LAW_TAG | 2, law_car)),
+            (4, entry(4, ObjectKind::Vehicle, 0, None)),
+            (5, entry(5, ObjectKind::Vehicle, PARKED_TAG | 2, None)),
+            (6, entry(6, ObjectKind::Vehicle, LAW_TAG | 3, law_car)),
+            (7, entry(7, ObjectKind::Vehicle, 0, None)),
+        ]);
+        assert_eq!(
+            ordered_vehicles(&objects)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            [4, 7, 2, 6, 1, 5],
+        );
+        for only in [None, Some(1), Some(2), Some(3), Some(4), Some(6)] {
+            let expected: Vec<_> = ordered_vehicles(&objects)
+                .filter(|(id, _)| only.is_none_or(|k| k == **id))
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(
+                tick_vehicles(&objects, only)
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn law_looks_hold_arms_before_looks_and_releases_early_or_on_timeout() {
+        assert!(LAW_LOOKS_HOLD > Duration::from_millis(500));
+        let t0 = Instant::now();
+        let until = Some(t0 + LAW_LOOKS_HOLD);
+        // Holds before net.looks arrives (even though default receiver is_law_settled() is true).
+        assert!(hold_law_looks(true, false, true, until, t0));
+        assert!(hold_law_looks(
+            true,
+            false,
+            false,
+            until,
+            t0 + Duration::from_millis(649)
+        ));
+        assert!(!hold_law_looks(
+            true,
+            false,
+            true,
+            until,
+            t0 + LAW_LOOKS_HOLD
+        ));
+        // Holds while looks arrived and not settled; releases early as soon as settled.
+        assert!(hold_law_looks(true, true, false, until, t0));
+        assert!(hold_law_looks(
+            true,
+            true,
+            false,
+            until,
+            t0 + Duration::from_millis(649)
+        ));
+        assert!(!hold_law_looks(
+            true,
+            true,
+            false,
+            until,
+            t0 + LAW_LOOKS_HOLD
+        ));
+        assert!(!hold_law_looks(true, true, true, until, t0));
+        // Non-law or unarmed never holds.
+        assert!(!hold_law_looks(false, true, false, until, t0));
+        assert!(!hold_law_looks(false, false, false, until, t0));
+        assert!(!hold_law_looks(true, true, false, None, t0));
+
+        // End-to-end arm -> wait for looks -> looks arrive -> settle early -> never re-arm.
+        let (mut armed, mut hold_until) = (false, None);
+        assert!(step_law_looks_hold(
+            true,
+            false,
+            true,
+            false,
+            &mut armed,
+            &mut hold_until,
+            t0
+        ));
+        assert!(armed && hold_until == Some(t0 + LAW_LOOKS_HOLD));
+        assert!(step_law_looks_hold(
+            true,
+            true,
+            false,
+            false,
+            &mut armed,
+            &mut hold_until,
+            t0 + Duration::from_millis(120)
+        ));
+        assert!(hold_until == Some(t0 + LAW_LOOKS_HOLD));
+        assert!(!step_law_looks_hold(
+            true,
+            true,
+            true,
+            false,
+            &mut armed,
+            &mut hold_until,
+            t0 + Duration::from_millis(320)
+        ));
+        assert_eq!(hold_until, None);
+        assert!(!step_law_looks_hold(
+            true,
+            true,
+            true,
+            false,
+            &mut armed,
+            &mut hold_until,
+            t0 + Duration::from_millis(336)
+        ));
+        assert_eq!(hold_until, None);
+
+        // Bounded max hold when net.looks never arrives: expires at LAW_LOOKS_HOLD and never re-arms.
+        let (mut armed, mut hold_until) = (false, None);
+        assert!(step_law_looks_hold(
+            true,
+            false,
+            true,
+            false,
+            &mut armed,
+            &mut hold_until,
+            t0
+        ));
+        assert!(!step_law_looks_hold(
+            true,
+            false,
+            true,
+            false,
+            &mut armed,
+            &mut hold_until,
+            t0 + LAW_LOOKS_HOLD
+        ));
+        assert_eq!(hold_until, None);
+        assert!(!step_law_looks_hold(
+            true,
+            false,
+            true,
+            false,
+            &mut armed,
+            &mut hold_until,
+            t0 + LAW_LOOKS_HOLD + Duration::from_millis(50)
+        ));
+        assert_eq!(hold_until, None);
     }
 }

@@ -169,6 +169,14 @@ pub mod audio {
     pub const _STOP_ALL_SCRIPTED_CONVERSIONS: u64 = 0x4877ac4cc9aa6eb7;
     /// `bool _TRIGGER_MUSIC_EVENT_WITH_HASH(int p0)`
     pub const _TRIGGER_MUSIC_EVENT_WITH_HASH: u64 = 0x4b2bd70bfa29e6a0;
+    /// `void SET_SIREN_BYPASS_MP_DRIVER_CHECK(Vehicle vehicle, bool toggle)`
+    ///
+    /// title+0x4bf93d0 (catalog.tsv: AUDIO, real, slots v i -> -), immediately before
+    /// SET_SIREN_WITH_NO_DRIVER (title+0x4bf9430) in handler order. Bypasses the multiplayer driver check
+    /// for vehicle sirens. Not individually live-tested in isolation yet.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const SET_SIREN_BYPASS_MP_DRIVER_CHECK: u64 = 0x04d0f85b323d4c0b;
 }
 
 /// The `BUILTIN` namespace.
@@ -4240,6 +4248,14 @@ pub mod vehicle {
     /// title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's emergency lights are
     /// on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran).
     pub const IS_VEHICLE_SIREN_ON: u64 = 0x2bd8340a7e0612f6;
+    /// `bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle)`
+    ///
+    /// title+0x4a8a780 (catalog.tsv: VEHICLE, real, slots v -> q), between IS_VEHICLE_SEAT_FREE and
+    /// IS_VEHICLE_SIREN_ON in handler order. Queries whether the vehicle's siren audio is on. Not
+    /// individually live-tested in isolation yet.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const IS_VEHICLE_SIREN_AUDIO_ON: u64 = 0xc32047aeeaf9e21b;
     /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
     ///
     /// title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off. Tested
@@ -4254,6 +4270,22 @@ pub mod vehicle {
     /// nobody in the car, and make no sound; the siren sound comes only from the game's own siren button.
     /// State 0 turns the lights off and leaves a sound the button started.
     pub const _SET_EMERGENCY_VEHICLE_SIREN_STATE: u64 = 0x23e82748bcee97b8;
+    /// `void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool toggle)`
+    ///
+    /// title+0x4a93600 (catalog.tsv: VEHICLE, real, slots v i -> -), between
+    /// SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER and SET_VEHICLE_HAS_STRONG_AXLES in handler order. Toggles
+    /// muted sirens on the vehicle. Not individually live-tested in isolation yet.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const SET_VEHICLE_HAS_MUTED_SIRENS: u64 = 0xa8f21f3c1960bf50;
+    /// `void SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON(Vehicle vehicle, bool toggle)`
+    ///
+    /// title+0x4a91a20 (catalog.tsv: VEHICLE, real, slots v i -> -), between
+    /// SET_VEHICLE_AI_CAN_USE_EXCLUSIVE_SEATS and SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON in handler order.
+    /// Toggles acting as if the vehicle has its siren on. Not individually live-tested in isolation yet.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON: u64 = 0x313396396bbc68b5;
     /// `void SET_VEHICLE_CHEAT_POWER_INCREASE(Vehicle vehicle, float value)`
     ///
     /// title+0x4A92630. Stores value on the car's control part; the game drives with 1 + value, so 0.0 is
@@ -5170,6 +5202,7 @@ pub use vehicle::IS_VEHICLE_MODEL;
 pub use path::IS_VEHICLE_NODE_ID_VALID;
 pub use vehicle::IS_VEHICLE_ON_ALL_WHEELS;
 pub use vehicle::IS_VEHICLE_SEAT_FREE;
+pub use vehicle::IS_VEHICLE_SIREN_AUDIO_ON;
 pub use vehicle::IS_VEHICLE_SIREN_ON;
 pub use vehicle::IS_VEHICLE_STOPPED;
 pub use vehicle::IS_VEHICLE_STUCK_TIMER_UP;
@@ -5535,6 +5568,7 @@ pub use ped::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME;
 pub use graphics::SET_SCRIPT_GFX_DRAW_ORDER;
 pub use script::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED;
 pub use task::SET_SEQUENCE_TO_REPEAT;
+pub use audio::SET_SIREN_BYPASS_MP_DRIVER_CHECK;
 pub use audio::SET_SIREN_WITH_NO_DRIVER;
 pub use txd::SET_STREAMED_TXD_AS_NO_LONGER_NEEDED;
 pub use task::SET_TASK_VEHICLE_CHASE_BEHAVIOR_FLAG;
@@ -5550,6 +5584,7 @@ pub use vehicle::SET_TRAIN_SPEED;
 pub use graphics::SET_TRANSITION_OUT_OF_TIMECYCLE_MODIFIER;
 pub use graphics::SET_TRANSITION_TIMECYCLE_MODIFIER;
 pub use aitransport::SET_TRANSPORT_CONFIG_FLAG;
+pub use vehicle::SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON;
 pub use vehicle::SET_VEHICLE_AI_CAN_USE_EXCLUSIVE_SEATS;
 pub use vehicle::SET_VEHICLE_ALLOW_HOMING_MISSLE_LOCKON;
 pub use entity::SET_VEHICLE_AS_NO_LONGER_NEEDED;
@@ -5580,6 +5615,7 @@ pub use vehicle::SET_VEHICLE_FIXED;
 pub use vehicle::SET_VEHICLE_FORWARD_SPEED;
 pub use vehicle::SET_VEHICLE_HANDBRAKE;
 pub use vehicle::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER;
+pub use vehicle::SET_VEHICLE_HAS_MUTED_SIRENS;
 pub use vehicle::SET_VEHICLE_HAS_STRONG_AXLES;
 pub use vehicle::SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS;
 pub use vehicle::SET_VEHICLE_INDIVIDUAL_DOORS_LOCKED;
@@ -6494,6 +6530,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("AUDIO", "_SET_WHISTLE_CONFIG_FOR_PED", 0x7439640c669c97e5),
     ("AUDIO", "_STOP_ALL_SCRIPTED_CONVERSIONS", 0x4877ac4cc9aa6eb7),
     ("AUDIO", "_TRIGGER_MUSIC_EVENT_WITH_HASH", 0x4b2bd70bfa29e6a0),
+    ("AUDIO", "SET_SIREN_BYPASS_MP_DRIVER_CHECK", 0x04d0f85b323d4c0b),
     ("BUILTIN", "SET_THIS_THREAD_PRIORITY", 0x0d120d5ebd49a211),
     ("BUILTIN", "START_NEW_SCRIPT_WITH_NAME_HASH", 0x5accc56d14e3983c),
     ("CAMERA", "ALLOW_MOTION_BLUR_DECAY", 0xd1fa2ef6bd12a94f),
@@ -8188,8 +8225,11 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("VEHICLE", "_ADD_MOD_ITEM_TO_VEHICLE", 0xf8d9720ab9633c40),
     ("VEHICLE", "_REMOVE_MOD_ITEM_FROM_VEHICLE", 0xbaf45734dd937c4e),
     ("VEHICLE", "IS_VEHICLE_SIREN_ON", 0x2bd8340a7e0612f6),
+    ("VEHICLE", "IS_VEHICLE_SIREN_AUDIO_ON", 0xc32047aeeaf9e21b),
     ("VEHICLE", "SET_VEHICLE_SIREN", 0xbf8db1700ae93dc1),
     ("VEHICLE", "_SET_EMERGENCY_VEHICLE_SIREN_STATE", 0x23e82748bcee97b8),
+    ("VEHICLE", "SET_VEHICLE_HAS_MUTED_SIRENS", 0xa8f21f3c1960bf50),
+    ("VEHICLE", "SET_VEHICLE_ACT_AS_IF_HAS_SIREN_ON", 0x313396396bbc68b5),
     ("VEHICLE", "SET_VEHICLE_CHEAT_POWER_INCREASE", 0xad41e5e73182066b),
     ("VEHICLE", "_VEHICLE_IS_KEY_LOCKED", 0x4ed3fb8c7eaa94af),
     ("VEHICLE", "_SET_VEHICLE_NEEDS_KEYS", 0xe0ef4ffb6a7c23c7),
