@@ -126,6 +126,13 @@ const AUTO_HEAL_MIN_HP_RATE_PER_SEC: i64 = 100;
 /// Floor on the inter-state gap used in gain-rate checks so bursty UDP
 /// delivery does not divide by a near-zero interval.
 const AUTO_HEAL_RATE_MIN_GAP_MS: u64 = 50;
+/// Cap on sender-clock deltas (`PlayerState::time`) used to counter UDP arrival
+/// jitter during gain-rate checks on unmodified clients.
+const AUTO_HEAL_MAX_CLIENT_GAP_MS: u64 = 1_000;
+const AUTO_HEAL_MAX_CLIENT_CLOCK_DELTA_MS: u32 = 5_000;
+/// Minimum combat stalls (`> STALL_GAP` while PvP impacts are pending) within
+/// `WINDOW` before logging a dedicated `stall_pattern` near-miss signal.
+const STALL_PATTERN_MIN_STALLS: usize = 3;
 /// Require at least three refills on the same track (HP alone or armour
 /// alone) to trigger, and two for near-miss telemetry, so a vest plus a
 /// health pickup (or two pickups) cannot false-kick an honest player.
@@ -159,6 +166,7 @@ pub enum Detection {
     AutoHeal,
     AbnormalHealth,
     AbnormalArmour,
+    StallPattern,
 }
 
 impl Detection {
@@ -168,6 +176,7 @@ impl Detection {
             Self::AutoHeal => "auto_heal",
             Self::AbnormalHealth => "abnormal_health",
             Self::AbnormalArmour => "abnormal_armour",
+            Self::StallPattern => "stall_pattern",
         }
     }
 }
@@ -286,8 +295,10 @@ pub struct GodModeGuard {
     armour_carry: f32,
     armour_gain_carry: f32,
     last_state_at: Option<Instant>,
+    last_state_time: Option<u32>,
     last_trigger_log_at: Option<Instant>,
     last_near_miss_at: Option<Instant>,
+    last_stall_pattern_at: Option<Instant>,
     high_health_streak: u8,
     near_high_health_streak: u8,
     high_armour_streak: u8,
@@ -297,6 +308,7 @@ pub struct GodModeGuard {
     settled: VecDeque<SettledHit>,
     losses: VecDeque<LossChange>,
     gains: VecDeque<HealthChange>,
+    combat_stalls: VecDeque<Instant>,
 }
 
 impl GodModeGuard {
@@ -311,8 +323,10 @@ impl GodModeGuard {
             armour_carry: 0.0,
             armour_gain_carry: 0.0,
             last_state_at: None,
+            last_state_time: None,
             last_trigger_log_at: None,
             last_near_miss_at: None,
+            last_stall_pattern_at: None,
             high_health_streak: 0,
             near_high_health_streak: 0,
             high_armour_streak: 0,
@@ -322,6 +336,7 @@ impl GodModeGuard {
             settled: VecDeque::new(),
             losses: VecDeque::new(),
             gains: VecDeque::new(),
+            combat_stalls: VecDeque::new(),
         }
     }
 
@@ -337,6 +352,7 @@ impl GodModeGuard {
         self.settled.clear();
         self.losses.clear();
         self.gains.clear();
+        self.combat_stalls.clear();
     }
 
     /// Whether any server resource currently exempts this player.
@@ -384,6 +400,7 @@ impl GodModeGuard {
         self.dead = true;
         self.last_health = Some(0);
         self.last_armour = Some(0.0);
+        self.last_state_time = None;
         self.reset();
     }
 
@@ -397,6 +414,7 @@ impl GodModeGuard {
         self.grace_until = self.grace_until.max(now + RESPAWN_GRACE);
         self.last_health = None;
         self.last_armour = None;
+        self.last_state_time = None;
         self.reset();
     }
 
@@ -429,7 +447,14 @@ impl GodModeGuard {
         let cur_armour = state.armour.filter(|a| a.is_finite() && *a >= 0.0);
         let dead_now = state.flags & flags::DEAD != 0 || state.health <= 0;
         let prev_state_at = self.last_state_at.replace(now);
+        let prev_state_time = self.last_state_time.replace(state.time);
         let state_gap_ms = prev_state_at.map_or(0, |prev| now.saturating_duration_since(prev).as_millis() as u64);
+        let client_gap_ms = prev_state_time
+            .filter(|&prev| prev != 0 && state.time != 0)
+            .map(|prev| state.time.wrapping_sub(prev))
+            .filter(|&d| (1..=AUTO_HEAL_MAX_CLIENT_CLOCK_DELTA_MS).contains(&d))
+            .map(|d| u64::from(d).min(AUTO_HEAL_MAX_CLIENT_GAP_MS));
+        let rate_gap_ms = client_gap_ms.map_or(state_gap_ms, |cg| state_gap_ms.max(cg));
         let ping_ms = rtt.as_millis() as u64;
         if dead_now {
             self.on_died();
@@ -440,11 +465,13 @@ impl GodModeGuard {
             self.on_respawned(now);
             self.last_health = Some(state.health);
             self.last_armour = cur_armour;
+            self.last_state_time = Some(state.time);
             return None;
         }
         if self.is_exempt() {
             self.last_health = Some(state.health);
             self.last_armour = cur_armour;
+            self.last_state_time = Some(state.time);
             self.reset();
             return None;
         }
@@ -496,6 +523,9 @@ impl GodModeGuard {
         let stalled_now = prev_state_at
             .is_some_and(|prev_at| now.saturating_duration_since(prev_at) > STALL_GAP);
         if stalled_now {
+            if !self.pending.is_empty() {
+                self.combat_stalls.push_back(now);
+            }
             let defer_to = now + settle_delay(rtt);
             for hit in &mut self.pending {
                 if !hit.deferred && hit.settle_at < defer_to {
@@ -552,7 +582,7 @@ impl GodModeGuard {
                     hp: hp_gain,
                     hp_above_cap,
                     armour: armour_gain,
-                    gap_ms: state_gap_ms,
+                    gap_ms: rate_gap_ms,
                 });
             }
         }
@@ -637,13 +667,15 @@ impl GodModeGuard {
                 }
             }
             Some(Outcome::NearMiss(report)) => {
-                if self
-                    .last_near_miss_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < NEAR_MISS_COOLDOWN)
-                {
+                let cd = if report.kind == Detection::StallPattern {
+                    &mut self.last_stall_pattern_at
+                } else {
+                    &mut self.last_near_miss_at
+                };
+                if cd.is_some_and(|t| now.saturating_duration_since(t) < NEAR_MISS_COOLDOWN) {
                     None
                 } else {
-                    self.last_near_miss_at = Some(now);
+                    *cd = Some(now);
                     if report.kind == Detection::AbnormalHealth {
                         self.near_high_health_streak = 0;
                     } else if report.kind == Detection::AbnormalArmour {
@@ -667,6 +699,9 @@ impl GodModeGuard {
         }
         while self.gains.front().is_some_and(|c| expired(c.at)) {
             self.gains.pop_front();
+        }
+        while self.combat_stalls.front().is_some_and(|&at| expired(at)) {
+            self.combat_stalls.pop_front();
         }
     }
 
@@ -777,6 +812,18 @@ impl GodModeGuard {
             return None;
         }
         let all_lost = all.hp_lost.saturating_add(all.armour_lost);
+
+        // Repeated combat freezes (>=3 within WINDOW) while absorbing hits
+        // without HP loss emit a distinct `stall_pattern` log signal so admins
+        // can spot state-throttling evasion without false-kicking laggy players.
+        if self.combat_stalls.len() >= STALL_PATTERN_MIN_STALLS
+            && all.hits >= INVINCIBLE_MIN_HITS
+            && all.span >= INVINCIBLE_MIN_SPAN
+            && all.damage >= INVINCIBLE_MIN_DAMAGE
+            && all_lost.saturating_mul(4) < all.damage
+        {
+            return Some(Outcome::NearMiss(make(Detection::StallPattern, &all)));
+        }
 
         if all.hits >= INVINCIBLE_NEAR_HITS
             && all.span >= INVINCIBLE_NEAR_SPAN
@@ -1459,6 +1506,69 @@ mod tests {
             trigger,
             Some(Outcome::Trigger(Report { kind: Detection::Invincible, hits: 3, damage: 60, hp_lost: 0, .. }))
         ), "expected Invincible trigger once clean hits settle after stalls, got {trigger:?}");
+    }
+
+    #[test]
+    fn repeated_combat_stalls_emit_stall_pattern_near_miss_without_kicking() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(50);
+        let mut g = GodModeGuard::new(t0);
+        let t = t0 + Duration::from_secs(3);
+        assert_eq!(g.on_state(t, &alive(200), rtt, AnticheatMode::Kick), None);
+
+        // Client freezes >2.1s across three consecutive combat bursts inside WINDOW.
+        g.on_impact(t + Duration::from_millis(100), 50, rtt);
+        g.on_impact(t + Duration::from_millis(200), 50, rtt);
+        assert_eq!(g.on_state(t + Duration::from_millis(2200), &alive(200), rtt, AnticheatMode::Kick), None);
+
+        g.on_impact(t + Duration::from_millis(2300), 50, rtt);
+        let second = g.on_state(t + Duration::from_millis(4500), &alive(200), rtt, AnticheatMode::Kick);
+        assert!(matches!(
+            second,
+            None | Some(Outcome::NearMiss(Report { kind: Detection::Invincible, .. }))
+        ), "two stalls must never kick, got {second:?}");
+
+        g.on_impact(t + Duration::from_millis(4600), 50, rtt);
+        let third = g.on_state(t + Duration::from_millis(6800), &alive(200), rtt, AnticheatMode::Kick);
+        match third {
+            Some(Outcome::NearMiss(r)) => {
+                assert_eq!(r.kind, Detection::StallPattern);
+                assert!(r.event_line(11, "near_miss").contains("kind=stall_pattern "));
+            }
+            other => panic!("expected StallPattern near-miss after 3 combat stalls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn network_jitter_with_client_timestamps_does_not_false_trigger_auto_heal() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(40);
+        let mut g = GodModeGuard::new(t0);
+        let t = t0 + Duration::from_secs(3);
+        let at_ms = |health: i16, client_ms: u32| PlayerState {
+            health,
+            time: client_ms,
+            ..PlayerState::default()
+        };
+        assert_eq!(g.on_state(t, &at_ms(100, 1_000), rtt, AnticheatMode::Kick), None);
+
+        // Simulate UDP arrival jitter: packet A arrives 150 ms late, followed 50 ms
+        // later by an on-time packet carrying +10 HP of 50 HP/s natural regen
+        // (server state_gap_ms = 50 ms, but sender clock advanced 200 ms).
+        for i in 0..4u64 {
+            let base = t + Duration::from_millis(i * 1200);
+            let client_base = 1_000 + (i as u32) * 1_200;
+            g.on_impact(base, 40, rtt);
+            assert_eq!(g.on_state(base + Duration::from_millis(50), &at_ms(60, client_base + 50), rtt, AnticheatMode::Kick), None);
+            // Delayed packet (client +250 ms arrives at server +400 ms) -> +10 HP over 200 ms.
+            assert_eq!(g.on_state(base + Duration::from_millis(400), &at_ms(70, client_base + 250), rtt, AnticheatMode::Kick), None);
+            // On-time packet right behind it (server gap = 50 ms, client gap = 200 ms) -> +10 HP (50 HP/s).
+            assert_eq!(g.on_state(base + Duration::from_millis(450), &at_ms(80, client_base + 450), rtt, AnticheatMode::Kick), None);
+            // Another jittered pair (server gap = 50 ms, client gap = 400 ms) -> +20 HP (50 HP/s).
+            assert_eq!(g.on_state(base + Duration::from_millis(800), &at_ms(80, client_base + 450), rtt, AnticheatMode::Kick), None);
+            assert_eq!(g.on_state(base + Duration::from_millis(850), &at_ms(100, client_base + 850), rtt, AnticheatMode::Kick), None);
+        }
+        assert_eq!(g.on_state(t + Duration::from_secs(6), &at_ms(100, 7_000), rtt, AnticheatMode::Kick), None);
     }
 
     #[test]
