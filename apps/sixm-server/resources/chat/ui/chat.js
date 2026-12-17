@@ -91,11 +91,22 @@ async function action(kind){
   if(kind==='send'&&(composing||!checkLength()))return;
   resetTab();suggestions();
   const own=++epoch;pending=true;
+  const text=kind==='send'?line.value:'';
+  const hides=kind==='close'||kind==='send'||kind==='spawn';
+  if(hides){line.blur();form.hidden=true;}
   try{
-    const r=await fetch('/server-chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:kind,text:kind==='send'?line.value:'',session:state.session})});
+    const r=await fetch('/server-chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:kind,text,session:state.session})});
     const payload=await r.json();
-    if(own===epoch&&payload?.error)$('chat-status').textContent=payload.error;
-  }catch(_){if(own===epoch)$('chat-status').textContent='Chat could not reach FasterMP.';}
+    if(own===epoch&&payload?.error){
+      if(hides&&state?.open){form.hidden=false;line.focus();}
+      $('chat-status').textContent=payload.error;
+    }
+  }catch(_){
+    if(own===epoch){
+      if(hides&&state?.open){form.hidden=false;line.focus();}
+      $('chat-status').textContent='Chat could not reach FasterMP.';
+    }
+  }
   finally{if(own===epoch)pending=false;}
 }
 window.addEventListener('message',({data:d})=>{

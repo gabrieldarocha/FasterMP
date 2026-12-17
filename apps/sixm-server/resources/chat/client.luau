@@ -49,6 +49,7 @@ local shown = false
 local web = false
 local serial = 0
 local last_web = ""
+local last_web_open = false
 local next_web = 0
 local function ready()
     return type(IsNuiReady) == "function" and IsNuiReady()
@@ -593,8 +594,8 @@ if type(RegisterNUICallback) == "function" then
             cb({ok=false,error="That chat box has closed."}); return
         end
         if data.action == "close" then
-            cb({ok=true})
             close_box()
+            cb({ok=true})
             return
         end
         if data.action == "complete" then
@@ -610,8 +611,8 @@ if type(RegisterNUICallback) == "function" then
         if data.action == "spawn" then
             -- The spawn menu's key, pressed in the page: the box steps aside
             -- (what was typed is kept for next time) and the menu opens.
-            cb({ok=true})
             suspend_box()
+            cb({ok=true})
             execute("ped open")
             return
         end
@@ -621,8 +622,8 @@ if type(RegisterNUICallback) == "function" then
             cb({ok=false,error="Use a single line of up to 200 characters."})
             return
         end
-        cb({ok=true})
         close_box()
+        cb({ok=true})
         send(text)
     end)
 end
@@ -792,17 +793,21 @@ local COMMANDS_BYTES = 14000 -- of the page's message, for the commands it sugge
 local function draw_web()
     local t = now()
     if t < next_web then return end
-    next_web = t + 0.2
-    local view = {}
     local interactive = open and web
     local max = interactive and ROWS_OPEN or ROWS_CLOSED
     local ids = show_ids()
+    local visible = 0
+    for i = #lines, 1, -1 do
+        if visible >= max then break end
+        if interactive or t - lines[i].at < FADE then visible += 1 end
+    end
+    local key = tostring(serial) .. ":" .. tostring(visible) .. ":" .. tostring(interactive) .. ":" .. tostring(ids)
+    if key == last_web then return end
+    local view = {}
     for i = #lines, 1, -1 do
         if #view >= max then break end
         if interactive or t - lines[i].at < FADE then table.insert(view, 1, as_shown(lines[i].pieces, ids)) end
     end
-    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive) .. ":" .. tostring(ids)
-    if key == last_web then return end
     local history, commands = {}, {}
     if interactive then
         for i = math.max(1, #sent - 19), #sent do table.insert(history, sent[i]) end
@@ -823,8 +828,18 @@ local function draw_web()
     local sent_ok = SendNUIMessage({type="sixm-server-chat",open=interactive,
         edit=web_edit,session=web_open,lines=view,initial=interactive and typing or "",history=history,commands=commands,
         spawnKey=spawn_key})
-    if sent_ok then last_web = key
-    elseif interactive then local saved = typing; close_box(); open_box(saved, true) end
+    if sent_ok then
+        -- Let the echo of a just-sent line through without waiting 200 ms, while
+        -- still capping back-to-back updates at 5 Hz.
+        local closing = last_web_open and not interactive
+        last_web = key
+        last_web_open = interactive
+        next_web = if closing then 0 else (t + 0.2)
+    elseif interactive then
+        local saved = typing; close_box(); open_box(saved, true)
+    else
+        next_web = t + 0.2
+    end
 end
 
 on("tick", function()
@@ -835,6 +850,7 @@ on("tick", function()
         draw_web()
     else
         last_web = ""
+        last_web_open = false
         draw()
     end
 end)

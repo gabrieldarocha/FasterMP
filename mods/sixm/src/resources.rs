@@ -2386,12 +2386,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         // Keep pre-sample callback/expiry switches through every tick handler.
         // A switch during a tick must not suppress next frame's fresh keys.
         rt.shared.borrow_mut().finish_input();
-        // A script may have opened its panel while handling this tick's input.
-        // Acquire immediately rather than exposing the opening press for a frame.
-        if !rt.capturing && rt.capture_requested() {
-            rt.capture(m, true);
-            HOLDING.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        // A script may have opened or closed its panel while handling this
+        // tick's input. Reconcile capture right away so opening grabs keys
+        // immediately and closing starts focus release (or releases at once
+        // when no controls are held) without costing an extra frame.
+        rt.finish_tick_capture(m);
     });
 }
 
@@ -3096,6 +3095,41 @@ impl Runtime {
         self.shared.borrow_mut().expire_pages(crate::nui::input_generation);
         console::is_open() || crate::menu::is_open() || crate::nui::captures_game_input()
             || self.shared.borrow().holds_input()
+    }
+
+    fn finish_tick_capture(&mut self, m: &Mod) {
+        let other = self.capture_requested();
+        let gesture = !other && crate::gestures::choosing();
+        match finish_tick_capture_step(
+            self.capturing,
+            other,
+            gesture,
+            gesture_input(),
+            &mut self.releasing,
+            std::time::Instant::now(),
+            || held_controls(m),
+        ) {
+            TickEndCapture::Keep => {}
+            TickEndCapture::Acquire { gesture_owns } => {
+                GESTURE_INPUT.store(gesture_owns, std::sync::atomic::Ordering::Relaxed);
+                self.capture(m, true);
+                HOLDING.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            TickEndCapture::Drain { gesture_owns } => {
+                GESTURE_INPUT.store(gesture_owns, std::sync::atomic::Ordering::Relaxed);
+            }
+            TickEndCapture::Release => {
+                GESTURE_INPUT.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.capture(m, false);
+                HOLDING.store(false, std::sync::atomic::Ordering::Relaxed);
+                TYPING.store(false, std::sync::atomic::Ordering::Relaxed);
+                if self.texting {
+                    let _ = m.typed();
+                    m.want_text(false);
+                    self.texting = false;
+                }
+            }
+        }
     }
 
     fn capture(&mut self, m: &Mod, keep: bool) {
@@ -8167,4 +8201,101 @@ fn a_death_tells_the_player_and_the_killer_only_when_named() {
     let (_, death) = rt.death_args(4, None, 0);
     assert_eq!(death, serde_json::json!({"weapon": 0}));
     assert!(matches!(&death, Json::Object(o) if !o.contains_key("killer")));
+}
+
+/// Action taken when reconciling capture at the end of a resource tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickEndCapture {
+    Keep,
+    Acquire { gesture_owns: bool },
+    Drain { gesture_owns: bool },
+    Release,
+}
+
+fn finish_tick_capture_step(
+    capturing: bool,
+    other: bool,
+    gesture: bool,
+    gesture_owned: bool,
+    releasing: &mut crate::focus_release::Release,
+    now: std::time::Instant,
+    held: impl FnOnce() -> [u64; 5],
+) -> TickEndCapture {
+    let capture = other || gesture;
+    if !capturing && capture {
+        releasing.reset();
+        TickEndCapture::Acquire { gesture_owns: !other && gesture }
+    } else if capturing && !capture {
+        if releasing.hold(now, held()) {
+            TickEndCapture::Drain { gesture_owns: gesture_owned }
+        } else {
+            releasing.reset();
+            TickEndCapture::Release
+        }
+    } else {
+        if capturing && capture {
+            releasing.reset();
+        }
+        TickEndCapture::Keep
+    }
+}
+
+#[cfg(test)]
+mod tick_end_capture_tests {
+    use super::{finish_tick_capture_step, TickEndCapture};
+    use crate::focus_release::Release;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn closing_during_tick_releases_immediately_when_no_controls_are_held() {
+        let now = Instant::now();
+        let mut rel = Release::default();
+        assert_eq!(
+            finish_tick_capture_step(true, false, false, false, &mut rel, now, || [0; 5]),
+            TickEndCapture::Release
+        );
+        // Idle frames and steady-open frames skip polling held controls.
+        assert_eq!(
+            finish_tick_capture_step(false, false, false, false, &mut rel, now, || panic!("polled")),
+            TickEndCapture::Keep
+        );
+        assert_eq!(
+            finish_tick_capture_step(true, true, false, false, &mut rel, now, || panic!("polled")),
+            TickEndCapture::Keep
+        );
+    }
+
+    #[test]
+    fn closing_during_tick_snapshots_only_closing_key_and_releases_on_new_movement_key() {
+        let t0 = Instant::now();
+        let mut rel = Release::default();
+        let esc = [1u64 << 27, 0, 0, 0, 0];
+        let walk_w = [0, 1u64 << (87 - 64), 0, 0, 0];
+        // Escape is still down at the end of the closing tick: start draining now.
+        assert_eq!(
+            finish_tick_capture_step(true, false, false, false, &mut rel, t0, || esc),
+            TickEndCapture::Drain { gesture_owns: false }
+        );
+        // Next frame: player released Escape and is already holding W to walk.
+        // Because the release mask was snapshotted on the closing tick, W does not stall release.
+        assert!(!rel.hold(t0 + Duration::from_millis(16), walk_w));
+    }
+
+    #[test]
+    fn opening_during_tick_acquires_and_resets_any_prior_drain() {
+        let t0 = Instant::now();
+        let mut rel = Release::default();
+        let esc = [1u64 << 27, 0, 0, 0, 0];
+        assert!(rel.hold(t0, esc));
+        assert_eq!(
+            finish_tick_capture_step(false, true, false, false, &mut rel, t0, || panic!("polled")),
+            TickEndCapture::Acquire { gesture_owns: false }
+        );
+        assert_eq!(
+            finish_tick_capture_step(false, false, true, false, &mut rel, t0, || panic!("polled")),
+            TickEndCapture::Acquire { gesture_owns: true }
+        );
+        // Drain was reset, so an empty hold releases cleanly.
+        assert!(!rel.hold(t0 + Duration::from_millis(16), [0; 5]));
+    }
 }

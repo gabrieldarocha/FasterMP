@@ -324,4 +324,54 @@ mod chat_tests {
             over=false;tick();assert(not focused and #sent==0)
         "#).exec().unwrap();
     }
+    #[test]
+    fn browser_callbacks_release_focus_before_replying() {
+        let lua=chat(true);
+        lua.load(r#"
+            for _, action in {"close", "send", "spawn"} do
+                tick("t"); assert(focused)
+                local seen_focused
+                callbacks["server-chat"](
+                    {action=action,text="hi",session=view.session},
+                    function(r) assert(r.ok); seen_focused = focused end
+                )
+                assert(seen_focused == false, action .. " replied while NUI focus was still active")
+                tick()
+            end
+        "#).exec().unwrap();
+    }
+    #[test]
+    fn web_chat_delivers_after_idle_and_post_close_echo_without_200ms_stall() {
+        let lua=chat(true);
+        lua.load(r#"
+            net_handlers = {}
+            sends = 0
+            clock = 10.0
+            function now() return clock end
+            net.on = function(k, f) net_handlers[k] = f end
+            local orig_send = SendNUIMessage
+            function SendNUIMessage(v) sends += 1; return orig_send(v) end
+        "#).exec().unwrap();
+        // Reload resource with deterministic clock and net.on hook.
+        lua.load(include_str!("../../../apps/sixm-server/resources/chat/client.luau")).exec().unwrap();
+        lua.load(r#"
+            -- Initial draw on idle at t=10.0
+            tick(); assert(sends == 1)
+            -- Idle poll at t=10.25 must not advance the 200 ms throttle.
+            clock = 10.25; tick(); assert(sends == 1)
+            -- A message arriving 16 ms later renders immediately.
+            clock = 10.266
+            net_handlers["chat:add"]({ text = "hello" })
+            tick(); assert(sends == 2 and #view.lines == 1)
+            -- Open, send+close, then receive the server echo 32 ms later:
+            -- closing frame renders immediately AND the echo is not stalled 200 ms.
+            clock = 11.0; tick("t"); assert(view.open and focused)
+            local before_close = sends
+            callbacks["server-chat"]({action="send",text="ping",session=view.session}, function(r) assert(r.ok) end)
+            clock = 11.016; tick(); assert(not view.open and sends == before_close + 1)
+            clock = 11.048
+            net_handlers["chat:add"]({ text = "Me: ping" })
+            tick(); assert(sends == before_close + 2 and #view.lines == 2)
+        "#).exec().unwrap();
+    }
 }

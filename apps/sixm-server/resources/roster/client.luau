@@ -25,8 +25,8 @@ local function close()
     if not open then return end
     open = false
     previous = nil
-    SendNUIMessage({type="sixm-roster-close"})
     SetNuiFocus(false, false)
+    SendNUIMessage({type="sixm-roster-close"})
 end
 
 local function can_open()
@@ -92,8 +92,8 @@ end
 
 if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("roster-close", function(_, reply)
-        reply({ok=true})
         close()
+        reply({ok=true})
     end)
     RegisterNUICallback("roster-mute", function(data, reply)
         local ok = open and muted_players() ~= nil and type(data) == "table"
