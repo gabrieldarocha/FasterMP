@@ -24,8 +24,6 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("voice/ui/index.html", include_str!("../resources/voice/ui/index.html")),
     ("voice/ui/voicemap.css", include_str!("../resources/voice/ui/voicemap.css")),
     ("voice/ui/voicemap.js", include_str!("../resources/voice/ui/voicemap.js")),
-    ("voice/ui/voicelist.css", include_str!("../resources/voice/ui/voicelist.css")),
-    ("voice/ui/voicelist.js", include_str!("../resources/voice/ui/voicelist.js")),
     ("weapons/resource.toml", include_str!("../resources/weapons/resource.toml")),
     ("weapons/server.luau", include_str!("../resources/weapons/server.luau")),
     ("weapons/client.luau", include_str!("../resources/weapons/client.luau")),
@@ -84,6 +82,10 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("race/races.luau", include_str!("../resources/race/races.luau")),
     ("race/server.luau", include_str!("../resources/race/server.luau")),
     ("race/client.luau", include_str!("../resources/race/client.luau")),
+    ("radio/resource.toml", include_str!("../resources/radio/resource.toml")),
+    ("radio/config.luau", include_str!("../resources/radio/config.luau")),
+    ("radio/server.luau", include_str!("../resources/radio/server.luau")),
+    ("radio/client.luau", include_str!("../resources/radio/client.luau")),
     ("save/resource.toml", include_str!("../resources/save/resource.toml")),
     ("save/server.luau", include_str!("../resources/save/server.luau")),
     ("save/client.luau", include_str!("../resources/save/client.luau")),
@@ -154,6 +156,48 @@ fn deserialize_max_wanted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Opti
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Anticheat {
+    #[default]
+    Off,
+    Log,
+    #[value(alias = "on")]
+    Kick,
+}
+
+impl From<Anticheat> for larp_net::server::AnticheatMode {
+    fn from(v: Anticheat) -> Self {
+        match v {
+            Anticheat::Off => Self::Off,
+            Anticheat::Log => Self::Log,
+            Anticheat::Kick => Self::Kick,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Anticheat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Bool(false) => Ok(Self::Off),
+            Raw::Bool(true) => Ok(Self::Kick),
+            Raw::Str(s) => match s.as_str() {
+                "off" => Ok(Self::Off),
+                "log" => Ok(Self::Log),
+                "on" | "kick" => Ok(Self::Kick),
+                _ => Err(serde::de::Error::custom(format!(
+                    "anticheat must be false, true, \"off\", \"log\", \"on\", or \"kick\", got `{s}`"
+                ))),
+            },
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -183,7 +227,7 @@ pub struct Config {
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
-    anticheat: Option<bool>,
+    anticheat: Option<Anticheat>,
     resources: Option<String>,
     update_resources: Option<bool>,
     #[serde(default)]
@@ -398,7 +442,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     take!(resources);
     take!(empty_world);
     take!(first_join);
-    take!(anticheat);
+    if let Some(ac) = c.anticheat
+        && !flag("anticheat")
+    {
+        args.anticheat = Some(ac);
+    }
     take!(introduce);
     take!(key);
     take!(max_wanted);
@@ -810,12 +858,18 @@ mod tests {
         let state = |line: &[&str], text: &str| {
             let (mut a, m) = parse(line);
             apply(&mut a, &m, toml::from_str(text).unwrap());
-            a.anticheat
+            a.anticheat.unwrap_or_default()
         };
-        assert!(!state(&["sixm-server"], ""));
-        assert!(!state(&["sixm-server"], TEMPLATE));
-        assert!(state(&["sixm-server"], "anticheat = true\n"));
-        assert!(state(&["sixm-server", "--anticheat"], "anticheat = false\n"));
+        assert_eq!(state(&["sixm-server"], ""), Anticheat::Off);
+        assert_eq!(state(&["sixm-server"], TEMPLATE), Anticheat::Off);
+        assert_eq!(state(&["sixm-server"], "anticheat = true\n"), Anticheat::Kick);
+        assert_eq!(state(&["sixm-server"], "anticheat = \"kick\"\n"), Anticheat::Kick);
+        assert_eq!(state(&["sixm-server"], "anticheat = \"on\"\n"), Anticheat::Kick);
+        assert_eq!(state(&["sixm-server"], "anticheat = \"log\"\n"), Anticheat::Log);
+        assert_eq!(state(&["sixm-server"], "anticheat = \"off\"\n"), Anticheat::Off);
+        assert_eq!(state(&["sixm-server", "--anticheat"], "anticheat = false\n"), Anticheat::Kick);
+        assert_eq!(state(&["sixm-server", "--anticheat", "log"], "anticheat = false\n"), Anticheat::Log);
+        assert_eq!(state(&["sixm-server", "--anticheat=off"], "anticheat = \"log\"\n"), Anticheat::Off);
         assert!(toml::from_str::<Config>("anticheat = \"yes\"").is_err());
     }
 

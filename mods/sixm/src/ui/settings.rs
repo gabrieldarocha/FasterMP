@@ -1100,7 +1100,7 @@ mod tests {
             let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down", "hotmic", "voicemap"]
                 .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = (8..18).contains(&i); r }).collect();
             let pads = crate::keys::pad_choices();
-            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 250, output: 150 };
+            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
             let general = General { discord: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
             let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", keys_first: self.keys_first, voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids };
@@ -1164,8 +1164,8 @@ mod tests {
         let on = Preferences {
             enabled: true,
             hot_mic: false, noise_suppression: true,
-            mic: 250,
-            output: 150,
+            mic: 100,
+            output: 100,
         };
         let off = Preferences {
             enabled: false,

@@ -34,10 +34,10 @@ An object's zone follows its owner. The server tracks ownership; a client simula
 | Pose / voice payload constants (`MAX_POSE`, `MAX_VOICE`) | 1,100 / 400 bytes |
 | Vehicle appearance parts | 64 |
 | Per-player object, shared NPC and parked-car limits | 16, 96 and 96 respectively |
-| Per-owner synchronised law limits (`MAX_LAW_VEHICLES_EACH`, `MAX_LAW_PEDS_EACH`) | 12 vehicles and 28 peds (gated by `world::LAW_SYNC` (`8192`) & active `wanted`) |
-| Pursuit cluster authority (`LawAuthority`) | 260 m join / 330 m leave radii; `involved` capped at 64 peers (gated by `world::LAW_SYNC` (`8192`)) |
+| Per-owner synchronised law limits (`MAX_LAW_VEHICLES_EACH`, `MAX_LAW_PEDS_EACH`) | 12 vehicles and 28 peds (gated by `world::LAW_SYNC` (`16384`) & active `wanted`) |
+| Pursuit cluster authority (`LawAuthority`) | 260 m join / 330 m leave radii; `involved` capped at 64 peers (gated by `world::LAW_SYNC` (`16384`)) |
 | State / object datagram extensions (`SP01`, `CF01`) | `SP01` seat parent (8 bytes, also on `Datagram::Object`); trailing `CF01` combat state (9 bytes, strictly last after `AR01`) |
-| Wanted events (`WantedChanged` / `PedKilled` / `Busted`) | 10/200 ms, 10/200 ms, 2 s cooldown (gated by `world::WANTED` (`4096`) & active `wanted`) |
+| Wanted events (`WantedChanged` / `PedKilled` / `Busted`) | 10/200 ms, 10/200 ms, 2 s cooldown (gated by `world::WANTED` (`8192`) & active `wanted`) |
 | Same resource files sent to one connection | At most 4 times |
 
 See `proto.rs` for encoding limits and `server.rs` for ownership and resource counters. File totals and encoded JSON sizes are different measurements. For compatible extensions, exercise old readers and missing optional fields as in the protocol tests.

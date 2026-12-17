@@ -278,11 +278,15 @@ pub fn select_remote_radio_targets(
     eligible
 }
 
-/// Whether `station_hash` names a concrete station (not zero, `"OFF"`, or the
-/// random-station sentinel).
+/// Whether `station_hash` names a concrete station of the game (not zero,
+/// `"OFF"`, the random-station sentinel, or the server's own station, which
+/// `server_radio` plays and the game's radio in those cars doesn't).
 #[inline]
 pub const fn is_concrete_station_hash(station_hash: u32) -> bool {
-    station_hash != 0 && station_hash != HASH_RADIO_OFF && station_hash != HASH_RADIO_RANDOM
+    station_hash != 0
+        && station_hash != HASH_RADIO_OFF
+        && station_hash != HASH_RADIO_RANDOM
+        && station_hash != larp_net::proto::SERVER_STATION_HASH
 }
 
 /// Normalizes a raw emitter reading into a wire [`VehicleRadio`].
@@ -1047,6 +1051,34 @@ mod engine {
         (read_mem::<u8>(entity + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)).then_some(entity)
     }
 
+    /// Turns `veh`'s radio off with a player-wheel-priority override; whether
+    /// the emitter took it, or `None` without an emitter.
+    ///
+    /// # Safety
+    /// Caller holds the native lock on the game thread, `caps.emitter_ok`,
+    /// and `veh` is a live `CVehicle*`.
+    pub(super) unsafe fn push_radio_off(base: usize, veh: usize) -> Option<bool> {
+        // SAFETY: entry bytes verified in `caps()`; caller holds native lock.
+        let get_emitter_mut: extern "system" fn(usize) -> usize =
+            unsafe { std::mem::transmute(base + RVA_VEH_GET_EMITTER_MUT) };
+        let override_ctor: extern "system" fn(*mut u8) -> *mut u8 =
+            unsafe { std::mem::transmute(base + RVA_RADIO_OVERRIDE_CTOR) };
+        let push_override: extern "system" fn(usize, *const u8) -> u8 =
+            unsafe { std::mem::transmute(base + RVA_RADIO_EMITTER_PUSH_OVERRIDE) };
+        let em = get_emitter_mut(veh);
+        if em < USER_MIN_ADDR {
+            return None;
+        }
+        let mut ov = RadioOverrideBuf([0u8; 0x40]);
+        override_ctor(ov.0.as_mut_ptr());
+        ov.0[0x00..0x08].copy_from_slice(&0u64.to_le_bytes());
+        ov.0[0x20..0x28].copy_from_slice(&RADIO_STATE_OFF.to_le_bytes());
+        ov.0[0x28..0x2C].copy_from_slice(&RADIO_PRIO_PLAYER_WHEEL.to_le_bytes());
+        ov.0[0x2C..0x30].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        ov.0[0x38] |= 0x40;
+        Some(push_override(em, ov.0.as_ptr()) != 0)
+    }
+
     /// # Safety
     /// Caller holds the native lock on the game thread, `caps.read_ok`, and
     /// `veh` is a live `CVehicle*`.
@@ -1355,10 +1387,28 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                     let Some(veh) = (unsafe { engine::resolve_vehicle(base, guid) }) else {
                         continue;
                     };
-                    reads.push((target, unsafe {
-                        engine::read_vehicle_radio(base, caps, veh)
-                    }));
+                    let mut read = unsafe { engine::read_vehicle_radio(base, caps, veh) };
+                    // A car tuned to the server's station says so instead, with
+                    // the game's own radio in it off.
+                    let game_on = read.is_some_and(|r| r.enabled());
+                    let driving = at_wheel && cur_veh == Some(guid);
+                    match crate::server_radio::reading(guid, game_on, driving, now) {
+                        crate::server_radio::Reading::Game => {}
+                        crate::server_radio::Reading::Station { off } => {
+                            read = Some(crate::server_radio::station_radio());
+                            if off && caps.emitter_ok {
+                                // SAFETY: as above; `caps()` verified the override entry bytes.
+                                let ok = unsafe { engine::push_radio_off(base, veh) };
+                                st.log_rate_limited(now, &mut logs, format!("server station: game radio of {target} off (ok={ok:?})"));
+                            }
+                        }
+                        crate::server_radio::Reading::Untune => {
+                            logs.push(format!("server station: {target} untuned, a game station was picked"));
+                        }
+                    }
+                    reads.push((target, read));
                 }
+                crate::server_radio::read_cars(&owned_sources.iter().map(|&(_, g)| g).collect::<Vec<_>>(), now);
                 let picked = pick_radio_sends(
                     &mut st.send_trackers,
                     &reads,
@@ -1475,18 +1525,8 @@ fn tick_windows(m: &Mod, client: &Client, view: &View, me: u32, now: Instant) {
                         }
                     }
                     RadioEmitterAction::TurnOff => {
-                        let em = get_emitter_mut(entity);
-                        if em >= engine::USER_MIN_ADDR {
-                            let mut ov = engine::RadioOverrideBuf([0u8; 0x40]);
-                            override_ctor(ov.0.as_mut_ptr());
-                            ov.0[0x00..0x08].copy_from_slice(&0u64.to_le_bytes());
-                            ov.0[0x20..0x28]
-                                .copy_from_slice(&engine::RADIO_STATE_OFF.to_le_bytes());
-                            ov.0[0x28..0x2C]
-                                .copy_from_slice(&engine::RADIO_PRIO_PLAYER_WHEEL.to_le_bytes());
-                            ov.0[0x2C..0x30].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-                            ov.0[0x38] |= 0x40;
-                            let ok = push_override(em, ov.0.as_ptr()) != 0;
+                        // SAFETY: entry bytes verified in `caps()`; native lock held on game thread.
+                        if let Some(ok) = unsafe { engine::push_radio_off(base, entity) } {
                             st.log_rate_limited(
                                 now,
                                 &mut logs,

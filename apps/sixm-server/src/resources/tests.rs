@@ -235,7 +235,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.5: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.6: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
@@ -279,7 +279,7 @@ fn another_resource_joins_players_to_voice_channels() {
     std::fs::create_dir_all(root.join("voice")).unwrap();
     std::fs::create_dir_all(root.join("radio")).unwrap();
     std::fs::create_dir_all(root.join("voice/ui")).unwrap();
-    for file in ["resource.toml", "server.luau", "client.luau", "ui/index.html", "ui/voicemap.css", "ui/voicemap.js", "ui/voicelist.css", "ui/voicelist.js"] {
+    for file in ["resource.toml", "server.luau", "client.luau", "ui/index.html", "ui/voicemap.css", "ui/voicemap.js"] {
         std::fs::copy(shipped().join("voice").join(file), root.join("voice").join(file)).unwrap();
     }
     std::fs::write(root.join("radio/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
@@ -360,8 +360,6 @@ fn voice_join_takes_a_word_for_how_they_are_on_the_channel() {
         "ui/index.html",
         "ui/voicemap.css",
         "ui/voicemap.js",
-        "ui/voicelist.css",
-        "ui/voicelist.js",
     ] {
         std::fs::copy(
             shipped().join("voice").join(file),
@@ -3020,6 +3018,65 @@ server_scripts = ['server.luau']
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The shipped radio resource is off until started; started, its station is
+/// on the air and players' games are told its name; stopped, it goes off the
+/// air. A script's bad station is refused with why. Nobody is near a tuned
+/// car here, so nothing is fetched.
+#[test]
+fn the_radio_resource_puts_its_station_on_and_off_the_air() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let base = std::env::temp_dir().join(format!("sixm-radio-{}-{}", std::process::id(), server.addr.port()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for (path, text) in crate::config::bundled_files().iter().filter(|(p, _)| p.starts_with("radio/")) {
+        let to = base.join(path);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, text).unwrap();
+    }
+    let bad = base.join("badradio");
+    std::fs::create_dir(&bad).unwrap();
+    std::fs::write(bad.join("resource.toml"), "autostart = false\nserver_scripts = [\"server.luau\"]").unwrap();
+    std::fs::write(bad.join("server.luau"), r#"
+        local ok, why = station.set("Home", "http://2130706433/", 0.5)
+        print("bad: " .. tostring(ok) .. " " .. tostring(why))
+        ok, why = station.set("Home", "ftp://example.org/", 0.5)
+        print("bad: " .. tostring(ok) .. " " .. tostring(why))
+        ok, why = station.set("Home", "http://example.org/", 3)
+        print("bad: " .. tostring(ok) .. " " .. tostring(why))
+    "#).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let host = Resources::start(&server, base.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    assert!(host.console("resources").contains("radio: stopped (autostart off)"), "{}", host.console("resources"));
+    let c = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    let told = |want: serde_json::Value| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if wait(&c, 50).iter().any(|e| matches!(e, Event::Script { name, args } if name == "sixm:station" && args.first() == Some(&want))) {
+                return true;
+            }
+        }
+        false
+    };
+    // A script's bad stations: refused, and why.
+    host.console("start badradio");
+    let lines = log.lock().unwrap().join("\n");
+    assert_eq!(lines.matches("bad: false").count(), 3, "{lines}");
+    assert!(lines.contains("four numbers") && lines.contains("http://") && lines.contains("0 to 1"), "{lines}");
+    // The shipped one, started: on the air with its placeholder.
+    host.console("start radio");
+    assert!(told(json!("FasterMP Radio")));
+    let status = host.console("station");
+    assert!(log.lock().unwrap().iter().any(|l| l.contains("FasterMP Radio: idle, 0 listening")), "{status} {:?}", log.lock().unwrap());
+    // Stopped: off the air, and the games are told.
+    host.console("stop radio");
+    assert!(told(serde_json::Value::Null));
+    drop((c, host, server));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn anticheat_resource_api_exempts_and_notes_heal() {
     let base = std::env::temp_dir().join(format!("sixm-ac-api-{}", std::process::id()));
@@ -3039,7 +3096,7 @@ fn anticheat_resource_api_exempts_and_notes_heal() {
     )
     .unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), anticheat: true, ..Default::default() };
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), anticheat: larp_net::server::AnticheatMode::Kick, ..Default::default() };
     let server = rt.block_on(start(options, |_| {})).unwrap();
     let host = Resources::start(&server, root, Admins::default(), |_| {});
     let addr = server.addr.to_string();

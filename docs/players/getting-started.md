@@ -1,9 +1,14 @@
 # Join your first SixM server
 
-You need a Windows PC, an installed game and a compatible Larp runner
-with native DLL mods enabled. SixM includes neither the game nor Larp.
+You need a PC running Windows, or Linux through Proton, an installed game
+and a compatible Larp runner with native DLL mods enabled. SixM includes
+neither the game nor Larp.
 A runner that can load a DLL may still lack the features needed to play.
 Check the [install notes](../../mods/sixm/INSTALL.txt) for runner limits.
+
+On Linux, players report VODKA under Proton working with no extra flags:
+put both DLLs in the runner's mods folder as on Windows. Tell us on the
+issue tracker if your runner or distribution behaves differently.
 
 ## Install once, one way
 

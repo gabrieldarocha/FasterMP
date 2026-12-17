@@ -32,6 +32,8 @@
 //!   ones it had go back when the resource lets go); `teleport.player(who)`: go to a player, as `/tp who` does. A
 //!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
+//! - `station.name()`, `station.tuned()`, `station.tune(on)`: the server's
+//!   own radio station in the car we drive (`server_radio`);
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
 //!   `player_died(p, death)`, `player_respawned(p)` (other players'),
 //!   `server_notice(text)`, `resource_started(name)`.
@@ -2258,6 +2260,7 @@ pub fn stop_all(m: &Mod) {
         for n in names {
             rt.stop(m, &n);
         }
+        rt.shared.borrow_mut().player_data.clear();
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
@@ -2516,6 +2519,10 @@ impl Runtime {
         let mut s = self.shared.borrow_mut();
         s.out.clear();
         s.typed.clear();
+        // The previous server's player data, private values included: the
+        // next server's resources must never read it. The old receiver's
+        // disconnect event is dropped on a switch, so it can't do this.
+        s.player_data.clear();
     }
 
     fn event(&mut self, m: &Mod, client: Option<&Client>, e: Event) {
@@ -3883,6 +3890,20 @@ impl Runtime {
             })?;
         }
         car_functions(vm, &self.shared, m)?;
+        // The server's own radio station (`server_radio`): its name (nil with
+        // none on the air, or with server radio switched off here), whether
+        // the car is tuned to it, and tuning the car we drive.
+        vm.function("station", "name", |_, ()| Ok(crate::server_radio::name()))?;
+        vm.function("station", "tuned", |_, ()| Ok(crate::server_radio::tuned()))?;
+        {
+            let m = m.clone();
+            vm.function("station", "tune", move |_, on: bool| {
+                Ok(match crate::server_radio::tune(&m, on) {
+                    Ok(()) => (true, None),
+                    Err(why) => (false, Some(why)),
+                })
+            })?;
+        }
         // Only the server's god resource, which lets admins alone ask.
         if b.name == crate::god::RESOURCE {
             let shared = self.shared.clone();
@@ -4798,6 +4819,25 @@ mod input_tests {
         rt.wanted.insert("chat".into(), "same".into());
         rt.finish_change(|_, _| unreachable!());
         assert_eq!(rt.wanted.len(), 1);
+    }
+
+    #[test]
+    fn a_server_change_forgets_the_old_servers_player_data() {
+        use super::Runtime;
+        use serde_json::json;
+        let mut rt = Runtime::default();
+        let set = [json!("set"), json!(4), json!("salary"), json!(4200)];
+        rt.shared.borrow_mut().player_data.apply(&set);
+        assert!(rt.shared.borrow().player_data.get(4, "salary").is_some());
+        // Switching servers: the old receiver's disconnect never arrives.
+        rt.change_server();
+        rt.finish_change(|_, _| {});
+        assert!(rt.shared.borrow().player_data.get(4, "salary").is_none(),
+            "the next server's resources must not read the previous server's values");
+        // What the new server sends after the switch is kept.
+        rt.shared.borrow_mut().player_data.apply(&[json!("set"), json!(4), json!("job"), json!("taxi")]);
+        rt.finish_change(|_, _| unreachable!());
+        assert!(rt.shared.borrow().player_data.get(4, "job").is_some());
     }
 
     use super::{

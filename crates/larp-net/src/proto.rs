@@ -1584,6 +1584,41 @@ pub fn decode_radio(b: &[u8]) -> Option<(EntityRef, u32, VehicleRadio)> {
     ))
 }
 
+/// The station a car radio datagram names for a car tuned to the server's own
+/// radio station (`joaat("fastermp_server_station")`): no station of the
+/// game's has this hash. A game that knows it turns the game's own radio off on
+/// that car and plays the server's station from the car instead; an older one
+/// finds no such station and leaves the car's radio as it is.
+pub const SERVER_STATION_HASH: u32 = 0x5A01_52B8;
+
+/// 20 ms of the server's own radio station, as a datagram of its own: tag, a
+/// count, then one Opus packet as a compact voice frame has it
+/// ([`OPUS_VOICE_MARKER`] and the packet, 48 kHz mono). Only a server sends
+/// one, and only to a game that offered [`crate::world::STATION_AUDIO`]. Peers
+/// that do not know the tag drop it.
+const STATION_AUDIO: u8 = 9;
+
+/// A frame of the server's station (see [`STATION_AUDIO`]). `opus` is one
+/// packet of 1 to [`MAX_OPUS_VOICE`] bytes.
+pub fn encode_station_audio(seq: u32, opus: &[u8]) -> Vec<u8> {
+    assert!((1..=MAX_OPUS_VOICE).contains(&opus.len()));
+    let mut b = Vec::with_capacity(6 + opus.len());
+    b.push(STATION_AUDIO);
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(OPUS_VOICE_MARKER);
+    b.extend_from_slice(opus);
+    b
+}
+
+/// `(seq, opus packet)` of a station audio datagram.
+pub fn decode_station_audio(b: &[u8]) -> Option<(u32, &[u8])> {
+    if *b.first()? != STATION_AUDIO {
+        return None;
+    }
+    let seq = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?);
+    Some((seq, compact_voice(b.get(5..)?)?))
+}
+
 /// A 20 ms frame of a player's voice, as a datagram of its own, laid out as a
 /// pose is: tag, who (0 from a client), a count, then the codec's bytes
 /// (`mods/sixm/VOICE.md`). Peers that do not know the tag drop it.
@@ -2122,6 +2157,36 @@ mod tests {
         assert!(decode_voice_marked(&encode_voice_radio(0, 1, &[0; MAX_VOICE + 1])).is_none());
         assert!(decode_voice_marked(&encode_voice_radio(0, 1, &[0; MAX_VOICE])).is_some());
         assert!(decode_voice_marked(&[]).is_none());
+    }
+
+    #[test]
+    fn station_audio_round_trips_and_no_older_decoder_reads_it() {
+        let opus = [0x78, 1, 2, 3];
+        let b = encode_station_audio(41, &opus);
+        assert_eq!(decode_station_audio(&b), Some((41, &opus[..])));
+        // Its tail is a compact voice frame, as a server sends voice.
+        assert_eq!(compact_voice(&b[5..]), Some(&opus[..]));
+        // A game from before the tag drops it: none of its decoders reads it.
+        assert!(Datagram::decode(&b).is_none());
+        assert!(decode_voice(&b).is_none());
+        assert!(decode_voice_marked(&b).is_none());
+        assert!(decode_pose(&b).is_none());
+        assert!(decode_object_pose(&b).is_none());
+        assert!(decode_radio(&b).is_none());
+        assert!(crate::compact_pose::unpack(&b).is_none());
+        assert!(crate::compact_state::unpack(&b).is_none());
+        // Nothing else is read as one.
+        assert!(decode_station_audio(&encode_voice(0, 41, &b[5..])).is_none());
+        assert!(decode_station_audio(&b[..5]).is_none(), "no packet");
+        assert!(decode_station_audio(&b[..3]).is_none());
+        let mut long = encode_station_audio(1, &[7; MAX_OPUS_VOICE]);
+        assert!(decode_station_audio(&long).is_some());
+        long.push(7);
+        assert!(decode_station_audio(&long).is_none());
+        // Not a station of the game's, nor one of the radio's own markers.
+        assert_ne!(SERVER_STATION_HASH, 0);
+        assert_ne!(SERVER_STATION_HASH, 0x077E_9145);
+        assert_ne!(SERVER_STATION_HASH, 0xEBE2_3568);
     }
 
     #[test]

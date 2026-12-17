@@ -37,6 +37,7 @@ pub mod proto;
 pub mod same_build;
 pub mod world;
 pub mod server;
+pub mod station;
 pub mod streams;
 pub mod update;
 pub mod tls;
@@ -2310,7 +2311,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false
@@ -3081,6 +3082,94 @@ mod tests {
         assert!(!near.view().player_radios.contains_key(&ia), "passenger cannot publish player radio");
 
         drop((a, near, far, server));
+    }
+
+    /// The server's own station: its name reaches the games that take it, and
+    /// its audio goes only to those in or near a car whose radio names it.
+    #[test]
+    fn station_audio_goes_to_those_near_a_tuned_car() {
+        use crate::proto::SERVER_STATION_HASH;
+        let (_rt, server, addr) = serve();
+        let h = server.handle();
+        let join = |n| Client::connect(&addr, n, Identity::generate().unwrap()).unwrap();
+        let (a, near, far) = (join("driver"), join("near"), join("far"));
+        // A bot takes no station; nor does a player who turned server radio off.
+        let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 3).id.unwrap();
+        for c in [&near, &far, &bot] {
+            wait_for(c, |v| v.players.len() == 3);
+        }
+        assert_ne!(a.view().mod_bits & world::STATION_AUDIO, 0);
+        assert_eq!(bot.view().mod_bits & world::STATION_AUDIO, 0);
+        let told = |c: &Client, want: serde_json::Value| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if c.events().iter().any(|e| matches!(e, Event::Script { name, args } if name == crate::station::STATION_EVENT && args == &vec![want.clone()])) {
+                    return true;
+                }
+                if Instant::now() > deadline { return false; }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        a.send_state(PlayerState { seq: 1, pos: [0.0; 3], vehicle: 0xABC, seat: -1, flags: flags::IN_VEHICLE | flags::DRIVER, ..PlayerState::default() });
+        near.send_state(PlayerState { seq: 1, pos: [12.0, 0.0, 0.0], ..PlayerState::default() });
+        far.send_state(PlayerState { seq: 1, pos: [crate::station::STATION_RANGE + 40.0, 0.0, 0.0], ..PlayerState::default() });
+        bot.send_state(PlayerState { seq: 1, pos: [3.0, 0.0, 0.0], ..PlayerState::default() });
+        wait_for(&near, |v| v.states.contains_key(&ia));
+        wait_for(&far, |v| v.states.len() == 3);
+
+        // No station on the air: nothing is heard, whatever a car says.
+        let tuned = VehicleRadio { flags: RADIO_ENABLED, station_hash: SERVER_STATION_HASH, ..Default::default() };
+        a.send_radio(EntityRef::Player(0), 1, tuned);
+        wait_for(&near, |v| v.player_radios.contains_key(&ia));
+        assert!(!h.station_heard());
+        assert_eq!(h.send_station_audio(1, &[0x78, 1, 2]), 0);
+
+        h.set_station(Some("Test FM".into()));
+        assert!(told(&near, serde_json::json!("Test FM")));
+        assert!(told(&far, serde_json::json!("Test FM")), "everyone who takes it is told, near a car or not");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!bot.events().iter().any(|e| matches!(e, Event::Script { name, .. } if name == crate::station::STATION_EVENT)));
+
+        // The driver and the one near hear it; the far one and the bot don't.
+        // (A player's own car plays only while their state says they drive it.)
+        a.send_state(PlayerState { seq: 2, pos: [0.0; 3], vehicle: 0xABC, seat: -1, flags: flags::IN_VEHICLE | flags::DRIVER, ..PlayerState::default() });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(h.station_heard());
+        let mut sent = 0;
+        for seq in 0..5 {
+            sent = h.send_station_audio(seq, &[0x78, seq as u8, 9]);
+        }
+        assert_eq!(sent, 2);
+        let heard = |c: &Client| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got = Vec::new();
+            while got.len() < 5 && Instant::now() < deadline {
+                got.extend(c.take_station_audio().into_iter().map(|(seq, opus, _)| (seq, opus.to_vec())));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            got
+        };
+        let got = heard(&near);
+        assert_eq!(got.len(), 5, "datagrams on loopback");
+        assert!(got.contains(&(4, vec![0x78, 4, 9])));
+        assert_eq!(heard(&a).len(), 5);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(far.take_station_audio().is_empty());
+        assert!(bot.take_station_audio().is_empty());
+
+        // Another station on the car: no one hears the server's any more
+        // (once the audience is worked out again).
+        a.send_radio(EntityRef::Player(0), 2, VehicleRadio { station_hash: 0x1111_2222, ..tuned });
+        wait_for(&near, |v| v.player_radios.get(&ia).is_some_and(|r| r.0 == 2));
+        std::thread::sleep(crate::station::AUDIENCE_EVERY + Duration::from_millis(50));
+        assert!(!h.station_heard());
+
+        // Off the air: games are told so.
+        h.set_station(None);
+        assert!(told(&near, serde_json::Value::Null));
+        drop((a, near, far, bot, server));
     }
 
     #[test]
@@ -5861,8 +5950,8 @@ mod tests {
         let (log_tx, log_rx) = std::sync::mpsc::channel();
         let admin_id = Identity::generate().unwrap();
         let admins = std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([admin_id.public_hex()])));
-        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, anticheat: true, ..Default::default() };
-        assert!(!server::ServerOptions::default().anticheat, "anticheat must be opt-in by default");
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, anticheat: server::AnticheatMode::Kick, ..Default::default() };
+        assert_eq!(server::ServerOptions::default().anticheat, server::AnticheatMode::Off, "anticheat must be opt-in by default");
         let server = rt.block_on(server::start_with_admins(options, None, admins, move |line| { let _ = log_tx.send(line); })).unwrap();
         server.handle().start_resource(Bundle::new("chat", vec![], Default::default()));
         let addr = server.addr.to_string();
@@ -5959,11 +6048,63 @@ mod tests {
             "other players must see the chat announcement"
         );
         let logs: Vec<String> = log_rx.try_iter().collect();
-        assert!(logs.iter().any(|l| l.contains("kicked by anticheat")), "server log must record anticheat kick: {logs:?}");
+        let kick_line = logs.iter().find(|l| l.starts_with("ev=anticheat action=kick "));
+        assert!(
+            kick_line.is_some_and(|l| l.contains(&format!("player={ic} "))
+                && l.contains("kind=invincible ")
+                && l.contains("hp_lost=0 ")
+                && l.contains("armour_lost=0 ")
+                && l.contains("ping_ms=")
+                && l.contains("state_gap_ms=")
+                && !l.contains("cheater")
+                && !l.contains("127.0.0.1")),
+            "server log must record structured ev=anticheat kick line without name or IP: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|l| l.starts_with("ev=anticheat action=near_miss ") && l.contains(&format!("player={ic} "))),
+            "server log must record near-miss telemetry before full kick: {logs:?}"
+        );
 
-        // Turning anticheat off lets a player stay connected even if HP never moves.
-        server.set_anticheat(false);
-        assert!(!server.anticheat());
+        // Log-only mode: records `action=would_kick` once per trigger, never kicks, never announces.
+        server.set_anticheat(server::AnticheatMode::Log);
+        assert_eq!(server.anticheat(), server::AnticheatMode::Log);
+        let god_log = Client::connect(&addr, "godlog", Identity::generate().unwrap()).unwrap();
+        let ig_log = wait_for(&god_log, |v| v.players.len() >= 2).id.unwrap();
+        for _ in 0..5 {
+            god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ig_log, ImpactKind::Bullet, 70, 0x1234, [2.0, 0.0, 0.0]));
+            for _ in 0..9 {
+                god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        for _ in 0..16 {
+            god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(god_log.view().status.starts_with("connected"), "log-only mode must not kick: {}", god_log.view().status);
+        let log_mode_lines: Vec<String> = log_rx.try_iter().collect();
+        let would_kicks: Vec<_> = log_mode_lines
+            .iter()
+            .filter(|l| l.starts_with("ev=anticheat action=would_kick ") && l.contains(&format!("player={ig_log} ")))
+            .collect();
+        assert_eq!(would_kicks.len(), 1, "log-only mode must emit exactly one would_kick line per trigger: {log_mode_lines:?}");
+        assert!(!would_kicks[0].contains("godlog") && !would_kicks[0].contains("127.0.0.1"));
+        assert_eq!(
+            event(&legit, |e| matches!(e, Event::Script { name, .. } if name == "chat:add")),
+            None,
+            "log-only mode must not broadcast chat announcements"
+        );
+
+        // Turning anticheat off lets a player stay connected with no anticheat events logged.
+        server.set_anticheat(server::AnticheatMode::Off);
+        assert_eq!(server.anticheat(), server::AnticheatMode::Off);
         let god2 = Client::connect(&addr, "god2", Identity::generate().unwrap()).unwrap();
         let ig2 = wait_for(&god2, |v| v.players.len() >= 2).id.unwrap();
         for _ in 0..5 {
@@ -5985,7 +6126,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(god2.view().status.starts_with("connected"), "disabled anticheat must not kick: {}", god2.view().status);
+        let off_lines: Vec<String> = log_rx.try_iter().filter(|l| l.starts_with("ev=anticheat")).collect();
+        assert!(off_lines.is_empty(), "off mode must emit no anticheat events: {off_lines:?}");
 
-        drop((attacker, cheater, legit, armoured, protected, admin, god2, server));
+        drop((attacker, cheater, legit, armoured, protected, admin, god_log, god2, server));
     }
 }

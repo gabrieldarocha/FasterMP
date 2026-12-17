@@ -34,7 +34,7 @@ not access to the server window. Use Ctrl+C to shut down; `stop` is for a resour
 | `players` | none | Count, IDs, names and shortened public keys. |
 | `admin` | none or `list`; `add <player or fluxer:id>`; `remove <player, full public key or fluxer:id>` | Show admin count, file and online admins; grant to an online player or a Fluxer account; or revoke, including offline by key or account. |
 | `admins` | same as `admin` | Alias for all three operations. |
-| `anticheat` | none, `on`, or `off` | Show whether server-side god mode anticheat is enabled (off by default), or toggle it until restart. Admins and resource-exempt players bypass anticheat. |
+| `anticheat` | none, `off`, `log`, `on`, or `kick` | Show the current server-side god mode anticheat mode (`off` by default), or change it until restart. `log` emits `ev=anticheat` trigger (`would_kick`) and near-miss lines by player ID without kicking; `kick`/`on` kicks offenders. Admins and resource-exempt players bypass anticheat. |
 
 ### Machine-readable status
 
@@ -231,6 +231,32 @@ Admins can do the same from inside the game with `/time 21:30`,
 `/weather cycle`. The [world](../../apps/sixm-server/resources/world/server.luau)
 resource adds them. It comes with every new server; on an older one, copy its
 folder from a fresh `init`. The change is for everyone on the server.
+
+## Radio station
+
+The `radio` resource gives the server its own 24/7 radio station, heard in
+players' cars. It is **off** until you turn it on:
+
+1. Put your station in `resources/radio/config.luau`: a name, the address of
+   an MP3 stream (`http://` or `https://`; the stream itself, not a `.m3u` or
+   `.pls` playlist), and a volume from 0 to 1. AAC streams don't play yet.
+2. Type `start radio` in the server window, or set `autostart = true` in its
+   `resource.toml` to have it start with the server.
+3. `station` (also `/station` for admins in the game) shows how it is doing.
+
+Players tune the car they drive from F3 (Radio) or with `/radio`; passengers
+and everyone near the car hear it too. Your server fetches the stream (only
+while someone is near a tuned car, and stops 15 seconds after the last one has
+gone), encodes it once and sends it to those players: their games never
+connect to the station. Addresses on this machine or a private network are
+refused, also after a redirect, and the server reads at most 64 KiB/s of it.
+
+Upload: about 60 kbit/s (7.5 KB/s) for each player hearing it, the same as one
+person talking on voice. Ten listeners are about 0.6 Mbit/s.
+
+**You need the rights to stream what the station plays**: your server sends it
+on to your players, as any internet radio does. Use a station that allows
+that, or your own.
 
 ## Fix and flip cars
 

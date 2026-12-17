@@ -56,6 +56,8 @@ scripts; running client scripts get the next chance, then the server.
 | `/tpwp` | none | Older games: travel to your marker. New games: use `/tp`. |
 | `/meet` | `[#id, go or off]` | Invite everyone in free roam, or one player, to your marker; accept or decline. |
 | `/blips` | `[on/off/status]` | Toggle, set or check local player radar markers. |
+| `/radio` | `[on/off]` | With the `radio` resource, on a server with its own radio station: tunes the car you drive to it, or off it (alone it switches). Also in F3 under Radio while you sit in a car. Everyone in the car and around it hears it, fading out over about 25 m; picking a station on the game's radio wheel tunes it away. `serverradio off` keeps it silent for you. |
+| `/station` | none | **Admin:** how the server's radio station is doing: playing, idle (nobody listening), waiting (and why), and how many hear it. |
 | `/race` | `[join, leave, list or status]`; admins also `new, edit, cp, undo, car, time, weather, save, delete, start, end` | Join a car race, or define one. See [races](#races). |
 | `/weapon` | `[kind or name]` | List kinds, list a kind (`/weapon tools`) or choose by name or unique fragment (`/weapon fishing-rod`). All of them are in F3 under Weapons. Admins by default. Alive, on foot, in free roam. Wait three seconds between requests. |
 | `/car` | `[model]` | Request a shared car. Default `tulip` or use a nonzero hex model hash (up to 16 digits). One per player; wait three seconds between requests (admins don't wait). |
@@ -76,7 +78,6 @@ scripts; running client scripts get the next chance, then the server.
 | `/voice` | none | Open voice settings. |
 | `/voicerange` | `whisper`, `normal` or `shout` | Change speaking range. |
 | `/voicemap` | `[on/off/status]` | Show or hide the voice range map: who is around you, inside your range, and talking. Also F11. Needs the browser UI. |
-| `/voicelist` | `[on/off/status]` | Turn the talking list off or on for this session (on by default): who you hear talking, top right, newest on top, up to six with the rest waiting their turn. Needs the browser UI. |
 | `/bug` | `description` | Save a report on the server (first 300 bytes, one per 20 seconds; admins don't wait); see [privacy](privacy.md). |
 | `/bugs` | none | **Admin:** print up to ten latest reports in the server console, not in chat. |
 
@@ -125,6 +126,7 @@ apply, including permissions on commands sent through `execute`.
 | `ui` | `size [percent]` | Check or change the egui scale (50–250%). |
 | `nameplates` | `[perf]` | Say whether other players' names are shown and how far. `perf` says what they cost over the last 5 seconds: milliseconds a frame, and calls into the game. |
 | `voice` | `[status/on/off/diag]`, `hotmic [on/off]`, or `mute id`, `unmute id` | Needs voice resource. Check devices, enable/disable, run a 30-second server diagnostic or mute/unmute a player locally. `hotmic` lets you talk without holding a key (without `on` or `off` it switches over): off by default and saved. Nearby players hear you when you speak, also while a menu is open; it pauses while the game isn't in front. The HOT MIC mark on screen changes to SENDING while your voice goes out. |
+| `serverradio` | `[on/off/status]` | Whether servers' own radio stations play for you (on by default). `off` is kept (as `server-radio-off.txt` in the mod's data folder) and stops the sound at once; your game then doesn't ask servers for it from the next join, and `/radio` can't tune. `SIXM_SERVER_RADIO=0` in the environment keeps it off too. |
 | `console` | `[open/close]` | Show status and recent lines, open or close F9. |
 | `execute` | `command arguments…` | Run a slash command, e.g. `execute players`. |
 | `update` | `[check/now]` | Show build and status, check for updates or explicitly request installation. |
