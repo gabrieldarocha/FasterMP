@@ -27,7 +27,6 @@ pub const FILES: &[(&str, &[u8], &str)] = &[
         include_bytes!("night.css"),
         "text/css; charset=utf-8",
     ),
-    ("coast.svg", include_bytes!("coast.svg"), "image/svg+xml"),
     ("rebinds.js", include_bytes!("rebinds.js"), "application/javascript; charset=utf-8"),
     ("rebinds.css", include_bytes!("rebinds.css"), "text/css; charset=utf-8"),
 ];

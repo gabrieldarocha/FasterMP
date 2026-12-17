@@ -107,15 +107,16 @@ fn decode_saved(v: &serde_json::Value) -> Option<Preferences> {
     decode(&v)
 }
 
+/// The voice settings for the Settings page. They are kept on this PC and
+/// read at start, so they can be changed off a server or on one without
+/// voice too (`running` says whether this server runs it).
 pub fn settings_model() -> serde_json::Value {
-    if !crate::resources::voice_running() { return serde_json::Value::Null; }
     let levels = |r: std::ops::RangeInclusive<u16>| [*r.start(), *r.end()];
-    serde_json::json!({"current":encode(preferences()),"defaults":encode(Preferences::default()),
+    serde_json::json!({"current":encode(preferences()),"defaults":encode(Preferences::default()),"running":crate::resources::voice_running(),
         "levels":{"mic":levels(MIC_LEVELS),"output":levels(OUTPUT_LEVELS)}})
 }
 
 pub fn save_settings(m: &Mod, body: &serde_json::Value) -> Result<(), String> {
-    if !crate::resources::voice_running() { return Err("This server isn't running the voice resource.".into()); }
     if body["previousHot"].as_bool() != Some(HOT.load(Ordering::Acquire)) {
         return Err("Voice settings changed. Reopen settings.".into());
     }

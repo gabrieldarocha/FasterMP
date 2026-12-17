@@ -51,19 +51,13 @@
 | C22A05A7045F73AF | CREATE_PICKUP | Entity CREATE_PICKUP(int p0, Entity p1, int p2, int p3, int p4, Any p5, int p6, float p7, Entity p8, int p9) | db | title+0x4c12ca0 |
 | 406466F555530CC3 | _DAMAGE_OBJECT_FRAGMENT_BY_INDEX | void _DAMAGE_OBJECT_FRAGMENT_BY_INDEX(Object p0, int p1) | db | title+0x4c12d80 |
 | 78DD3D9C6CE6EBD9 | DELETE_OBJECT | void DELETE_OBJECT(Any p0) | db | title+0x4c12de0 |
-| 90BBF18029130F9D |  | slots `q q i i` -> `-` |  | title+0x4c12e30 |
 | 0BE8DEC0405B71D0 | DOES_OBJECT_OF_TYPE_EXIST_AT_COORDS | bool DOES_OBJECT_OF_TYPE_EXIST_AT_COORDS(Object p0, float p1, Any p2, bool p3) | db | title+0x4c12eb0 |
 | 52BF8B2E503E358A | DOES_PICKUP_EXIST | bool DOES_PICKUP_EXIST(Object p0) | db | title+0x4c12f20 |
 | 0825515C26104924 | DOES_PICKUP_OBJECT_EXIST | bool DOES_PICKUP_OBJECT_EXIST(Object p0) | db | title+0x4c12f80 |
 | 942DD628601D9452 |  | slots `-` -> `-` |  | title+0x4c12fe0 |
 | C3144654613674A9 |  | slots `i` -> `-` |  | title+0x4c13020 |
-| 63F2CFDEDA1DC8D3 |  | slots `v` -> `-` |  | title+0x4c13070 |
 | 7ACB8F8EAA69A1D7 |  | slots `-` -> `-` | stub | title+0x4c130d0 |
 | 3C83482294263CEA |  | slots `v i` -> `-` |  | title+0x4c13110 |
-| 19A0C5033BDC7EBE |  | slots `v` -> `q` |  | title+0x4c13170 |
-| 94DEE5E8B9DAF941 |  | slots `v` -> `q` |  | title+0x4c131d0 |
-| 82ED7FBC8826B3C3 |  | slots `v` -> `q` |  | title+0x4c13230 |
-| ED5232186B69FB6C |  | slots `v` -> `q` |  | title+0x4c13290 |
 | B6C9BC961EBC05DD | GET_CLOSEST_OBJECT_OF_TYPE | Object GET_CLOSEST_OBJECT_OF_TYPE(Vector3 p0, float p1, Any p2, Any p3, bool p4, Any p5) | db | title+0x4c132f0 |
 | 0067EE82A39D21CF |  | slots `-` -> `q` |  | title+0x4c13370 |
 | 6EEF8131DFB05192 |  | slots `v` -> `q` |  | title+0x4c133c0 |
@@ -71,8 +65,6 @@
 | 454346F206AFD13A |  | slots `v` -> `f` |  | title+0x4c13480 |
 | 2721C52BC1154ECB |  | slots `q` -> `q` |  | title+0x4c134f0 |
 | F4E94F908573B33D |  | slots `-` -> `q` | stub | title+0x4c13550 |
-| 7ADC4412C0653115 |  | slots `-` -> `q` |  | title+0x4c135a0 |
-| A0567FFC02A30D36 |  | slots `q q` -> `q` |  | title+0x4c135f0 |
 | AA9383B0DA81FB6C |  | slots `q` -> `q` |  | title+0x4c13670 |
 | 6472FA69490402F8 | GET_OBJECT_FRAGMENT_DAMAGE_HEALTH | float GET_OBJECT_FRAGMENT_DAMAGE_HEALTH(Object p0, bool p1, bool p2) | db | title+0x4c13860 |
 | 24F3F576C9731D15 |  | slots `q` -> `q` |  | title+0x4c138e0 |
@@ -81,7 +73,6 @@
 | FD99EB6F2171EFEA |  | slots `v v v` -> `v` |  | title+0x4c13a30 |
 | 8E1A2837A38068D9 |  | slots `i b` -> `q` |  | title+0x4c13ac0 |
 | 9CF4DA51AF6643AA | GET_PICKUP_OBJECT | Object GET_PICKUP_OBJECT(Object p0) | db | title+0x4c13b20 |
-| EE08AEB317290C94 |  | slots `q q` -> `q` |  | title+0x4c13b90 |
 | 92024E199580110E |  | slots `-` -> `q` |  | title+0x4c13c10 |
 | 30B2B1F2CA2DFA11 |  | slots `i q` -> `q` |  | title+0x4c13c60 |
 | 4CE7928F8528FBC5 |  | slots `v` -> `q` |  | title+0x4c13cc0 |
@@ -151,7 +142,6 @@
 | E5A04550431A6AC8 | SET_CUTSCENES_WEAPON_FLASHLIGHT_ON_THIS_FRAME | void SET_CUTSCENES_WEAPON_FLASHLIGHT_ON_THIS_FRAME(Object p0, bool p1) | db | title+0x4c16da0 |
 | 0A928622DD3031B6 |  | slots `-` -> `-` | stub | title+0x4c16e00 |
 | 6C70E4773327B89A |  | slots `-` -> `-` | stub | title+0x4c16e40 |
-| C0E4642E65478112 |  | slots `q q i` -> `-` |  | title+0x4c16e80 |
 | 34C22E2DB27629F8 | SET_OBJECT_ALLOW_LOW_LOD_BUOYANCY | void SET_OBJECT_ALLOW_LOW_LOD_BUOYANCY(Object p0, bool p1) | db | title+0x4c16f40 |
 | 86136ED3E98E15B0 |  | slots `v i` -> `-` |  | title+0x4c16fa0 |
 | F96D5A8E41EFEA9D |  | slots `v i i i` -> `-` |  | title+0x4c17000 |
@@ -178,7 +168,6 @@
 | 72B6A7519D066200 |  | slots `v i` -> `-` |  | title+0x4c17870 |
 | 9EA506425251CEF5 |  | slots `v i` -> `-` |  | title+0x4c178d0 |
 | 0DE5F3C56D17809F | SET_PICKUP_NOT_LOOTABLE | void SET_PICKUP_NOT_LOOTABLE(Object p0, bool p1) | db | title+0x4c17930 |
-| FB2F78A04FC0C8EE |  | slots `q q i` -> `-` |  | title+0x4c17990 |
 | 5E4DAB1B523144E7 |  | slots `v f` -> `-` |  | title+0x4c17a10 |
 | AAEF5A2D1490E564 | SET_OBJECT_TAKES_DAMAGE_FROM_COLLIDING_WITH_BUILDINGS | void SET_OBJECT_TAKES_DAMAGE_FROM_COLLIDING_WITH_BUILDINGS(Object p0, bool p1) | db | title+0x4c17a70 |
 | A8A34E5AC8A36D95 |  | slots `-` -> `-` | stub | title+0x4c17ad0 |

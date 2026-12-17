@@ -199,6 +199,19 @@ window.XMLHttpRequest = class XMLHttpRequest extends RawXHR {
   // Controller actions arrive only from the focused SixM pane. This helper
   // never requests focus or sends a network callback on its own.
   const directions={up:[0,-1],down:[0,1],left:[-1,0],right:[1,0]};
+  // The pad's keyboard and option list, in FasterMP's look (the F8 browser's night.css):
+  // near-black panels, one lime accent. A page may set its own with these --sixm-pad-* variables.
+  const look=()=>{
+    const css=getComputedStyle(document.documentElement),v=(name,usual)=>css.getPropertyValue('--sixm-pad-'+name).trim()||usual;
+    return {shade:v('shade','#090b0ed9'),panel:v('panel','#111418'),item:v('item','#161a1f'),line:v('line','#292d32'),
+      ink:v('ink','#f6f7f3'),dim:v('dim','#abb0ba'),accent:v('accent','#c0fa54'),on:v('on-accent','#0b1006'),
+      chosen:v('chosen','#c0fa541f'),field:v('field','#090b0e')};
+  };
+  const sheetStyle=(t,width)=>({width,background:t.panel,border:'1px solid '+t.line,borderRadius:'14px',
+    boxShadow:'0 24px 64px #000c'});
+  // One item: the chosen one lime-edged on a lime tint, like the browser's selected server.
+  const itemStyle=(el,t,chosen)=>Object.assign(el.style,{background:chosen?t.chosen:t.item,color:t.ink,
+    border:'1px solid '+(chosen?t.accent:t.line),boxShadow:chosen?'inset 3px 0 0 '+t.accent:'none',outline:'none'});
   const clamp=(n,max)=>Math.max(0,Math.min(n,max));
   let keymap=[];
   window.addEventListener('message',({data})=>{
@@ -271,17 +284,20 @@ window.XMLHttpRequest = class XMLHttpRequest extends RawXHR {
   function openKeyboard(target,{done,nameOnly=false}={}){
     if(!field(target)||!visible(target)||target.readOnly)return false;
     if(keyboard)dismiss(false,false);
-    const overlay=document.createElement('div'),style=overlay.style;
+    const overlay=document.createElement('div'),style=overlay.style,t=look();
     Object.assign(style,{position:'fixed',inset:'0',zIndex:'2147483647',display:'grid',placeItems:'center',
-      background:'#100b16cf',color:'#fff1e8',font:'15px system-ui'});
+      background:t.shade,color:t.ink,fontSize:'15px'});
     overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label','Controller keyboard');
     const board=document.createElement('section');
-    Object.assign(board.style,{width:'min(590px,90vw)',background:'#231727',padding:'16px',border:'1px solid #ef9b8e',borderRadius:'10px',boxShadow:'0 12px 44px #000a'});
+    Object.assign(board.style,{...sheetStyle(t,'min(590px,90vw)'),padding:'16px'});
     const title=document.createElement('strong');title.textContent='Controller keyboard';
     const preview=document.createElement('p');Object.assign(preview.style,{minHeight:'1.6em',whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:'3.4em',overflow:'auto'});
     preview.setAttribute('aria-live','polite');
     const grid=document.createElement('div');Object.assign(grid.style,{display:'grid',gridTemplateColumns:'repeat(10,minmax(0,1fr))',gap:'5px'});
     const hint=document.createElement('small');hint.textContent='D-pad / stick: move   A: select   X: delete   Y: shift   B: cancel';
+    Object.assign(title.style,{display:'block',fontSize:'16px'});
+    Object.assign(preview.style,{background:t.field,border:'1px solid '+t.line,borderRadius:'8px',padding:'8px 12px'});
+    Object.assign(hint.style,{display:'block',marginTop:'12px',color:t.dim,fontSize:'13px'});
     board.append(title,preview,grid,hint);overlay.append(board);document.body.append(overlay);
     const k={field:target,overlay,done,draft:target.value,shift:!!nameOnly,row:0,col:0,rows:[]};keyboard=k;
     const points=Number(target.dataset.codepoints);
@@ -300,8 +316,8 @@ window.XMLHttpRequest = class XMLHttpRequest extends RawXHR {
       k.rows.forEach((row,r)=>row.forEach((key,c)=>{
         const b=document.createElement('button');b.type='button';b.textContent=key;
         Object.assign(b.style,{gridColumn:r===k.rows.length-1?'span 2':String(c+1),gridRow:String(r+1),minHeight:'34px',
-          padding:'3px',minWidth:'0',background:r===k.row&&c===k.col?'#ffb699':'#49334d',
-          color:r===k.row&&c===k.col?'#241526':'#fff1e8',border:'1px solid #986e8d',borderRadius:'5px',font:'inherit'});
+          padding:'3px',minWidth:'0',borderRadius:'8px',font:'inherit',cursor:'pointer'});
+        itemStyle(b,t,r===k.row&&c===k.col);
         b.onclick=()=>{k.row=r;k.col=c;choose(key);};grid.append(b);
       }));
       grid.children[k.rows.slice(0,k.row).reduce((n,r)=>n+r.length,0)+k.col]?.focus({preventScroll:true});
@@ -352,17 +368,18 @@ window.XMLHttpRequest = class XMLHttpRequest extends RawXHR {
     const choices=[...field.options].map((o,i)=>({o,i}))
       .filter(({o})=>!o.disabled&&!o.parentElement?.disabled).map(({i})=>i);
     if(!choices.length)return;
-    const overlay=document.createElement('div'),sheet=document.createElement('section');
+    const overlay=document.createElement('div'),sheet=document.createElement('section'),t=look();
     overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');
     overlay.setAttribute('aria-label',field.getAttribute('aria-label')||'Choose an option');
     Object.assign(overlay.style,{position:'fixed',inset:'0',zIndex:'2147483647',display:'grid',
-      placeItems:'center',background:'#100b16cf',font:'15px system-ui',color:'#fff1e8'});
-    Object.assign(sheet.style,{width:'min(420px,90vw)',background:'#231727',padding:'14px',
-      border:'1px solid #ef9b8e',borderRadius:'10px',boxShadow:'0 12px 44px #000a'});
+      placeItems:'center',background:t.shade,fontSize:'15px',color:t.ink});
+    Object.assign(sheet.style,{...sheetStyle(t,'min(420px,90vw)'),padding:'18px'});
     const title=document.createElement('strong');title.textContent=overlay.getAttribute('aria-label');
     const list=document.createElement('div');
     Object.assign(list.style,{display:'grid',gap:'3px',maxHeight:'min(54vh,380px)',overflowY:'auto',margin:'10px 0'});
     const help=document.createElement('small');help.textContent='Click one, or D-pad / stick: move   A: confirm   B: cancel';
+    Object.assign(title.style,{display:'block',fontSize:'16px',letterSpacing:'.01em'});
+    Object.assign(help.style,{display:'block',color:t.dim,fontSize:'13px'});
     sheet.append(title,list,help);overlay.append(sheet);document.body.append(overlay);
     const p={field,overlay,choices,index:Math.max(0,choices.indexOf(field.selectedIndex)),handle:null};
     picker=p;
@@ -370,14 +387,14 @@ window.XMLHttpRequest = class XMLHttpRequest extends RawXHR {
       p.index=clamp(n,choices.length-1);
       for(let i=0;i<list.children.length;i++){
         const el=list.children[i], current=i===p.index;
-        el.style.background=current?'#ffb699':'#49334d';el.style.color=current?'#241526':'#fff1e8';
+        itemStyle(el,t,current);
       }
       focus(list.children[p.index]);
     }
     for(const [i,j] of choices.entries()){
       const b=document.createElement('button');b.type='button';b.textContent=field.options[j].label;
-      Object.assign(b.style,{border:'1px solid #986e8d',borderRadius:'5px',textAlign:'left',minHeight:'32px',padding:'5px 9px'});
-      b.onclick=()=>{p.index=i;closePicker(true);};list.append(b);
+      Object.assign(b.style,{borderRadius:'8px',textAlign:'left',minHeight:'36px',padding:'6px 12px',font:'inherit',cursor:'pointer'});
+      b.onclick=()=>{p.index=i;closePicker(true);};b.onmouseenter=()=>setIndex(i);list.append(b);
     }
     p.handle=action=>{
       if(action==='back'){closePicker();return;}

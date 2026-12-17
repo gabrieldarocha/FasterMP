@@ -566,7 +566,7 @@ fn wanted_set_target(
     (max > 0).then(|| level.min(max))
 }
 
-/// `wanted.get()`: the local player's current wanted level (`0..=5`).
+/// `wanted.get()`: the local player's current wanted level (`0..=6`).
 pub fn wanted_get(m: &Mod) -> u8 {
     game::player_ped(m)
         .and_then(|ped| world::wanted_level(m, ped))
@@ -2025,28 +2025,29 @@ mod wanted_tests {
 
     #[test]
     fn effective_max_combines_world_cap_and_race_lock() {
-        assert_eq!(WantedTracker::effective_max(false, 5, None, false), 0);
-        assert_eq!(WantedTracker::effective_max(true, 5, None, true), 0);
-        assert_eq!(WantedTracker::effective_max(true, 5, None, false), 5);
+        assert_eq!(WantedTracker::effective_max(false, 6, None, false), 0);
+        assert_eq!(WantedTracker::effective_max(true, 6, None, true), 0);
+        assert_eq!(WantedTracker::effective_max(true, 6, None, false), 6);
         assert_eq!(
             WantedTracker::effective_max(true, 9, None, false),
             larp_net::MAX_WANTED_LEVEL
         );
         assert_eq!(WantedTracker::effective_max(true, 4, Some(2), false), 2);
-        assert_eq!(WantedTracker::effective_max(true, 2, Some(5), false), 2);
-        assert_eq!(WantedTracker::effective_max(true, 5, Some(0), false), 0);
+        assert_eq!(WantedTracker::effective_max(true, 2, Some(6), false), 2);
+        assert_eq!(WantedTracker::effective_max(true, 6, Some(0), false), 0);
     }
 
     #[test]
     fn wanted_set_target_enforces_free_roam_race_and_caps() {
-        assert_eq!(wanted_set_target(3, false, false, true, 5, None), None);
-        assert_eq!(wanted_set_target(3, true, true, true, 5, None), None);
-        assert_eq!(wanted_set_target(3, true, false, false, 5, None), None);
+        assert_eq!(wanted_set_target(3, false, false, true, 6, None), None);
+        assert_eq!(wanted_set_target(3, true, true, true, 6, None), None);
+        assert_eq!(wanted_set_target(3, true, false, false, 6, None), None);
         assert_eq!(wanted_set_target(3, true, false, true, 0, None), None);
-        assert_eq!(wanted_set_target(3, true, false, true, 5, Some(0)), None);
-        assert_eq!(wanted_set_target(0, true, false, true, 5, Some(0)), Some(0));
-        assert_eq!(wanted_set_target(5, true, false, true, 3, None), Some(3));
-        assert_eq!(wanted_set_target(5, true, false, true, 5, Some(2)), Some(2));
+        assert_eq!(wanted_set_target(3, true, false, true, 6, Some(0)), None);
+        assert_eq!(wanted_set_target(0, true, false, true, 6, Some(0)), Some(0));
+        assert_eq!(wanted_set_target(6, true, false, true, 6, None), Some(6));
+        assert_eq!(wanted_set_target(6, true, false, true, 3, None), Some(3));
+        assert_eq!(wanted_set_target(6, true, false, true, 6, Some(2)), Some(2));
     }
 
     #[test]

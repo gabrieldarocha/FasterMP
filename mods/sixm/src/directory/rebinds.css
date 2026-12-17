@@ -1,45 +1,90 @@
-/* A full-height console sheet within the SixM browser, not a second window. */
-.shell[data-menu-route=rebinds]>.mast,.shell[data-menu-route=rebinds]>.bar{display:none}
-.shell[data-menu-route=rebinds]{padding:clamp(8px,3vh,34px) max(10px,5vw);background:#11101bc9}
-.binds{align-self:center;width:min(900px,100%);min-height:0;flex:1;display:flex;flex-direction:column;overflow:hidden;border:1px solid #d8aebb55;border-radius:13px;background:#171522;box-shadow:0 24px 66px #0d091299}
-.bindHero{position:relative;isolation:isolate;overflow:hidden;display:flex;flex:none;background:linear-gradient(108deg,#ffd2aa,#f6a3a9 63%,#d693b6);color:#291a2b;padding:clamp(12px,3vh,27px) clamp(13px,3vw,30px)}
-.bindHero h1{font:850 clamp(32px,7vh,70px)/.95 var(--display);letter-spacing:-.035em;margin:.13em 0}
-.bindHero p{margin:5px 0 0;font-weight:580}
-.bindBrand{font-weight:730;font-size:.84rem}
-.bindMotif{position:absolute;right:0;inset-block:0;width:45%;z-index:-1;background:linear-gradient(137deg,#ffffff20 14%,transparent 14% 33%,#38214516 33% 48%,transparent 48% 66%,#ffffff2d 66% 68%,transparent 68%)}
-.bindHead,.bindRow{display:grid;grid-template-columns:minmax(100px,1.3fr) minmax(76px,1fr) minmax(87px,1.25fr) minmax(76px,1fr);gap:clamp(5px,1.5vw,21px);align-items:center}
-.bindHead{flex:none;padding:9px 20px;color:#f5bdab;background:#ffffff0a;font-weight:650;font-size:.82rem;border-bottom:1px solid #ffffff20}
-.bindRows{overflow:auto;min-height:0;flex:1;padding:0 20px;scrollbar-width:thin;scroll-padding:12px}
-.bindRows h2{margin:12px 0 4px;color:#f2bbad;font-size:.80rem;font-weight:700}
-.bindRow{min-height:42px;border-bottom:1px solid #ffffff12}
-.bindRow label{font-weight:600;font-size:clamp(.75rem,1.56vw,.94rem)}
-.bindRow select{display:block;width:100%;min-width:0;padding:5px 8px;background:#242031;border:1px solid #cdaad34d;border-radius:6px;font-size:.85rem}
-.bindKey{display:flex;gap:4px;min-width:0}
-.bindKey .bindPick{flex:1;min-width:0;padding:5px 8px;text-align:left;background:#242031;border:1px solid #cdaad34d;border-radius:6px;font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bindKey .bindPick:hover{border-color:#ffb699}
-.bindKey .listening{background:#ffb699;border-color:#ffb699;color:#241526;font-weight:700}
-.bindClear{flex:none;width:26px;padding:0;background:none;border:1px solid transparent;border-radius:6px;color:#c9b7c9}
-.bindClear:hover{border-color:#cdaad34d;color:#fff}
-.bindRow:focus-within{background:#8cebd711}
-.bindStatus{padding:9px 20px 3px;color:#ffccbd;font-size:.88rem;min-height:32px;flex:none}
-.bindFoot,.bindFoot span{display:flex;justify-content:space-between;gap:8px;align-items:center}
-.bindFoot{padding:6px 20px;flex:none}.bindFoot .primary{min-height:34px}
-.bindRecovery{color:#c9b7c9;font-size:.74rem;margin:1px 20px 10px;flex:none}
-@media(max-width:620px){.bindHead,.bindRows,.bindFoot,.bindStatus{padding-inline:10px}.bindRow select{padding-inline:2px;font-size:.76rem}}
-@media(max-height:475px){.bindHero p,.bindRecovery{display:none}.bindRows h2{margin-top:5px}.bindRow{min-height:34px}}
-/* Voice and controls share the same overlay and controller focus order. */
-.settingsNav{display:flex;gap:8px;padding:8px 20px;border-bottom:1px solid #ffffff1e;flex:none}
-.settingsNav button{border-radius:7px;padding:6px 14px;border:1px solid transparent}
-.settingsNav [aria-pressed=true]{background:#34413e;border-color:#9ae6ca;color:#dbffef}
+/* Settings: a tab of the browser. Its header stays, with Settings marked; its own status line takes the bar's place. */
+.shell[data-menu-route=rebinds]>.bar{display:none}
+.shell[data-menu-route=rebinds] .sections button[data-tab]{color:var(--dim)}
+.shell[data-menu-route=rebinds] .sections button[data-tab]:after{display:none}
+.shell[data-menu-route=rebinds] #settingsOpen{color:var(--ink)}
+.shell[data-menu-route=rebinds] #settingsOpen:after{content:"";position:absolute;inset:auto 0 -1px;height:2px;background:var(--lime)}
+.binds{flex:1;min-height:0;display:flex;flex-direction:column}
+.bindBody{flex:1;min-height:0;display:flex;flex-direction:column;padding-top:clamp(14px,2.6vh,28px)}
+#settingsClose kbd,.voiceSetting kbd,.voiceLead kbd{font:600 .78rem/1 var(--text);padding:3px 6px;border:1px solid var(--line2);border-radius:5px;color:var(--soft)}
+
+/* Heading row, as the server list's: title, note, Voice/Controls, Close */
+.bindTools{flex:none;display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap}
+.bindTools h2{margin:0;font:italic 700 clamp(24px,1.8vw,34px)/1 var(--display);letter-spacing:.02em;text-transform:uppercase;white-space:nowrap}
+.bindTools .count{color:var(--mute)}
+.settingsNav{display:flex;margin-left:clamp(8px,1.5vw,28px);padding:3px;border:1px solid var(--line);border-radius:var(--r);background:var(--panel)}
+.settingsNav button{height:34px;padding:0 16px;border:0;border-radius:5px;background:none;color:var(--dim);font:italic 700 17px/1 var(--display);letter-spacing:.05em;text-transform:uppercase}
+.settingsNav button:hover:not(:disabled){color:var(--ink)}
+.settingsNav [aria-pressed=true],.settingsNav [aria-pressed=true]:hover:not(:disabled){background:var(--lime);color:var(--on-lime)}
+.settingsNav button:disabled{opacity:.45}
 #settingsClose{margin-left:auto}
-.settingsVoice{flex:1;min-height:0;overflow:auto;padding:0 20px 12px}
-.settingsControls{display:flex;flex-direction:column;min-height:0;flex:1}
+
+/* Voice */
+.settingsVoice,.settingsControls{flex:1;min-height:0;display:flex;flex-direction:column;padding-top:clamp(14px,2.4vh,24px)}
 .settingsVoice[hidden],.settingsControls[hidden]{display:none}
-.voiceLead{color:#ddc5cf;margin:12px 0;line-height:1.4}
-.voiceSetting{display:grid;grid-template-columns:minmax(115px,1fr) minmax(95px,200px);gap:10px;align-items:center;padding:10px 0;border-block-end:1px solid #ffffff1c}
-.voiceSetting label{font-weight:750;font-size:.94rem}.voiceSetting small{display:block;color:#c9bacd;margin-top:2px}
-.voiceSetting select{width:100%;min-width:0;padding:7px 8px;color:#f7e6ed;background:#242031;border:1px solid #cdaad36e;border-radius:6px}
-.voiceSetting button{width:100%;min-width:0;padding:7px 8px;display:flex;justify-content:space-between;align-items:center;gap:8px;color:#f7e6ed;background:#242031;border:1px solid #cdaad36e;border-radius:6px}
-.voiceSetting:focus-within{background:#8cebd711}
-.voiceFoot{display:flex;gap:8px;justify-content:space-between;align-items:center;padding-top:12px}
-@media(max-width:620px){.settingsNav,.settingsVoice{padding-inline:10px}.settingsNav button{padding-inline:9px}}
+.voiceList{min-height:0;overflow:auto;border:1px solid var(--line);border-radius:var(--r2);background:var(--panel);scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+.voiceLead{margin:0;padding:14px 22px;border-bottom:1px solid var(--line);color:var(--dim);background:#c0fa5406}
+.voiceSetting{display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,460px);gap:24px;align-items:center;padding:15px 22px;border-top:1px solid var(--line)}
+.voiceLead+.voiceSetting{border-top:0}
+.voiceSetting label{font-weight:650;font-size:.98rem}
+.voiceSetting small{display:block;margin-top:2px;color:var(--mute);font-size:.84rem}
+.voiceSetting:focus-within{background:#ffffff04}
+.voiceSetting select,.bindRow select,.voiceSetting>button,.bindKey .bindPick{width:100%;min-width:0;height:40px;padding:0 12px;border:1px solid var(--line);border-radius:var(--r);background:var(--base);color:var(--ink);font-size:.9rem}
+.voiceSetting select,.bindRow select{appearance:none;padding-right:34px;background:var(--base) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23abb0ba' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 12px center/14px}
+.voiceSetting>button{display:flex;justify-content:space-between;align-items:center;gap:8px;font-weight:600}
+.voiceSetting select:hover:not(:disabled),.bindRow select:hover:not(:disabled),.voiceSetting>button:hover,.bindKey .bindPick:hover{border-color:var(--line2)}
+.voiceSetting select:disabled{opacity:.5}
+.toggle{justify-self:end;appearance:none;position:relative;width:48px;height:28px;margin:0;border-radius:14px;background:var(--line2);cursor:pointer;transition:background .15s}
+.toggle:before{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:var(--ink);transition:transform .15s}
+.toggle:checked{background:var(--lime)}.toggle:checked:before{transform:translateX(20px);background:var(--on-lime)}
+.toggle:disabled{opacity:.4;cursor:default}
+.voiceFoot,.bindFoot{flex:none;display:flex;justify-content:flex-end;align-items:center;gap:10px;padding-top:14px}
+.voiceFoot .quiet,.bindFoot .quiet{margin-right:auto}
+.voiceFoot .primary,.bindFoot .primary{height:44px;font-size:clamp(18px,1.2vw,22px)}
+
+/* General and Wheel */
+.setGroup{display:flex;align-items:center;gap:10px;margin:0;padding:18px 22px 6px;border-top:1px solid var(--line);font:700 13px/1 var(--display);letter-spacing:.14em;text-transform:uppercase;color:var(--lime)}
+.setGroup:before{content:"";width:16px;height:2px;background:currentColor}
+.voiceList>.setGroup:first-child{border-top:0}
+.setGroup+.voiceSetting{border-top:0}
+.setValue{display:flex;align-items:center;justify-content:flex-end;gap:10px;min-width:0;flex-wrap:wrap}
+.setValue>b{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.setValue .muted{color:var(--mute)}
+.primary.small{height:40px;padding:0 18px;font-size:clamp(17px,1.05vw,20px)}
+.setRange{display:flex;align-items:center;gap:14px}
+.setRange output{flex:none;min-width:4.5ch;text-align:right;font-weight:650;color:var(--soft)}
+input[type=range]{flex:1;min-width:0;height:28px;margin:0;appearance:none;background:none;cursor:pointer}
+input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:var(--line2)}
+input[type=range]::-webkit-slider-thumb{appearance:none;width:20px;height:20px;margin-top:-8px;border-radius:50%;background:var(--lime);border:3px solid var(--panel)}
+input[type=range]:disabled{opacity:.4;cursor:default}
+.segment{display:flex;padding:3px;border:1px solid var(--line);border-radius:var(--r);background:var(--base)}
+.segment button{height:32px;padding:0 14px;border:0;border-radius:5px;background:none;color:var(--dim);font-weight:650;font-size:.88rem;white-space:nowrap}
+.segment [aria-pressed=true],.segment [aria-pressed=true]:hover:not(:disabled){background:var(--lime);color:var(--on-lime)}
+.segment button:disabled{opacity:.5}
+.voiceSetting.confirm{background:#f5c45110;box-shadow:inset 3px 0 0 var(--amber)}
+.voiceSetting.confirm[hidden]{display:none}
+
+/* Controls */
+.bindTable{flex:1;min-height:0;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r2);background:var(--panel);overflow:hidden}
+.bindHead,.bindRow{display:grid;grid-template-columns:minmax(140px,1.4fr) minmax(130px,1fr) minmax(150px,1fr) minmax(130px,1fr);gap:clamp(10px,1.5vw,24px);align-items:center}
+.bindHead{flex:none;height:40px;padding:0 22px;border-bottom:1px solid var(--line);font:700 13px/1 var(--display);letter-spacing:.12em;text-transform:uppercase;color:var(--mute)}
+.bindRows{flex:1;min-height:0;overflow:auto;padding:0 22px 8px;scrollbar-width:thin;scrollbar-color:var(--line2) transparent;scroll-padding:12px}
+.bindRows h2{display:flex;align-items:center;gap:10px;margin:16px 0 6px;font:700 13px/1 var(--display);letter-spacing:.14em;text-transform:uppercase;color:var(--lime)}
+.bindRows h2:before{content:"";width:16px;height:2px;background:currentColor}
+.bindRow{min-height:52px;border-top:1px solid var(--line)}
+.bindRows h2+.bindRow{border-top:0}
+.bindRow label{font-weight:600;font-size:.95rem}
+.bindRow:focus-within{background:#ffffff04}
+.bindKey{display:flex;gap:6px;min-width:0}
+.bindKey .bindPick{flex:1;text-align:left;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bindKey .listening{background:var(--lime);border-color:var(--lime);color:var(--on-lime)}
+.bindClear{flex:none;width:34px;height:40px;padding:0;border:1px solid transparent;border-radius:var(--r);background:none;color:var(--mute);font-size:1.1rem}
+.bindClear:hover{border-color:var(--line);color:var(--ink)}
+
+/* Status line, as the browser's */
+.bindBar{height:52px;flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--line);margin-top:14px;font-size:.82rem;color:var(--mute)}
+.bindStatus{color:var(--soft)}
+.bindRecovery{margin:0}
+
+@media(max-width:700px){.voiceSetting{grid-template-columns:1fr;gap:8px}.toggle{justify-self:start}.bindHead,.bindRows{padding-inline:12px}.bindRecovery{display:none}}
+@media(max-height:560px){.bindTools .count{display:none}.bindRow{min-height:44px}}

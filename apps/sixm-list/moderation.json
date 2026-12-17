@@ -1,0 +1,5 @@
+{
+  "about": "Maintainers' moderation of the server list. How to write it: the 'Moderation' part of apps/sixm-list/README.md. Real addresses only here, never in tests, docs or pull request text.",
+  "blocked_ips": [],
+  "rules": []
+}

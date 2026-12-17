@@ -420,6 +420,14 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       return out;
     },
 
+    /** Key -> the address its heartbeats come from, kept apart from the listing. */
+    async owners() {
+      const nowMs = now();
+      const out = new Map();
+      for (const [k, m] of servers) if (m.until > nowMs && m.owner) out.set(k, m.owner);
+      return out;
+    },
+
     async takeToken(bucket, ip, ratePerMin, burst) {
       if (!ip) return { ok: true };
       const nowMs = now();
@@ -566,6 +574,13 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
         await redis([["EVAL", PRUNE_KEYS_LUA, "1", keysSet, entryPrefix, ...gone]]);
       }
       return values.filter(Boolean).map((v) => JSON.parse(v));
+    },
+
+    async owners() {
+      const [keys] = await redis([["SMEMBERS", keysSet]]);
+      if (!keys || keys.length === 0) return new Map();
+      const [ips] = await redis([["MGET", ...keys.map(ownerKey)]]);
+      return new Map(keys.map((k, i) => [k, ips[i]]).filter(([, ip]) => ip));
     },
 
     async takeToken(bucket, ip, ratePerMin, burst) {
@@ -748,6 +763,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
     now,
     get: (key) => queue(async () => { await sync(); return memory.get(key); }),
     all: () => queue(async () => { await sync(); return memory.all(); }),
+    owners: () => queue(() => memory.owners()),
     async display(probe) {
       await queue(() => sync());
       // Never hold the mutation queue across a peer request. A peer GET cannot
@@ -821,4 +837,6 @@ export const remove = (key, opts) => active.remove(key, opts);
 export const all = () => active.all();
 /** Consume one per-IP rate-limit token. */
 export const takeToken = (bucket, ip, ratePerMin, burst) => active.takeToken(bucket, ip, ratePerMin, burst);
+/** Key -> the address its heartbeats come from, where the store knows it. Never part of a listing. */
+export const owners = async () => (active.owners ? active.owners() : new Map());
 export const display = async probe => active.display ? active.display(probe) : { servers: await active.all(), cacheable: true };

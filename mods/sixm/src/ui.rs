@@ -443,9 +443,10 @@ fn plates_alone() -> bool {
 }
 
 /// A server joined: it goes first in the browser's history.
-pub fn joined(m: &Mod, visit: store::Visit) {
+/// Favourites and history read again, after the F8 page changed them.
+pub fn reload_store(m: &Mod) {
     if let Some(u) = ui().as_mut() {
-        u.browser.joined(&m.data_dir(), visit);
+        u.browser.reload(&m.data_dir());
     }
 }
 
@@ -975,7 +976,18 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
             continue;
         }
         if let Some((s, texture)) = u.nui.get_mut(name) {
-            texture.set(image.clone(), egui::TextureOptions::LINEAR);
+            // Only what changed since the last upload: a whole screen's
+            // image each time made every such frame slow, and the uneven
+            // frame times flickered variable refresh rate screens.
+            match crate::nui_frames::since(name, *s, *serial) {
+                Some(None) => {}
+                Some(Some(area)) if texture.resolution() == image.resolution() => texture.set_partial(
+                    [area[0], area[1]],
+                    crate::nui_frames::part(image, area),
+                    egui::TextureOptions::LINEAR,
+                ),
+                _ => texture.set(image.clone(), egui::TextureOptions::LINEAR),
+            }
             *s = *serial;
         } else {
             let [w, h] = image.resolution();

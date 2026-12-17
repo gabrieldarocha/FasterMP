@@ -48,6 +48,16 @@ Close the game and runner. Use the release download from the
    press Enter. No chat? Try `players` in the SixM console. The two lists
    can differ: the console shows the players your client can see.
 
+**The browser.** F8 opens on the server you played last, under
+**Continue**, with your recent servers beside it. Below are all servers
+with their ping (green is close, red is far) and the news. The tabs at
+the top (**LB** and **RB** on a pad) switch to **Favourites** (star a
+server to keep it there), **History**, **Direct connect**, **Settings**
+and the **Guide**. A server that requires Fluxer says so, and its button
+reads **Join with Fluxer**. **Switch to Classic view**, at the bottom of
+Settings › General, opens the browser from before. It stays your choice
+until you pick **New browser** in it.
+
 **Got an invite instead?** In the SixM console enter `connect` followed by
 a space and the code. For a private address, ask the host for both address
 and certificate fingerprint. In **Direct connect**, enter a host and port

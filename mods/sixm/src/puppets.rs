@@ -1365,6 +1365,15 @@ struct Puppet {
     weapon: u64,
     /// When its weapon was last asked for.
     armed_at: Option<Instant>,
+    /// The phone state put on this body (None: no phone made on it).
+    phone: Option<i8>,
+    /// When the phone was last changed.
+    phone_at: Option<Instant>,
+    /// When the copy's phone was last read back.
+    phone_checked: Option<Instant>,
+    /// Phones made again in a row that the game had ended (the wait before
+    /// the next read doubles with each).
+    phone_remade: u8,
     seated_check: Option<Instant>,
     /// When a vehicle copy that died here, not in its owner's game, was last replaced.
     copy_renewed: Option<Instant>,
@@ -1539,7 +1548,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -4186,6 +4195,70 @@ fn foot_tasks_allowed(s: &PlayerState, seated: Option<bool>) -> bool {
     foot_sample(s) && seated == Some(false)
 }
 
+/// The least time between two changes of a copy's phone.
+const PHONE_EVERY: Duration = Duration::from_millis(250);
+/// How often a copy's phone is read back, and the least time after a
+/// change before it is. It doubles for each phone the game ended again
+/// soon after it was made (a copy far off reads none for a while), up to
+/// 16 s.
+const PHONE_CHECK: Duration = Duration::from_secs(1);
+
+fn phone_check_after(remade: u8) -> Duration {
+    PHONE_CHECK * (1u32 << remade.min(4))
+}
+
+#[cfg(test)]
+mod phone_check_tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_the_game_keeps_ending_is_read_less_often() {
+        assert_eq!(phone_check_after(0), Duration::from_secs(1));
+        assert_eq!(phone_check_after(1), Duration::from_secs(2));
+        assert_eq!(phone_check_after(4), Duration::from_secs(16));
+        assert_eq!(phone_check_after(200), Duration::from_secs(16));
+    }
+}
+
+/// Brings the phone on a copy's body to `want` (its player's phone state,
+/// None: put away).
+fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
+    let now = Instant::now();
+    // The game can end a copy's phone (its walk, for one): read it back
+    // now and then, and make it again when it is gone.
+    let wait = phone_check_after(p.phone_remade);
+    if p.phone.is_some()
+        && p.phone_at.is_none_or(|at| now.duration_since(at) >= wait)
+        && p.phone_checked.is_none_or(|at| now.duration_since(at) >= wait)
+    {
+        p.phone_checked = Some(now);
+        let read = larp_mod_api::script::mobile::get_mobile_phone_state_for_ped(m, ped);
+        if read == Some(-1) {
+            crate::phone_held::copy_log(m, ped, &format!("gone (put {:?}, {} made again)", p.phone, p.phone_remade), read);
+            p.phone = None;
+            p.phone_remade = p.phone_remade.saturating_add(1);
+        } else if read.is_some() {
+            p.phone_remade = 0;
+        }
+    }
+    if want.is_none() {
+        p.phone_remade = 0;
+    }
+    let Some(act) = crate::phone_held::copy_act(p.phone, want) else { return };
+    if p.phone_at.is_some_and(|at| now.duration_since(at) < PHONE_EVERY) {
+        return;
+    }
+    p.phone_at = Some(now);
+    if crate::phone_held::act_on(m, ped, act) {
+        p.phone = match act {
+            crate::phone_held::CopyAct::Destroy => None,
+            _ => want,
+        };
+        let read = larp_mod_api::script::mobile::get_mobile_phone_state_for_ped(m, ped);
+        crate::phone_held::copy_log(m, ped, &format!("{act:?} for {want:?}"), read);
+    }
+}
+
 fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
@@ -4278,6 +4351,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.struck_at = None;
         p.stale_knockdown = None;
         p.events_open = false;
+        // A new body has no phone.
+        p.phone = None;
+        p.phone_remade = 0;
     }
     if !player_replica && bound != model { p.doing="waiting for changed ped model"; return; }
     if matches!(entity, EntityRef::Object(_)) && NPC_BARE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4299,6 +4375,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     if !fight(m, p, ped, s, matches!(entity, EntityRef::Object(_)), on_foot) {
         if let EntityRef::Player(id) = entity { crate::ride::release_driver(m, id); }
         p.air.reset_active(s.time);
+        // Down or dead: the phone goes away at once, as on its player's screen.
+        phone_on_copy(m, p, ped, None);
         // A locally lethal hit must be sent from this guid now, not a later replacement.
         if p.hurt > 0 { struck(m, p, ped, entity); }
         return;
@@ -4539,6 +4617,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, Some(veh)); }
         keep_aboard(m, p, ped, veh);
         p.air.reset_active(s.time);
+        // No phone on a copy in a vehicle (on foot only, for now).
+        phone_on_copy(m, p, ped, None);
         return;
     }
     if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, None); }
@@ -4567,6 +4647,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.weapon = s.weapon;
         }
     }
+    // The phone in the player's hand (only players' states carry one).
+    phone_on_copy(m, p, ped, if player_replica { s.phone } else { None });
     if let EntityRef::Player(id) = entity {
         // A player's copy: each state's shot once, as its copy reaches it.
         for (aim, weapon, seq) in std::mem::take(&mut p.shots) {

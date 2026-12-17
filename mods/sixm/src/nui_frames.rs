@@ -2,7 +2,7 @@
 //! decoded off the game's thread and drawn by `ui` with egui.
 
 use sixm_egui::egui;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub(crate) use crate::nui_browser::STAGE_VIEW;
@@ -14,7 +14,21 @@ pub struct Shot {
     /// Where the view lies in the game's frame, in pixels.
     pub at: (i32, i32),
     pub image: Arc<egui::ColorImage>,
+    /// What changed between this view's last images, newest last.
+    changes: VecDeque<Change>,
 }
+
+/// From the image numbered `from` to the one numbered `to` of one view,
+/// the area that changed ([x0, y0, x1, y1), in pixels), or none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Change {
+    from: u64,
+    to: u64,
+    area: Option<[usize; 4]>,
+}
+
+/// Changes kept per view: a drawer further behind uploads the whole image.
+const CHANGES_KEPT: usize = 16;
 
 #[derive(Default)]
 struct State {
@@ -58,14 +72,42 @@ pub fn stage(ok: bool, generation: u64) {
 /// A view's new image as PNG, with where the view lies in the game's frame.
 /// An image that does not decode, or that is not of the view's current
 /// generation, is dropped.
+/// What changed from the image before is found here too, off the game's
+/// thread, so that the drawing side uploads only that.
 pub fn put(name: &str, generation: u64, at: (i32, i32), png: &[u8]) {
     let Some(image) = decode(png) else { return };
+    // The image before, compared outside the lock the drawing side takes.
+    let before = with(|s| {
+        s.shots
+            .get(name)
+            .filter(|shot| shot.generation == generation)
+            .map(|shot| (shot.serial, shot.image.clone(), shot.changes.clone()))
+    });
+    let change = before.as_ref().and_then(|(serial, old, _)| {
+        (old.resolution() == image.resolution()).then(|| (*serial, changed_area(old, &image)))
+    });
     with(|s| {
         if s.current.get(name) != Some(&generation) {
             return;
         }
         s.serial += 1;
         let serial = s.serial;
+        // Only a chain from the image still kept: another may have come meanwhile.
+        let still = s.shots.get(name).map(|shot| shot.serial);
+        let mut changes = VecDeque::new();
+        if let (Some((from, area)), Some((_, _, kept))) = (change, before)
+            && still == Some(from)
+        {
+            changes = kept;
+            changes.push_back(Change {
+                from,
+                to: serial,
+                area,
+            });
+            while changes.len() > CHANGES_KEPT {
+                changes.pop_front();
+            }
+        }
         s.shots.insert(
             name.to_owned(),
             Shot {
@@ -73,9 +115,82 @@ pub fn put(name: &str, generation: u64, at: (i32, i32), png: &[u8]) {
                 serial,
                 at,
                 image: Arc::new(image),
+                changes,
             },
         );
     });
+}
+
+/// What changed in `name`'s image from the one numbered `have` to the one
+/// numbered `now`: `Some(None)` nothing, `Some(Some(area))` that area, and
+/// `None` when it can't be told (upload the whole image).
+pub fn since(name: &str, have: u64, now: u64) -> Option<Option<[usize; 4]>> {
+    with(|s| {
+        let shot = s.shots.get(name)?;
+        (shot.serial == now).then_some(())?;
+        changed_since(&shot.changes, have, now)
+    })
+}
+
+fn changed_since(changes: &VecDeque<Change>, have: u64, now: u64) -> Option<Option<[usize; 4]>> {
+    let mut at = have;
+    let mut area: Option<[usize; 4]> = None;
+    for c in changes.iter().skip_while(|c| c.from != have) {
+        if c.from != at {
+            return None;
+        }
+        area = match (area, c.area) {
+            (Some(a), Some(b)) => Some([
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]),
+            (a, b) => a.or(b),
+        };
+        at = c.to;
+        if at == now {
+            return Some(area);
+        }
+    }
+    (at == now).then_some(area)
+}
+
+/// The smallest area holding every pixel that differs between two images
+/// of one size, or none when they are the same.
+fn changed_area(old: &egui::ColorImage, new: &egui::ColorImage) -> Option<[usize; 4]> {
+    let [w, h] = new.resolution();
+    fn row(p: &[egui::Color32], w: usize, y: usize) -> &[egui::Color32] {
+        &p[y * w..(y + 1) * w]
+    }
+    let differs = |y: usize| row(old.pixels(), w, y) != row(new.pixels(), w, y);
+    let top = (0..h).find(|&y| differs(y))?;
+    let bottom = (top..h)
+        .rev()
+        .find(|&y| differs(y))
+        .map_or(top + 1, |y| y + 1);
+    let (mut left, mut right) = (w, 0);
+    for y in top..bottom {
+        let (a, b) = (row(old.pixels(), w, y), row(new.pixels(), w, y));
+        if let Some(x) = (0..left).find(|&x| a[x] != b[x]) {
+            left = x;
+        }
+        if let Some(x) = (right..w).rev().find(|&x| a[x] != b[x]) {
+            right = x + 1;
+        }
+    }
+    Some([left, top, right.max(left + 1), bottom])
+}
+
+/// The pixels of `area` of `image`, as an image of their own.
+pub fn part(image: &egui::ColorImage, area: [usize; 4]) -> egui::ColorImage {
+    let [w, _] = image.resolution();
+    let [x0, y0, x1, y1] = area;
+    let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
+    for y in y0..y1 {
+        pixels.extend_from_slice(&image.pixels()[y * w + x0..y * w + x1]);
+    }
+    egui::ColorImage::new([x1 - x0, y1 - y0], pixels)
 }
 
 /// The page at `generation` is hidden: nothing of it is drawn until its next image.
@@ -185,6 +300,62 @@ mod tests {
             .into_iter()
             .find(|shot| shot.0 == name)
             .map(|shot| shot.1)
+    }
+
+    fn image(w: usize, h: usize, set: &[(usize, usize)]) -> egui::ColorImage {
+        let mut i = egui::ColorImage::new([w, h], vec![egui::Color32::BLACK; w * h]);
+        for &(x, y) in set {
+            i.pixels_mut()[y * w + x] = egui::Color32::WHITE;
+        }
+        i
+    }
+
+    #[test]
+    fn only_the_area_that_changed_is_found() {
+        let old = image(8, 6, &[]);
+        assert_eq!(
+            changed_area(&old, &old),
+            None,
+            "the same image: nothing to upload"
+        );
+        assert_eq!(
+            changed_area(&old, &image(8, 6, &[(2, 1)])),
+            Some([2, 1, 3, 2])
+        );
+        assert_eq!(
+            changed_area(&old, &image(8, 6, &[(6, 1), (1, 4)])),
+            Some([1, 1, 7, 5])
+        );
+        let new = image(8, 6, &[(2, 1), (5, 3)]);
+        let p = part(&new, [2, 1, 6, 4]);
+        assert_eq!(p.resolution(), [4, 3]);
+        assert_eq!(p.pixels()[0], egui::Color32::WHITE);
+        assert_eq!(p.pixels()[2 * 4 + 3], egui::Color32::WHITE);
+    }
+
+    #[test]
+    fn changes_since_an_upload_are_joined_and_a_gap_means_the_whole_image() {
+        let c = |from, to, area| Change { from, to, area };
+        let changes: VecDeque<_> = [
+            c(1, 3, Some([0, 0, 2, 2])),
+            c(3, 4, None),
+            c(4, 7, Some([5, 5, 6, 9])),
+        ]
+        .into();
+        assert_eq!(changed_since(&changes, 1, 7), Some(Some([0, 0, 6, 9])));
+        assert_eq!(
+            changed_since(&changes, 3, 4),
+            Some(None),
+            "no change in between"
+        );
+        assert_eq!(changed_since(&changes, 4, 7), Some(Some([5, 5, 6, 9])));
+        assert_eq!(
+            changed_since(&changes, 2, 7),
+            None,
+            "an image the changes don't start from"
+        );
+        assert_eq!(changed_since(&VecDeque::new(), 1, 7), None);
+        assert_eq!(changed_since(&VecDeque::new(), 7, 7), Some(None));
     }
 
     #[test]

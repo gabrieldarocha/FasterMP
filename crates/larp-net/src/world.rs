@@ -31,8 +31,12 @@ pub const STREAM_FILES: u32 = 2048;
 /// near a car tuned to it, and tells it the station's name (`sixm:station`). A
 /// player who turned server radio off withholds it, and gets neither.
 pub const STATION_AUDIO: u32 = 4096;
+/// The state of the phone in a player's hand, in their states
+/// ([`crate::proto::PlayerState::phone`], the `"PH01"` extension): a game
+/// that sends it and shows it on the copies of others.
+pub const PHONE_HELD: u32 = 8192;
 /// Extended wanted/police AI controls, arrest interception, and ped-kill events.
-pub const WANTED: u32 = 8192;
+pub const WANTED: u32 = 16384;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -44,9 +48,10 @@ const ENABLED: u32 = SHOVE
     | EMPTY_WORLD
     | STREAM_FILES
     | STATION_AUDIO
+    | PHONE_HELD
     | WANTED; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 13] = [
+const FEATURES: [u32; 14] = [
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -59,6 +64,7 @@ const FEATURES: [u32; 13] = [
     EMPTY_WORLD,
     STREAM_FILES,
     STATION_AUDIO,
+    PHONE_HELD,
     WANTED,
 ];
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
@@ -158,6 +164,7 @@ mod tests {
                     | EMPTY_WORLD
                     | STREAM_FILES
                     | STATION_AUDIO
+                    | PHONE_HELD
                     | WANTED
             )
         );
@@ -206,6 +213,7 @@ mod tests {
                     | EMPTY_WORLD
                     | STREAM_FILES
                     | STATION_AUDIO
+                    | PHONE_HELD
                     | WANTED
             )
         );
@@ -238,6 +246,15 @@ mod tests {
             "a bit of its own: it does not ride on another"
         );
         assert_eq!(accepted(None), None);
+    }
+    #[test]
+    fn phone_held_needs_both_sides() {
+        // An old game offers no such bit; an old server answers without it.
+        assert_eq!(accepted(Some(COMPACT_POSE | COMPACT_STATE)).unwrap() & PHONE_HELD, 0);
+        assert_eq!(accepted(Some(offer_without(PHONE_HELD).unwrap())).unwrap() & PHONE_HELD, 0);
+        assert_eq!(negotiate(offer_without(PHONE_HELD).unwrap(), offer()).unwrap() & PHONE_HELD, 0);
+        assert_eq!(accepted(offer()).unwrap() & PHONE_HELD, PHONE_HELD);
+        assert_eq!(accepted(Some(PHONE_HELD)), Some(PHONE_HELD), "a bit of its own: it does not ride on another");
     }
     #[test]
     fn stream_files_need_both_sides() {
@@ -274,7 +291,7 @@ mod tests {
             | LARGE_LOOKS
             | COMPACT_VOICE
             | RADIO_VOICE;
-        let b194 = b193 | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO;
+        let b194 = b193 | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD;
         assert_eq!(accepted(Some(b193)), Some(b193));
         assert_eq!(accepted(Some(b194)), Some(b194));
         assert_eq!(negotiate(b193, offer()).unwrap() & WANTED, 0);

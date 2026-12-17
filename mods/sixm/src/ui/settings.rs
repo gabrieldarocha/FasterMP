@@ -34,8 +34,9 @@ pub struct View<'a> {
     pub accept_held: bool,
     /// The pad buttons that turn categories, as shown; empty if none.
     pub tab_buttons: &'a str,
-    /// Opened for the keys (`rebinds`): Keybinds comes first.
-    pub keys_first: bool,
+    /// The category shown first: Keybinds when opened for the keys
+    /// (`rebinds`), or the one the page's Settings handed over to.
+    pub first: Option<Category>,
     /// The action waiting for a press on a wheel or joystick.
     pub wheel_waiting: Option<&'static str>,
     pub voice: Voice,
@@ -616,8 +617,8 @@ impl State {
 
         if !self.opened {
             self.opened = true;
-            if view.keys_first {
-                self.turn_to(Category::Keybinds);
+            if let Some(first) = view.first {
+                self.turn_to(first);
             }
         }
         let listed = categories(view.players.is_some());
@@ -1103,7 +1104,7 @@ mod tests {
             let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
             let general = General { discord: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
-            let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", keys_first: self.keys_first, voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids };
+            let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids };
             let mut actions = Vec::new();
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),

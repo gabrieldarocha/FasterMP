@@ -104,9 +104,7 @@ fn slots(pool: &Pool, buf: &[u8; 52]) -> Option<Slots> {
 
 /// The pool's numbers as an event line, or why they can't be read.
 fn read_slots(pool: &Pool) -> Result<Slots, String> {
-    // SAFETY: the exact image name is NUL-terminated. No title code is run.
-    let base = unsafe { super::GetModuleHandleA(super::IMAGE.as_ptr()) };
-    if base == 0 { return Err("the title's image isn't loaded".into()); }
+    let base = crate::pool::title_at_hand().ok_or("the title's image isn't loaded")?;
     for &(rva, expected) in pool.signatures {
         let mut bytes = [0u8; LONGEST];
         let dst = &mut bytes[..expected.len()];

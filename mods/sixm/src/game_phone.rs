@@ -51,10 +51,26 @@ pub const GALLERY: u32 = 0x1A7E_17BC;
 /// Stock apps taken at most, by all resources.
 const MOST_TAKEN: usize = 16;
 
-/// The stock apps of the home grid in free roam (2026-12-15): WhatUp,
-/// Contacts, Camera, Fitness, Gallery, Snapmatic, News, Weather, Settings.
-pub const STOCK_APPS: [u32; 9] =
-    [0xDE4C_1007, 0xDAAF_4950, 0x2558_4DB6, 0x0094_5AD8, 0x1A7E_17BC, 0x590C_3B27, 0x6EAF_6B7D, 0x5E18_DE2B, 0xA4FE_B6F7];
+/// The 14 tiles of the home grid in free roam, in the grid's order
+/// (build 194, 2026-12-17): WhatUp, Scooter Bros, RydeMe, Contacts, Camera,
+/// BuckMe, Fitness, Gallery, Snapmatic, News, Weather, Vice City Real Estate,
+/// WAiNK (it puts the phone in state 0, a call, as it opens), Settings.
+pub const STOCK_APPS: [u32; 14] = [
+    0xDE4C_1007,
+    0xBB08_193C,
+    0xC703_DB5F,
+    0xDAAF_4950,
+    0x2558_4DB6,
+    0x0C72_7881,
+    0x0094_5AD8,
+    0x1A7E_17BC,
+    0x590C_3B27,
+    0x6EAF_6B7D,
+    0x5E18_DE2B,
+    0x6715_8214,
+    0xC55F_9698,
+    0xA4FE_B6F7,
+];
 
 pub fn known_stock(app: u32) -> bool {
     STOCK_APPS.contains(&app)
@@ -544,8 +560,9 @@ pub fn release(owner: &str) {
 }
 
 /// `mod sixm gamephone [status|log on|off|take <app>|give <app>|events]`.
-pub fn command(_m: &larp_mod_api::Mod, args: &[&str]) -> Result<String, String> {
+pub fn command(m: &larp_mod_api::Mod, args: &[&str]) -> Result<String, String> {
     match args {
+        ["held", rest @ ..] => crate::phone_held::command(m, rest),
         ["home" | "grid" | "add" | "borrow" | "texts" | "rows" | "picture" | "icon" | "pictures" | "remove" | "hide" | "show" | "inventory" | "objects" | "deep" | "asked" | "swap" | "appended" | "mix" | "dump" | "dumpat" | "listat" | "poke" | "fieldlog", ..] => crate::game_home::command(args),
         [] | ["status"] => Ok(with(|s| {
             format!(
@@ -595,6 +612,22 @@ mod tests {
 
     fn rules<'a>(taken: &'a dyn Fn(u32) -> bool, captured: &'a dyn Fn(u32) -> bool) -> Rules<'a> {
         Rules { taken, tile: &TILES, captured, list: &NONE }
+    }
+
+    #[test]
+    fn every_tile_of_the_grid_is_a_stock_app() {
+        // The ids the home grid filled on build 194, in its order.
+        let grid = "de4c1007 bb08193c c703db5f daaf4950 25584db6 0c727881 00945ad8 \
+                    1a7e17bc 590c3b27 6eaf6b7d 5e18de2b 67158214 c55f9698 a4feb6f7";
+        for app in grid.split_whitespace() {
+            assert!(known_stock(u32::from_str_radix(app, 16).unwrap()), "{app}");
+        }
+        assert!(!known_stock(0));
+        // A launch of an app that was not named before is a launch of it.
+        let r = rules(&NONE, &NONE);
+        let (_, _, _, s) = classify(Seen::default(), [FOCUS, 1, 0xBB08_193C], &r);
+        let (k, app, _, _) = classify(s, [ACTION, 0, LAUNCH], &r);
+        assert_eq!((k, app), (Kind::Launch, 0xBB08_193C));
     }
 
     #[test]

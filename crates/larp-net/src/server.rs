@@ -3524,7 +3524,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let anticheat = hub(&shared).anticheat.clone();
     let from = conn.remote_address();
     let late = || Error::Protocol("did not join in time".into());
-    let (mut send, mut recv) = waiting.until(conn.accept_bi()).await.ok_or_else(late)?.map_err(|e| Error::Io(e.to_string()))?;
+    let (mut send, mut recv) = match waiting.until(conn.accept_bi()).await.ok_or_else(late)? {
+        Ok(streams) => streams,
+        // A browser's ping closes before its hello: not worth a line.
+        Err(e) if crate::ping::closed_as_ping(&e) => return Ok(()),
+        Err(e) => return Err(Error::Io(e.to_string())),
+    };
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
     let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
@@ -4456,6 +4461,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 || peer.last_state_seq.is_some_and(|prev| {
                                     let d=state.seq.wrapping_sub(prev); d==0 || d >= 1u32<<31
                                 }) { continue; }
+                            // The phone in hand only from a game that agreed to send it.
+                            if peer.mod_bits & crate::world::PHONE_HELD == 0 {
+                                state.phone = None;
+                            }
                             // A passenger's independent world pose is not the authority on
                             // where the car is. Admit new links near the car; maintain an
                             // already-admitted link using the owner's accepted pose when fresh.
@@ -4753,7 +4762,7 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     use crate::world::{
         CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, COMPACT_VOICE, EMPTY_WORLD, LARGE_LOOKS,
-        RADIO_VOICE, SHARED_WANTED, SHOVE, STATION_AUDIO, STREAM_FILES, WANTED, offer,
+        PHONE_HELD, RADIO_VOICE, SHARED_WANTED, SHOVE, STATION_AUDIO, STREAM_FILES, WANTED, offer,
     };
     let all = offer();
     let legacy = all.map(|b| b & !WANTED);
@@ -4775,6 +4784,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | EMPTY_WORLD
                 | STREAM_FILES
                 | STATION_AUDIO
+                | PHONE_HELD
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));

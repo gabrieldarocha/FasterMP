@@ -429,7 +429,10 @@ Run the program in a terminal instead when you need the console.
 - **"UDP port 30120 is in use":** another server runs on this PC; this one
   takes the next free port by itself.
 - **`not listed:`** the reason follows. The list only takes servers whose
-  heartbeats it can trust (signed by the key).
+  heartbeats it can trust (signed by the key). `403 ... not accepted on this
+  list` means the list's maintainers have blocked the server (its address, key,
+  name or tags); it still runs and players can join it by address. Ask the
+  list's maintainers if you think that's a mistake.
 - **A resource didn't start:** the console says why (a script error, with its
   line). Fix it and `restart <name>`.
 - **A misspelt setting:** the server refuses to start and names it.

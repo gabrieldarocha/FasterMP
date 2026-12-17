@@ -846,6 +846,8 @@ pub(crate) fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Opt
     let mut s = PlayerState { time, health, model, weapon, ..PlayerState::default() };
     s.armour = if dead { Some(0.0) } else { world::armour(m, player) };
     log_armour(m, s.armour);
+    // The phone while it is out (larp-net sends it only where agreed).
+    s.phone = if dead { None } else { crate::phone_held::state().and_then(crate::phone_held::wire) };
     match world::vehicle_of(m, player) {
         Some(v) => {
             let at = game::coords(m, v)?;

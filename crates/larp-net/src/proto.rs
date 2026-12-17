@@ -192,8 +192,8 @@ impl Density {
     pub fn value(self) -> f64 { self.0 }
 }
 
-/// Highest wanted level supported by the game and protocol (`0..=5`).
-pub const MAX_WANTED_LEVEL: u8 = 5;
+/// Highest wanted level supported by the game and protocol (`0..=6`).
+pub const MAX_WANTED_LEVEL: u8 = 6;
 
 /// The world every player shares, set by the server: the time of day (its
 /// clock runs on, `ms_per_minute` real milliseconds a game minute), the
@@ -1163,8 +1163,22 @@ pub struct PlayerState {
     /// from an older build that omits it.
     pub lights: Option<VehicleLights>,
     /// The armour the game says the player wears (its own number, 0 when none),
-    /// in the `"AR01"` extension, last; `None` from an older build.
+    /// in the `"AR01"` extension; `None` from an older build.
     pub armour: Option<f32>,
+    /// The state of the phone in the player's hand while it is out (the
+    /// game's `_GET_MOBILE_PHONE_STATE_FOR_PED`), in the `"PH01"` extension,
+    /// last; `None` when it is away, and from a game or server without
+    /// [`crate::world::PHONE_HELD`]. Only [`phone_state_known`] values are read.
+    pub phone: Option<i8>,
+}
+
+/// The phone states a reader takes from `"PH01"` (seen in the game, build
+/// 194): 9 home or an app, 13 the camera, 5 and 14 putting it away, 0 a call
+/// starting, 4 a call. Away (-1) is no extension. Others are not read, so a
+/// sender cannot make others' games put a state on a copy that no game
+/// showed.
+pub fn phone_state_known(state: i8) -> bool {
+    matches!(state, 0 | 4 | 5 | 9 | 13 | 14)
 }
 
 /// Maximum emergency siren level (`0..=5`).
@@ -1246,6 +1260,7 @@ impl Default for PlayerState {
             driver_inputs: None,
             lights: None,
             armour: None,
+            phone: None,
         }
     }
 }
@@ -1579,6 +1594,7 @@ impl Datagram {
                     + 8 * usize::from(s.driver_inputs.is_some() && s.vehicle != 0)
                     + 6 * usize::from(s.lights.is_some())
                     + 8 * usize::from(s.armour.is_some())
+                    + 5 * usize::from(s.phone.is_some())
             }
         };
         let mut b = Vec::with_capacity(capacity);
@@ -1626,11 +1642,17 @@ impl Datagram {
                     b.push(lights.flags);
                     b.push(lights.siren);
                 }
-                // Last: a reader that stops at a tag it does not know has
-                // read every older extension by then.
                 if let Some(armour) = s.armour {
                     b.extend_from_slice(b"AR01");
                     b.extend_from_slice(&armour.to_le_bytes());
+                }
+                // Last: a reader that stops at a tag it does not know has
+                // read every older extension by then.
+                if let Some(phone) = s.phone.filter(|p| phone_state_known(*p))
+                    && matches!(self, Datagram::State { .. })
+                {
+                    b.extend_from_slice(b"PH01");
+                    b.push(phone as u8);
                 }
             }
             Datagram::Echo { nonce, sent_micros } => {
@@ -1657,6 +1679,7 @@ impl Datagram {
                 let mut driver_inputs = None;
                 let mut lights = None;
                 let mut armour = None;
+                let mut phone = None;
                 let mut tail = &b[STATE_LEN..];
                 while tail.len() >= 4 {
                     match &tail[..4] {
@@ -1695,6 +1718,14 @@ impl Datagram {
                             });
                             tail = &tail[8..];
                         }
+                        b"PH01" => {
+                            if tail.len() < 5 {
+                                return None;
+                            }
+                            let state = tail[4] as i8;
+                            phone = (tag == STATE && phone_state_known(state)).then_some(state);
+                            tail = &tail[5..];
+                        }
                         _ => break,
                     }
                 }
@@ -1719,6 +1750,7 @@ impl Datagram {
                     driver_inputs,
                     lights,
                     armour,
+                    phone,
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -2093,6 +2125,7 @@ mod tests {
                 driver_inputs: None,
                 lights: None,
                 armour: None,
+                phone: None,
             },
         };
         assert_eq!(Datagram::decode(&s.encode()), Some(s));
@@ -2152,6 +2185,7 @@ mod tests {
                     driver_inputs: None,
                     lights: None,
                     armour: None,
+                    phone: None,
                 };
                 let who = u32_at(1)?;
                 Some(if tag == OBJECT { Datagram::Object { id: who, state } } else { Datagram::State { from: who, state } })
@@ -2394,6 +2428,58 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_rides_last_only_while_out_and_old_readers_ignore_it() {
+        let s = PlayerState {
+            health: 200,
+            armour: Some(10.0),
+            phone: Some(13),
+            ..Default::default()
+        };
+        let msg = Datagram::State { from: 3, state: s };
+        let bytes = msg.encode();
+        assert_eq!(bytes.len(), STATE_LEN + 8 + 5);
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(&bytes[bytes.len() - 5..], b"PH01\x0d");
+        assert_eq!(Datagram::decode(&bytes), Some(msg));
+        // A reader from before PH01 stops at a tag it does not know, with
+        // armour read: the same as a sender from before it.
+        let mut unknown = bytes.clone();
+        unknown[STATE_LEN + 8..STATE_LEN + 12].copy_from_slice(b"ZZ99");
+        let before = PlayerState { phone: None, ..s };
+        assert_eq!(Datagram::decode(&unknown), Some(Datagram::State { from: 3, state: before }));
+        assert_eq!(decode_e464495(&bytes), decode_e464495(&bytes[..STATE_LEN]));
+        // Away (or unknown) is no extension at all.
+        assert_eq!(Datagram::State { from: 3, state: before }.encode().len(), STATE_LEN + 8);
+        // Each state seen in the game goes; others are neither sent nor read.
+        for state in [0, 4, 5, 9, 13, 14] {
+            let on_foot = PlayerState { phone: Some(state), ..Default::default() };
+            let b = Datagram::State { from: 1, state: on_foot }.encode();
+            assert_eq!(&b[STATE_LEN..], [b'P', b'H', b'0', b'1', state as u8]);
+            let Some(Datagram::State { state: got, .. }) = Datagram::decode(&b) else { panic!("{state}") };
+            assert_eq!(got.phone, Some(state));
+        }
+        for state in [-1, 1, 2, 77, i8::MIN] {
+            let odd = PlayerState { phone: Some(state), ..Default::default() };
+            assert_eq!(Datagram::State { from: 1, state: odd }.encode().len(), STATE_LEN, "{state} sent");
+            let mut b = Datagram::State { from: 1, state: PlayerState { phone: Some(9), ..Default::default() } }.encode();
+            *b.last_mut().unwrap() = state as u8;
+            let Some(Datagram::State { state: got, .. }) = Datagram::decode(&b) else { panic!("{state}") };
+            assert_eq!(got.phone, None, "{state} read");
+        }
+        // Cut short, it is refused like the other extensions.
+        assert_eq!(Datagram::decode(&bytes[..bytes.len() - 1]), None);
+        // Shared objects carry no phone.
+        let object = Datagram::Object { id: 5, state: PlayerState { phone: Some(9), ..Default::default() } };
+        assert_eq!(object.encode().len(), STATE_LEN);
+        // The server's relay keeps it, and so does the compact form.
+        let relayed = Datagram::decode(&bytes).unwrap().from_player(9).encode();
+        let Some(Datagram::State { state: got, .. }) = Datagram::decode(&relayed) else { panic!("relayed") };
+        assert_eq!(got.phone, Some(13));
+        let compact = crate::compact_state::pack(&relayed).expect("packs");
+        assert_eq!(crate::compact_state::unpack(&compact).as_deref(), Some(&relayed[..]));
+    }
+
+    #[test]
     fn driver_inputs_round_trip_and_stay_compatible_with_old_builds() {
         let inputs = DriverInputs { steer: -1.0, throttle: 1.0, brake: 0.0, handbrake: true };
         assert_eq!(DriverInputs::from_bytes(inputs.to_bytes()), inputs);
@@ -2484,6 +2570,7 @@ mod tests {
             driver_inputs: None,
             lights: None,
             armour: None,
+            phone: None,
             seat: NO_SEAT,
             aim: [0.0; 3],
             doors: 0,

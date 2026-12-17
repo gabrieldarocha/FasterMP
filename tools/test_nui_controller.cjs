@@ -95,6 +95,24 @@ pad('accept');pad('accept');pad('accept');
 const done=[...document.querySelectorAll('[role=dialog] button')].find(el=>el.textContent==='Done');
 done.click();assert(by('character').value==='111','Controller text did not reach the name field');
 by('saveName').focus();pad('accept');assert(sent.at(-1)[0]==='/name','A must submit the valid name');
+await new Promise(r=>setTimeout(r,10));
+assert(!by('welcomeFluxerBox').hidden&&by('welcomeFluxerText').textContent==='Sign in with Fluxer'&&!by('welcomeFluxer').disabled,'Welcome offers Fluxer first');
+by('welcomeFluxer').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/fluxer-account','Sign in with Fluxer starts the sign-in');
+post({...model,fluxer:{account:null,waiting:true}});
+assert(by('welcomeFluxer').disabled&&!by('welcomeFluxerCancel').hidden&&by('welcomeFluxerText').textContent==='Signing in…','While signing in, the button waits and Cancel shows');
+by('welcomeFluxerCancel').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/fluxer-cancel','Cancel stops the sign-in');
+post({...model,fluxer:{account:null,failed:'The browser could not be opened.'}});
+assert(by('welcomeFluxerNote').classList.contains('failed')&&by('welcomeFluxerText').textContent==='Try Fluxer again','A failed sign-in says why and offers another try');
+post({...model,fluxer:{account:'x',nameFits:false}});
+assert(by('welcomeFluxer').disabled&&by('welcomeFluxerNote').textContent.includes('Enter one below'),'A Fluxer name that cannot be used says to type one: '+by('welcomeFluxer').disabled+' '+by('welcomeFluxerNote').textContent);
+post(model);by('guideOpen').click();
+assert(document.querySelector('.shell').classList.contains('is-welcome')&&getComputedStyle(document.querySelector('[data-tab=favourites]')).display==='none','The Guide from Welcome shows no browser tabs');
+assert(by('settingsOpen').disabled&&by('account').disabled&&getComputedStyle(by('account')).display==='none','No Settings or account before there is a name');
+post({type:'sixm-directory-park'});
+assert(!document.querySelector('.shell').classList.contains('is-welcome')&&!by('settingsOpen').disabled&&!by('account').disabled,'Closing Welcome leaves no hidden header for Settings');
+post(model);
 post({...model,setup:null});pad('tertiary');
 assert(!by('guide').hidden,'Y must open guide');pad('back');assert(by('guide').hidden,'B must exit guide');
 `,'welcome');
@@ -147,10 +165,26 @@ assert(sent.at(-1)[0]==='/bindings-save'&&sent.at(-1)[1].rows.find(r=>r.id==='ch
 press('Escape',27,'Escape');await soon();
 assert(sent.filter(([route])=>route==='/close').length===1,'Escape closes the page once');
 `,'rebinds');
+check('mods/sixm/src/directory/index.html',`
+const v={enabled:true,hotMic:false,noiseSuppression:true,mic:250,output:150};
+post({type:'sixm-rebinds',rows:[],keys:[[0,'Unbound']],pads:[[0,'Unbound']],voice:{current:v,defaults:v,running:false}});
+await new Promise(r=>setTimeout(r,10));
+assert(!by('voiceTab').disabled,'Voice settings can be changed off a voice server');
+// This game sends no levels: its own limits (up to 400% and 200%) stand, and its 250% shows.
+{const top=id=>[...by(id).options].at(-1).textContent;assert(top('voiceMic')==='400%'&&top('voiceOutput')==='200%','its own limits stand: '+top('voiceMic')+' '+top('voiceOutput'));}
+assert(by('voiceMic').value==='250','a saved 250% is shown, not left blank: '+by('voiceMic').value);assert(by('voiceSave').disabled,'nothing to save until something changes');
+by('voiceTab').click();await new Promise(r=>setTimeout(r,10));
+assert(!by('voiceAway').hidden,'Off a voice server, Voice says its settings wait for one');
+post({type:'sixm-rebinds',rows:[],keys:[[0,'Unbound']],pads:[[0,'Unbound']],voice:{current:v,defaults:v,running:true}});
+await new Promise(r=>setTimeout(r,10));
+assert(by('voiceAway').hidden,'On a voice server the note goes');
+`,'rebinds-voice-anywhere');
 check('mods/sixm/src/directory/index.html',bindings+`
 const picker=by('pad-menu');
 picker.focus();pad('accept');
 assert(document.querySelector('[role=dialog]'),'A opens the button list');
+{const chosen=getComputedStyle(document.activeElement),sheet=getComputedStyle(document.querySelector('[role=dialog]>section'));
+assert(chosen.borderTopColor==='rgb(192, 250, 84)'&&sheet.backgroundColor==='rgb(17, 20, 24)','The list is in FasterMP colours, lime on near-black: '+chosen.borderTopColor+' '+sheet.backgroundColor);}
 pad('up');assert(document.activeElement.textContent==='Unbound'||document.activeElement.textContent==='A','The list stays in its ends');
 pad('back');
 assert(!document.querySelector('[role=dialog]')&&picker.value==='1'&&sent.length===0,'First B closes the list, not the page');
@@ -193,6 +227,28 @@ pad('back');
 assert(sent.filter(([route])=>route==='/close').length===1,'B closes the directory once');
 `,'directory-a-b');
 check('mods/sixm/src/directory/index.html',`
+const press=(code,keyCode,key)=>document.body.dispatchEvent(new KeyboardEvent('keydown',{code,key,keyCode,bubbles:true,cancelable:true}));
+post({type:'sixm-directory',mode:'free',closeKey:'F8',servers:[{id:'first',name:'City',mode:'free',tags:[],players:1,capacity:10,compatible:true}]});
+press('F8',119,'F8');
+await new Promise(r=>setTimeout(r,10));
+assert(sent.some(([route])=>route==='/close-key')&&!sent.some(([route])=>route==='/close'),'The browser key asks for a key close, which the game drops when it saw that press itself');
+`,'directory-close-key');
+check('mods/sixm/src/directory/index.html',`
+const model={type:'sixm-directory',mode:'free',servers:[{id:'first',name:'City',mode:'free',tags:[],players:1,capacity:10,compatible:true}]};
+post(model);
+post({type:'sixm-directory-closing'});
+assert(document.body.classList.contains('closing'),'Closing fades the page out');
+post({type:'sixm-directory-park'});
+assert(document.body.classList.contains('closing'),'Parking keeps it faded until it opens again');
+post(model);
+assert(!document.body.classList.contains('closing'),'Opening again shows it at once');
+assert(document.querySelector('.headright #fluxerCard')&&!document.querySelector('.side #fluxerCard'),'Join us on Fluxer sits in the header');
+`,'directory-close-fade');
+check('mods/sixm/src/directory/index.html',`
+post({type:'sixm-directory',mode:'free',total:3,servers:[{id:'a',name:'A',mode:'free',tags:[],players:1200,capacity:2000,compatible:true},{id:'b',name:'B',mode:'free',tags:[],players:34,capacity:64,compatible:true},{id:'c',name:'C',mode:'free',tags:[],players:0,capacity:8,compatible:false}]});
+assert(by('status').textContent==='3 servers · 1,234 playing','The footer counts servers and everyone playing: '+by('status').textContent);
+`,'directory-footer-count');
+check('mods/sixm/src/directory/index.html',`
 const model={type:'sixm-directory',mode:'free',switches:{story:true,free:false},servers:[{id:'story',name:'Story',mode:'story',tags:[],players:1,capacity:10,compatible:true}]};
 post(model);
 pad('accept');
@@ -223,6 +279,125 @@ pad('up');
 assert(document.activeElement.dataset.server==='city'&&by('serverName').textContent==='City','Up moves back to the previous server and updates details');
 pad('accept');assert(sent[0]?.[1]?.id==='city','The selected server and joined server must match');
 `,'directory-directions');
+check('mods/sixm/src/directory/index.html',`
+post({type:'sixm-directory',mode:'free',servers:[
+  {id:'city',name:'City',mode:'free',tags:[],players:0,capacity:10,compatible:true},
+  {id:'shore',name:'Shore',mode:'free',tags:[],players:0,capacity:10,compatible:true}
+]});
+const search=q=>{by('search').value=q;by('search').dispatchEvent(new Event('input'));};
+pad('down');
+assert(by('serverName').textContent==='Shore','Shore is selected');
+search('city');
+assert(by('serverName').textContent==='City','A search that hides the selection moves it to a server shown: '+by('serverName').textContent);
+by('join').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.length===1&&sent[0][0]==='/join'&&sent[0][1].id==='city','Join goes to the server on screen: '+JSON.stringify(sent));
+search('nothing like it');
+assert(by('join').disabled&&by('serverName').textContent==='Select a server','With nothing shown, nothing is selected and Join is off');
+pad('accept');await new Promise(r=>setTimeout(r,10));
+assert(sent.length===1,'A does nothing either: '+JSON.stringify(sent));
+`,'directory-search-hides-selection');
+check('mods/sixm/src/directory/index.html',`
+const now=Math.floor(Date.now()/1000);
+const model={type:'sixm-directory',mode:'free',player:'Pilot',servers:[
+  {id:'city',name:'City',mode:'free',tags:['Roleplay'],players:2,capacity:10,compatible:true,ping:42,favourite:false},
+  {id:'shore',name:'Shore',mode:'free',tags:[],players:1,capacity:10,compatible:true,ping:null,favourite:true,fluxer:true}],
+  history:[{index:0,name:'Shore',at:now-720,id:'shore',direct:false},{index:1,name:'192.0.2.7:7777',at:now-90000,id:null,direct:true}],
+  news:[{title:'A new server browser',body:'F8',date:'2026-12-16'}]};
+post(model);
+assert(by('serverName').textContent==='Shore'&&by('serverKicker').textContent.startsWith('Continue'),'The last server played is picked first: '+by('serverKicker').textContent);
+assert(by('join').textContent.trim()==='Join with Fluxer'&&!by('fluxerHint').hidden,'A Fluxer server says so before its join');
+assert(!by('newsBox').hidden&&by('news').textContent.includes('A new server browser'),'The news is shown');
+assert(by('recent').children.length===1&&!by('recentBox').hidden,'Recently played shows the last server only');
+{const top=[...model.servers].filter(s=>s.players>0&&s.compatible!==false).sort((a,b)=>b.players-a.players);
+const shown=()=>by('popular').querySelector('.pop:not(.leave)');
+assert(!by('popularBox').hidden&&shown()?.dataset.pick===top[0].id&&shown().querySelector('.rank').textContent==='#1','Most popular starts on the busiest server');
+shown().querySelector('.pop-time').dispatchEvent(new Event('animationend'));
+assert(shown()?.dataset.pick===top[1].id&&shown().querySelector('.rank').textContent==='#2'&&by('popularDots').children[1].className==='on','When its time is up, the next busiest slides in');
+post({...model});
+assert(shown()?.dataset.pick===top[1].id,'A list refresh keeps the server on show');
+shown().click();
+assert(by('serverName').textContent===top[1].name,'Clicking it selects that server');}
+by('join').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/join'&&sent.at(-1)[1].id==='shore'&&sent.at(-1)[1].fluxer===true,'Join with Fluxer says so: '+JSON.stringify(sent.at(-1)));
+document.querySelector('[data-tab="history"]').click();
+[...by('list').children].find(r=>r.dataset.server==='h1').click();
+assert(by('serverName').textContent==='192.0.2.7:7777'&&by('serverKicker').textContent.startsWith('Played'),'History picks its server');
+by('join').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/rejoin'&&sent.at(-1)[1].index===1,'A server joined by address is joined again by its place');
+document.querySelector('[data-tab="servers"]').click();
+[...by('list').children].find(r=>r.dataset.server==='city').click();
+by('favourite').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/favourite'&&sent.at(-1)[1].id==='city'&&sent.at(-1)[1].on===true,'The star saves the favourite');
+assert(by('favourite').getAttribute('aria-pressed')==='true','The star shows it at once');
+pad('page_down');
+assert(by('listName').textContent==='Favourites'&&by('list').children.length===2,'RB goes to Favourites, which lists both now');
+pad('page_down');assert(by('listName').textContent==='History'&&by('list').children.length===2,'Then History');
+pad('page_down');assert(!by('directForm').hidden&&by('list').hidden,'Then Direct connect');
+by('address').value='not an address';by('directJoin').click();
+assert(by('directError').textContent.includes('host:port')&&sent.at(-1)[0]!=='/direct','A bad address is caught on the page');
+by('address').value='192.0.2.9:7777';by('directJoin').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/direct'&&sent.at(-1)[1].address==='192.0.2.9:7777','Direct connect sends the address');
+pad('page_down');await new Promise(r=>setTimeout(r,10));assert(sent.at(-1)[0]==='/settings','After Direct connect, RB opens Settings');
+pad('page_up');assert(by('listName').textContent==='History','LB goes back');
+pad('page_up');pad('page_up');pad('page_up');
+assert(!by('guide').hidden,'LB from Servers wraps round to the Guide');
+pad('page_down');assert(by('guide').hidden&&by('listName').textContent==='All servers','RB from the Guide goes to Servers');
+pad('page_up');pad('page_up');await new Promise(r=>setTimeout(r,10));assert(sent.at(-1)[0]==='/settings','LB from the Guide opens Settings');
+assert(!by('native'),'Classic view is not in the header');
+const settings={type:'sixm-rebinds',rows:[{id:'menu',label:'Server browser',group:'Shortcuts',key:119,pad:0,defaultKey:119,defaultPad:0}],keys:[[0,'Unbound'],[119,'F8']],pads:[[0,'Unbound']]};
+post(settings);
+assert(!by('rebinds').hidden&&!document.querySelector('.mast').hidden&&getComputedStyle(document.querySelector('.mast')).display!=='none','Settings keeps the browser header and its tabs');
+document.querySelector('[data-tab=favourites]').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/browser','A header tab leaves Settings for the browser: '+sent.at(-1)[0]);
+post(model);
+assert(by('rebinds').hidden&&!by('directory').hidden&&by('listName').textContent==='Favourites','The browser comes back on the tab picked');
+post(settings);by('guideOpen').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/browser','Guide also leaves Settings first');
+post(model);assert(!by('guide').hidden,'and opens once the browser is back');
+// The header's Fluxer button and name; the Guide's topics.
+post({...model,fluxer:{account:'alexr',waiting:false,finishing:false,failed:null,nameFits:true}});
+assert(by('fluxerState').textContent==='Fluxer: alexr'&&by('account').classList.contains('signed'),'The header shows the Fluxer account');
+by('fluxerCard').click();await new Promise(r=>setTimeout(r,10));
+assert(!by('fluxerLink'),'The header has no Fluxer button');
+assert(sent.at(-1)[0]==='/fluxer-community','Join us on Fluxer opens our community');
+assert(by('accountPicture').hidden&&!by('accountInitial').hidden,'No picture yet: the initial shows');
+post({...model,player:'Andy',fluxer:{account:'Andy'}});post({type:'sixm-picture',picture:'data:image/webp;base64,UklGRg=='});
+assert(!by('accountPicture').hidden&&by('accountInitial').hidden&&by('fluxerState').textContent==='Signed in with Fluxer','The Fluxer picture shows once the game sends it');
+post({type:'sixm-picture',picture:'https://example.com/x.png'});
+assert(by('accountPicture').hidden,'Only a picture the game passed as data is shown');
+by('account').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/settings','Signed in, the account button opens Settings');
+post({...model,player:'Andy',fluxer:{account:null}});
+by('account').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/fluxer-account','Signed out, it signs in with Fluxer');
+const before=sent.length;post({...model,player:'Andy',fluxer:{account:null,waiting:true}});
+by('account').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.length===before&&by('fluxerState').textContent==='Signing in to Fluxer…','While signing in, the button waits');
+if(!by('guide').hidden)by('guideBack').click();
+by('guideOpen').click();assert(!by('guide').hidden,'The Guide opens');document.querySelector('[data-topic=servers]').click();
+assert(!document.querySelector('[data-page=servers]').hidden&&document.querySelector('[data-page=start]').hidden,'A Guide topic shows its own page');
+pad('down');assert(!document.querySelector('[data-page=together]').hidden,'Down goes to the next topic');
+pad('back');assert(by('guide').hidden,'B leaves the Guide');
+// Settings > General: each change goes to the game as it is made.
+post({...settings,general:{name:'Alex',autojoin:false,discord:null,updates:true,build:193,updateNote:'',nameplates:true,range:120,ranges:[10,500,10,120],story:false,switching:false,classic:true,onServer:false},fluxer:{account:null}});
+assert(by('generalTab').getAttribute('aria-pressed')==='true'&&!by('generalPanel').hidden,'Settings opens on General');
+assert(by('genDiscordRow').hidden&&by('playersRow').hidden,'No Discord or Players row where there is none');
+by('genAutojoin').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/autojoin'&&sent.at(-1)[1].on===true,'A toggle saves at once');
+by('genStory').click();assert(!by('genModeAsk').hidden,'Story mode asks first');
+by('genModeNo').click();assert(by('genModeAsk').hidden,'and No leaves it');
+document.querySelector('#genFluxer button').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/fluxer-sign-in','Sign in with Fluxer from General');
+by('wheelTab').click();by('wheelOpen').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/wheel','Wheel setup hands over to the classic menu');
+by('generalTab').click();assert(!by('genClassic').closest('[hidden]'),'Classic view is at the bottom of General');
+by('genClassic').click();await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/classic','Switch to Classic view goes to Classic: '+sent.at(-1)[0]);
+post(settings);by('wheelTab').focus();pad('page_down');await new Promise(r=>setTimeout(r,10));
+assert(sent.at(-1)[0]==='/browser','RB in Settings goes on to the Guide: '+sent.at(-1)[0]);
+post({type:'sixm-directory-park'});post({...model,history:[],news:[]});
+assert(by('newsBox').hidden&&by('recentBox').hidden&&by('listName').textContent==='All servers','No history or news: nothing empty is shown, and F8 opens on Servers');
+`,'directory-launcher');
 check('apps/sixm-server/resources/chat/ui/index.html',`
 post({type:'sixm-server-chat',open:true,lines:[],initial:'Keyboard test',history:[]});
 const enter=(opts={})=>new KeyboardEvent('keydown',{bubbles:true,cancelable:true,key:'Enter',...opts});

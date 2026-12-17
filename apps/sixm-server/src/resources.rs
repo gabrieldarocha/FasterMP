@@ -1741,7 +1741,7 @@ impl Host {
         let h = self.handle.clone();
         vm.function("world", "set_max_wanted", move |_, level: Value| {
             let Some(n) = parse_wanted_level(&level) else {
-                return Ok((false, Some("expected a whole number from 0 to 5")));
+                return Ok((false, Some("expected a whole number from 0 to 6")));
             };
             h.set_world(|w| w.max_wanted = Some(n));
             Ok((true, None))
@@ -2003,17 +2003,17 @@ mod wanted_tests {
 register_command("check_world", function()
     local w = world.get()
     assert(w.wanted == true and w.wanted_ai == true, "default wanted")
-    assert(w.max_wanted == 5, "default max_wanted")
+    assert(w.max_wanted == 6, "default max_wanted")
 
     assert(world.set_wanted_ai(false) == true)
     w = world.get()
     assert(w.wanted == false and w.wanted_ai == false, "disabled wanted")
-    assert(w.max_wanted == 5, "default max_wanted preserved")
+    assert(w.max_wanted == 6, "default max_wanted preserved")
 
     assert(world.set_wanted_ai(true) == true)
     w = world.get()
     assert(w.wanted == true and w.wanted_ai == true, "re-enabled wanted")
-    assert(w.max_wanted == 5, "default max_wanted preserved")
+    assert(w.max_wanted == 6, "default max_wanted preserved")
 
     local ok, err = world.set_max_wanted(3)
     assert(ok == true and err == nil, "set_max_wanted(3)")
@@ -2023,17 +2023,17 @@ register_command("check_world", function()
     assert(ok == true and err == nil, "set_max_wanted(0)")
     assert(world.get().max_wanted == 0)
 
-    ok, err = world.set_max_wanted(5)
-    assert(ok == true and err == nil, "set_max_wanted(5)")
-    assert(world.get().max_wanted == 5)
+    ok, err = world.set_max_wanted(6)
+    assert(ok == true and err == nil, "set_max_wanted(6)")
+    assert(world.get().max_wanted == 6)
 
-    for _, bad in ipairs({ -1, 6, 2.5, 0/0, math.huge, "3", true }) do
+    for _, bad in ipairs({ -1, 7, 2.5, 0/0, math.huge, "3", true }) do
         ok, err = world.set_max_wanted(bad)
-        assert(ok == false and err == "expected a whole number from 0 to 5", "reject " .. tostring(bad))
+        assert(ok == false and err == "expected a whole number from 0 to 6", "reject " .. tostring(bad))
     end
     ok, err = world.set_max_wanted(nil)
-    assert(ok == false and err == "expected a whole number from 0 to 5", "reject nil")
-    assert(world.get().max_wanted == 5, "invalid calls keep max_wanted")
+    assert(ok == false and err == "expected a whole number from 0 to 6", "reject nil")
+    assert(world.get().max_wanted == 6, "invalid calls keep max_wanted")
 
     assert(world.set_max_wanted(4) == true)
     assert(world.set_wanted_ai(false) == true)
@@ -2041,7 +2041,7 @@ register_command("check_world", function()
     assert(w.wanted_ai == false and w.max_wanted == 4, "disabling keeps max_wanted")
     assert(world.set_wanted_ai(true) == true)
     assert(world.get().max_wanted == 4, "re-enabling keeps explicit max_wanted")
-    assert(world.set_max_wanted(5) == true)
+    assert(world.set_max_wanted(6) == true)
 end)
 
 register_command("check_zone", function(_, args)
@@ -2063,15 +2063,15 @@ register_command("check_player", function(_, args)
     assert(wanted.clear(99999) == false, "absent player clear")
 
     assert(wanted.get(id) == 0, "initial wanted level")
-    assert(wanted.set(id, 4) == true, "set wanted level")
+    assert(wanted.set(id, 6) == true, "set wanted level")
     assert(wanted.get(id) == 0, "waits for client report without optimistic drift")
     assert(wanted.clear(id) == true, "clear wanted level")
     assert(wanted.get(id) == 0, "cleared wanted level")
 
-    for _, bad in ipairs({ -1, 6, 2.5 }) do
+    for _, bad in ipairs({ -1, 7, 2.5 }) do
         local ok, err = pcall(wanted.set, id, bad)
         assert(
-            ok == false and string.find(tostring(err), "wanted level must be between 0 and 5", 1, true),
+            ok == false and string.find(tostring(err), "wanted level must be between 0 and 6", 1, true),
             "reject " .. tostring(bad)
         )
     end
@@ -2098,7 +2098,7 @@ end)
         let out = resources.console("check_world");
         assert_eq!(out, "", "logs: {:?}", logs.lock().unwrap());
         assert_eq!(server.world().wanted, Some(true));
-        assert_eq!(server.world().max_wanted, Some(5));
+        assert_eq!(server.world().max_wanted, Some(6));
 
         let handle = server.handle();
         assert_eq!(handle.zone_wanted(7), None);

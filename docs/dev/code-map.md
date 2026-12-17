@@ -17,11 +17,15 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `sixm-launcher/src/portable_host.rs`: Embedded host handling.
 - `sixm-list/`: Next.js site outside Cargo; local entry point in dev.js.
 - `sixm-list/app/`: Landing page, server browser, docs and the API routes.
-- `sixm-list/routes/`: Heartbeat, listing and sign-in HTTP handlers.
+- `sixm-list/routes/`: Heartbeat, listing, news and sign-in HTTP handlers.
+- `sixm-list/news.js`: The news the F8 browser shows.
 - `sixm-list/lib/`: Listing logic and request limits.
 - `sixm-list/lib/store.js`: Storage backend implementations.
+- `sixm-list/lib/moderation.js`: Checks and applies moderation.json.
+- `sixm-list/moderation.json`: Maintainers' blocked addresses and listing rules.
 - `sixm-list/test/`: Node API and backend tests.
 - `sixm-list/test/limits.test.js`: Limit tests.
+- `sixm-list/test/moderation.test.js`: Blocking and listing-rule tests.
 - `sixm-list/test/upstash.test.js`: Redis HTTP integration tests.
 - `sixm-server/docker/`: Image, entrypoint and Compose configuration.
 - `sixm-server/src/main.rs`: Server loop, console, listing and headless bot.
@@ -76,6 +80,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `larp-net/src/lib.rs`: Network exports, shared build and tests.
 - `larp-net/src/client.rs`: Connection tasks, state view and history.
 - `larp-net/src/meet.rs`: Introducer and connection coordination.
+- `larp-net/src/ping.rs`: The F8 browser's ping: a QUIC handshake, closed before any hello.
 - `larp-net/src/proto.rs`: Message schema and datagram codecs.
 - `larp-net/src/server.rs`: Admission, zones, authority and relaying.
 - `larp-net/tests/`: Network simulations and timing tests.
@@ -119,7 +124,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `crash_place.rs`: Crash location reports.
 - `crashfix.rs`: Title fault guards.
 - `direct_car.rs`: Vehicle creation queue.
-- `directory/`: Browser, menu kit, rebinding assets and tests.
+- `directory/`: The F8 browser page, menu kit, rebinding assets and tests.
 - `drive.rs`: Driver controls for remote cars.
 - `fatal.rs`: Opt-in terminal fault reports.
 - `fivem.rs`: Compatibility script queries.
@@ -152,7 +157,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `tp.rs`: Teleport staging and visible state.
 - `ui.rs`: egui frame coordination.
 - `ui/`: Console, settings and panel views.
-- `ui/browser.rs`: Browser and name prompt rendering.
+- `ui/browser.rs`: The classic (egui) browser and name prompt.
 - `update.rs`: Client update scheduling and installation.
 - `update_server.rs`: Changing to the build a server asks for, and staying on it.
 - `vehicle_lights.rs`: Vehicle indicators, lights, horn and sirens.

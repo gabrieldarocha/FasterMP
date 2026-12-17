@@ -659,6 +659,12 @@ impl Client {
         )
     }
 
+    /// A game from before [`crate::world::PHONE_HELD`].
+    #[cfg(test)]
+    pub(crate) fn connect_without_phone(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::PHONE_HELD), Ways::usual(), None)
+    }
+
     /// A game from before [`crate::world::COMPACT_VOICE`]: a wideband one still gets each voice frame whole.
     #[cfg(test)]
     pub(crate) fn connect_without_compact_voice(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
@@ -854,7 +860,12 @@ impl Client {
         }
     }
 
-    pub fn send_state(&self, state: PlayerState) {
+    /// The phone in hand goes only to a server that agreed to
+    /// [`crate::world::PHONE_HELD`].
+    pub fn send_state(&self, mut state: PlayerState) {
+        if state.phone.is_some() && lock(&self.view).mod_bits & crate::world::PHONE_HELD == 0 {
+            state.phone = None;
+        }
         let _ = self.cmd.send(Cmd::State(state));
     }
 

@@ -19,6 +19,8 @@ cargo build --release --locked -p sixm-host
 
 It puts the page helper and the free roam mod into `sixm.dll`, as releases have them. The plain `cargo build` above leaves both out: it's enough for the tests, but pages can't open, so F3 shows its simple text menu instead of the usual one.
 
+**Working on the F8 page without a build:** the F8 browser's files (`mods/sixm/src/directory/`) are built into `sixm.dll`. To try edits live, write the absolute path of that folder into `directory-dev.txt` in SixM's data folder. While the file is there, SixM reads the page's files from that folder and loads the page again within a second of a save, even while F8 is open. Delete the file to go back to the built-in page. Only the page's own file names are read. A new file still needs adding to `directory/assets.rs` and a build.
+
 ## What GitHub checks
 
 The commands above run the four packages without the CI timing exclusions. Both workflows run for pull requests and pushes to main.
@@ -49,4 +51,4 @@ $label = Read-Host 'Distinct test label'
 & $server bot "localhost:$port" --name $label --walk --ping 2
 ```
 
-Type `players` in the server console. Expect distinct entries and check the bot output for peer pings. Reusing an identity tests reconnection instead. Replace `--walk` with `--stand` for a stationary sender or `--path <csv>` for repeated recorded movement. See [the bot options](../../apps/sixm-server/src/main.rs) for path fields. Stop the bots, then the test server, with Ctrl+C. Bots exercise [network state](network.md), not game rendering.
+Type `players` in the server console. Expect distinct entries and check the bot output for peer pings. Reusing an identity tests reconnection instead. Replace `--walk` with `--stand` for a stationary sender or `--path <csv>` for repeated recorded movement. `--phone-every <s>` has a bot on foot take its phone out, open the camera, make a call and put it away, `s` seconds each. See [the bot options](../../apps/sixm-server/src/main.rs) for path fields. Stop the bots, then the test server, with Ctrl+C. Bots exercise [network state](network.md), not game rendering.

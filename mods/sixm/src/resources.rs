@@ -2062,6 +2062,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         }
 
         crate::fivem::new_frame();
+        // The phone in the player's hand changed state (phone_held reads it
+        // each tick): told before the frame's tick.
+        if let Some(state) = crate::phone_held::take_change() {
+            rt.fire_all(m, "phone_state", &[Json::from(state), Json::from(crate::phone_held::name(state))]);
+        }
         rt.input(m);
         crate::nui::controller_tick(m);
         let names: Vec<String> = rt.running.keys().cloned().collect();
@@ -4518,6 +4523,12 @@ fn radio_api(vm: &Vm) -> Result<(), String> {
 /// Purely local; what an app does is still the server's to decide.
 fn phone_api(vm: &Vm) -> Result<(), String> {
     vm.function("phone", "available", |_, ()| Ok(crate::game_phone::available()))?;
+    // The phone in the player's hand: its state number (-1 away) and the
+    // state's name, nil for a number not seen yet; nil, nil before the game
+    // has been read.
+    vm.function("phone", "state", |_, ()| {
+        Ok(crate::phone_held::state().map_or((None, None), |s| (Some(s), crate::phone_held::name(s))))
+    })?;
     let owner = vm.name().to_owned();
     vm.function("phone", "take", move |_, (app, on): (String, Option<bool>)| {
         let app = crate::game_phone::parse_app(&app)
@@ -4894,6 +4905,21 @@ mod input_tests {
         assert_eq!(s.read_text("editor"), "y");
         s.feed_text(false, "\r", 0);
         assert!(s.read_text("editor").is_empty());
+    }
+
+    #[test]
+    fn phone_state_gives_the_number_and_the_name_of_a_state_seen() {
+        let vm = Vm::new("phone", Limits::CLIENT, |_| {}).unwrap();
+        super::phone_api(&vm).unwrap();
+        let read = |state| {
+            crate::phone_held::set_read(state);
+            vm.eval("local n, name = phone.state() return tostring(n) .. ' ' .. tostring(name)").unwrap()
+        };
+        assert_eq!(read(None), "nil nil");
+        assert_eq!(read(Some(13)), "13 camera");
+        assert_eq!(read(Some(-1)), "-1 away");
+        assert_eq!(read(Some(7)), "7 nil");
+        crate::phone_held::set_read(None);
     }
 
     fn editor() -> (Vm, Rc<RefCell<Shared>>) {
@@ -6409,9 +6435,9 @@ mod input_tests {
     #[test]
     fn wanted_set_and_set_max_check_bounds_and_release_cap() {
         assert_eq!(wanted_level_arg("wanted.set", 0), Ok(0));
-        assert_eq!(wanted_level_arg("wanted.set", 5), Ok(5));
+        assert_eq!(wanted_level_arg("wanted.set", 6), Ok(6));
         assert!(wanted_level_arg("wanted.set", -1).is_err());
-        assert!(wanted_level_arg("wanted.set", 6).is_err());
+        assert!(wanted_level_arg("wanted.set", 7).is_err());
 
         let owner = "wanted-bounds-test";
         let m = larp_mod_api::Mod::new(&bare_host::API, owner).unwrap();
@@ -6424,15 +6450,18 @@ mod input_tests {
             r#"
             assert(wanted.get() == 0)
             assert(wanted.set(0) == false)
+            assert(wanted.set(6) == false)
             assert(wanted.clear() == false)
             "#,
         )
         .unwrap();
         assert!(vm.load("set_low", "wanted.set(-1)").is_err());
-        assert!(vm.load("set_high", "wanted.set(6)").is_err());
+        assert!(vm.load("set_high", "wanted.set(7)").is_err());
         assert!(vm.load("max_low", "wanted.set_max(-1)").is_err());
-        assert!(vm.load("max_high", "wanted.set_max(6)").is_err());
+        assert!(vm.load("max_high", "wanted.set_max(7)").is_err());
 
+        vm.load("cap_six", "wanted.set_max(6)").unwrap();
+        assert_eq!(crate::combat::wanted_cap_of(owner), Some(6));
         vm.load("cap_on", "wanted.set_max(3)").unwrap();
         assert_eq!(crate::combat::wanted_cap_of(owner), Some(3));
         vm.load("cap_zero", "wanted.set_max(0)").unwrap();

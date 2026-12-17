@@ -8,6 +8,7 @@
 //! at them is the code they were read from.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use larp_mod_api::Guid;
 
@@ -65,38 +66,59 @@ fn holds(at: usize, code: &[u8; 8]) -> bool {
     copy(at, &mut there) && there == *code
 }
 
-static BASE: OnceLock<Option<usize>> = OnceLock::new();
+/// Where the title is: only ever set to one that was found.
+static BASE: OnceLock<usize> = OnceLock::new();
 
-/// Where the title is mapped, if it is the build these addresses are for. The
-/// first answer is kept, that it is not there too.
+/// Memory was looked through for [`title`] once. It isn't again: that takes
+/// long, and a build these addresses aren't for doesn't become one.
+static LOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Where the title is mapped, if it is the build these addresses are for.
+/// Looks through memory the first time only; after that a title not found yet
+/// is one that comes under larp's name, or that [`title_if_there`] finds.
 pub(crate) fn title() -> Option<usize> {
-    *BASE.get_or_init(find_title)
+    title_at_hand().or_else(|| if LOOKED.swap(true, Relaxed) { None } else { title_if_there() })
 }
 
-/// [`title`] for where it may not be mapped yet, as when this mod loads: only
-/// a title that was found is kept.
+/// [`title`] for where it may not be mapped yet, as when this mod loads: looks
+/// through memory each time, until it is found.
 pub(crate) fn title_if_there() -> Option<usize> {
-    if let Some(Some(base)) = BASE.get() { return Some(*base); }
-    let found = find_title();
-    if found.is_some() { let _ = BASE.set(found); }
-    found
+    kept(&BASE, find_title)
+}
+
+/// [`title`] for ticks: one found before, or under larp's name for it. Never
+/// looks through memory.
+pub(crate) fn title_at_hand() -> Option<usize> {
+    kept(&BASE, named)
+}
+
+/// What `slot` has, or what `look` finds now, which is kept. That nothing was
+/// found is not: it may be there the next time.
+fn kept(slot: &OnceLock<usize>, look: impl FnOnce() -> Option<usize>) -> Option<usize> {
+    slot.get().copied().or_else(|| look().map(|found| *slot.get_or_init(|| found)))
+}
+
+fn is_title(base: usize) -> bool {
+    [LOCK, UNLOCK, GUID_OF].iter().all(|(rva, code)| holds(base + rva, code))
+}
+
+/// The title under the name larp and its forks give it.
+fn named() -> Option<usize> {
+    // SAFETY: looks a loaded module up by name.
+    let base = unsafe { GetModuleHandleA(c"larp-image-b99f876b74d4a77f.dll".as_ptr().cast()) };
+    (base != 0 && is_title(base)).then_some(base)
 }
 
 /// Walks all of memory where the title has another name: not for ticks.
 fn find_title() -> Option<usize> {
-    let is = |base: usize| [LOCK, UNLOCK, GUID_OF].iter().all(|(rva, code)| holds(base + rva, code));
-    // SAFETY: looks a loaded module up by name.
-    let named = unsafe { GetModuleHandleA(c"larp-image-b99f876b74d4a77f.dll".as_ptr().cast()) };
-    if named != 0 && is(named) {
-        return Some(named);
-    }
+    if let Some(base) = named() { return Some(base); }
     // Under another name, or mapped by hand.
     let mut at = 0x1_0000;
     let mut last = 0;
     while let Some(r) = query(at) {
         if r.state != 0x1_0000 && r.allocation != last {
             last = r.allocation;
-            if is(last) {
+            if is_title(last) {
                 return Some(last);
             }
         }
@@ -579,4 +601,17 @@ pub(crate) fn ped_drained() -> Option<bool> {
         || !checked(0x1dfae37, &[0xff,0x41,4]) { return None; }
     let q = requests()?;
     Some(word(&q,4) == 0 && word(&q,76) == 0 && records()?.0 == 0)
+}
+
+#[cfg(test)]
+mod found {
+    use super::*;
+
+    #[test]
+    fn a_title_not_there_yet_is_found_later() {
+        let slot = OnceLock::new();
+        assert_eq!(kept(&slot, || None), None);
+        assert_eq!(kept(&slot, || Some(7)), Some(7), "an early miss was kept");
+        assert_eq!(kept(&slot, || panic!("looked again")), Some(7));
+    }
 }

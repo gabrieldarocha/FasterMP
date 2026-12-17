@@ -189,9 +189,54 @@ pub fn fetch(list: &str) -> Result<Vec<Listed>, Error> {
     Ok(serde_json::from_str::<ServerList>(&text)?.servers)
 }
 
+/// A post on the list's news (`/api/news`), for the F8 browser.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct News {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// `YYYY-MM-DD`.
+    #[serde(default)]
+    pub date: String,
+}
+
+#[derive(Deserialize)]
+struct NewsList {
+    #[serde(default)]
+    news: Vec<News>,
+}
+
+/// The list's news, newest first. A list without news (an older one) answers
+/// 404: an error, and the browser shows none.
+pub fn news(list: &str) -> Result<Vec<News>, Error> {
+    let mut r = agent().get(&api(list, "news")).call().map_err(|e| Error::Io(format!("the news: {e}")))?;
+    let status = r.status();
+    let text = r.body_mut().with_config().limit(64 * 1024).read_to_string().map_err(|e| Error::Io(format!("the news: {e}")))?;
+    if !status.is_success() {
+        return Err(Error::Refused(format!("the news: {status}")));
+    }
+    Ok(parse_news(&text)?)
+}
+
+fn parse_news(text: &str) -> Result<Vec<News>, serde_json::Error> {
+    let mut news = serde_json::from_str::<NewsList>(text)?.news;
+    news.retain(|n| !n.title.trim().is_empty());
+    news.truncate(20);
+    Ok(news)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_without_a_title_is_left_out() {
+        let news = parse_news(r#"{"news":[{"title":"A new server browser","body":"F8","date":"2026-12-16"},{"body":"no title"},{"title":" "}],"more":1}"#).unwrap();
+        assert_eq!(news, [News { title: "A new server browser".into(), body: "F8".into(), date: "2026-12-16".into() }]);
+        assert!(parse_news("{}").unwrap().is_empty());
+        assert!(parse_news("[").is_err());
+    }
 
     #[test]
     fn occupancy_respects_names_and_capacity() {
