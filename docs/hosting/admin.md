@@ -34,6 +34,7 @@ not access to the server window. Use Ctrl+C to shut down; `stop` is for a resour
 | `players` | none | Count, IDs, names and shortened public keys. |
 | `admin` | none or `list`; `add <player or fluxer:id>`; `remove <player, full public key or fluxer:id>` | Show admin count, file and online admins; grant to an online player or a Fluxer account; or revoke, including offline by key or account. |
 | `admins` | same as `admin` | Alias for all three operations. |
+| `anticheat` | none, `on`, or `off` | Show whether server-side god mode anticheat is enabled (off by default), or toggle it until restart. Admins and resource-exempt players bypass anticheat. |
 
 ### Machine-readable status
 
@@ -246,7 +247,7 @@ An admin types `/god` in chat to switch god mode on or off for their own
 character, or `/god on` and `/god off`. While it is on, their character can't
 be hurt, by the world or by other players. Chat says whether it is on once
 their game confirms it. Only admins can use it: the server checks, not the
-game. It goes off when the admin leaves, when they are no longer an admin
+game. Admins also bypass server-side god mode anticheat. It goes off when the admin leaves, when they are no longer an admin
 (within a second of `admin remove`) and when the `god` resource stops. Stop
 `god` to turn the command off for everyone. A game too old for it says to
 update SixM.

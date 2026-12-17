@@ -126,6 +126,9 @@ struct Args {
     /// No game people or traffic.
     #[arg(long)]
     no_ambient: bool,
+    /// Turn on server-side god mode anticheat.
+    #[arg(long)]
+    anticheat: bool,
     /// Start a Free Roam world for custom resources.
     #[arg(long, global = true)]
     empty_world: bool,
@@ -621,7 +624,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer, console) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat, args.anticheat), character_names, rules, fluxer, console) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -948,6 +951,15 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
                 _ => "use: wanted [on|off|max 0..5]".into(),
             },
         },
+        "anticheat" => match rest {
+            "" => format!("anticheat: {}", if server.anticheat() { "on" } else { "off" }),
+            "on" | "off" => {
+                let on = rest == "on";
+                server.set_anticheat(on);
+                format!("anticheat: {}", if on { "on" } else { "off" })
+            }
+            _ => "anticheat [on|off]".into(),
+        },
         "players" if rest == "--json" => {
             let players: Vec<_> = server.players().iter().map(|p| {
                 serde_json::json!({"id": p.id, "name": p.name, "key": p.short_key()})
@@ -972,7 +984,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..5] | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | anticheat [on|off] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..5] | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -1096,7 +1108,7 @@ fn serve(
     rates: (u32, u32),
     own_peds: bool,
     held: bool,
-    (wanted, compact_voice, idle): (bool, bool, bool),
+    (wanted, compact_voice, idle, anticheat): (bool, bool, bool, bool),
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
     fluxer: larp_net::server::FluxerOptions,
@@ -1121,7 +1133,7 @@ fn serve(
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
         let mut server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, console, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, console, fluxer: Some(fluxer.clone()), anticheat, ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
@@ -1144,6 +1156,7 @@ fn serve(
             println!("{} builds: same_build=false min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
         }
         println!("{} world: {}", stamp(), show(&server.world()));
+        println!("{} anticheat: {}", stamp(), if server.anticheat() { "on" } else { "off" });
         let check_dir = resource_dir.clone();
         let mut checking: Option<tokio::task::JoinHandle<()>> = None;
         let settings = config::read(&config_path, config_explicit)

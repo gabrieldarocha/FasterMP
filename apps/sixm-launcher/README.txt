@@ -116,4 +116,4 @@ build (-Offline avoids downloads). Release builds require an embedded host;
 the packaging script verifies it. apps/sixm-launcher/host-source.json links
 the exact host source commit. No host binaries are stored in Git.
 
-Official releases: https://github.com/traidy2222/sixm/releases
+Official releases: https://github.com/traidy2222/FasterMP/releases

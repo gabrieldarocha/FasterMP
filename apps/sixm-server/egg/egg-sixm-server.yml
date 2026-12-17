@@ -61,14 +61,14 @@ scripts:
       REF="${GIT_REF:-}"
       if [ -z "$REF" ]; then
         # Empty: the latest release, so the server matches the game players have.
-        REF=$(curl -fsSL https://api.github.com/repos/traidy2222/sixm/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) || REF=""
+        REF=$(curl -fsSL https://api.github.com/repos/traidy2222/FasterMP/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) || REF=""
         if [ -z "$REF" ]; then
           echo "Could not find the latest release. Set Git ref to a tag such as p11.197, or to main."
           exit 1
         fi
       fi
       echo "Building sixm-server from $REF"
-      git clone --depth 1 --branch "$REF" https://github.com/traidy2222/sixm.git "$BUILD_DIR"
+      git clone --depth 1 --branch "$REF" https://github.com/traidy2222/FasterMP.git "$BUILD_DIR"
 
       cd "$BUILD_DIR"
       # The toolchain file also asks for the Windows target; this image's Rust is the same version.

@@ -34,7 +34,7 @@ const RULES: [&str; 3] = [
 
 pub fn basic_rules() -> String {
     format!(
-        "SixM basic rules; also follow your server's rules.\n{}",
+        "FasterMP basic rules; also follow your server's rules.\n{}",
         RULES.join("\n")
     )
 }
@@ -146,7 +146,8 @@ struct Setup {
     note: Option<&'static str>,
 }
 
-const PINK: Tone = Tone::Rgb(255, 105, 180);
+/// FasterMP's lime (`--lime` in `directory/night.css`).
+const LIME: Tone = Tone::Rgb(192, 250, 84);
 const STORY: Tone = Tone::Rgb(190, 140, 255);
 
 #[derive(Default)]
@@ -749,14 +750,17 @@ fn opening_directory(m: &Mod) {
         return hide(m);
     }
     let mut panel = Panel::new(43);
-    panel.row(Band::Title, [(1, "SIXM  /  ONLINE".into(), Tone::Heading)]);
+    panel.row(
+        Band::Title,
+        [(1, "FASTERMP  /  ONLINE".into(), Tone::Heading)],
+    );
     panel.text(
         if with(|s| s.setup.is_some()) {
             "Getting your first-join screen ready..."
         } else {
             "Opening the server browser..."
         },
-        PINK,
+        LIME,
     );
     panel.text("Esc / B  Close", Tone::Dim);
     if m.show_panel(Surface::Menu, &panel) {
@@ -964,7 +968,7 @@ pub fn tick(m: &Mod) {
             crate::directory::Visible::Waiting => opening_directory(m),
             crate::directory::Visible::Released => set_open(m,false),
             crate::directory::Visible::Failed(_) => {
-                crate::ui::notify(&m, "SixM settings needs the browser. Use voice or bind in F9 as a fallback.",5000);
+                crate::ui::notify(&m, "FasterMP settings needs the browser. Use voice or bind in F9 as a fallback.",5000);
                 set_open(m,false);
             }
         }
@@ -1488,7 +1492,7 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
             }
             Action::FluxerCommunity => {
                 let note = match crate::fluxer::open_browser(crate::fluxer::COMMUNITY) {
-                    Ok(()) => ("Opened SixM's Fluxer in your web browser.", Tone::Good),
+                    Ok(()) => ("Opened FasterMP's Fluxer in your web browser.", Tone::Good),
                     Err(_) => ("Could not open your web browser.", Tone::RED),
                 };
                 with(|s| s.note = Some((note.0.into(), note.1)));
@@ -1605,12 +1609,12 @@ fn setup_tick(m: &Mod) {
     let mut p = Panel::new(COLUMNS);
     p.row(
         Band::Title,
-        [(1, "SIXM   /   MULTIPLAYER".into(), Tone::Heading)],
+        [(1, "FASTERMP   /   MULTIPLAYER".into(), Tone::Heading)],
     );
     p.row(
         Band::Meter {
             fill: 1.0,
-            colour: (255, 105, 180),
+            colour: (192, 250, 84),
             thick: 3,
         },
         [],
@@ -1622,10 +1626,10 @@ fn setup_tick(m: &Mod) {
             if entry.is_some() {
                 "CHOOSE A NAME"
             } else {
-                "WELCOME TO SIXM"
+                "WELCOME TO FASTERMP"
             }
             .into(),
-            PINK,
+            LIME,
         )],
     );
     if let Some(entry) = &entry {
@@ -1634,7 +1638,7 @@ fn setup_tick(m: &Mod) {
         p.text("Online or Story Mode. Start with a name.", Tone::Text);
     }
     p.rule();
-    p.row(Band::Plain, [(1, "01   CHARACTER NAME".into(), PINK)]);
+    p.row(Band::Plain, [(1, "01   CHARACTER NAME".into(), LIME)]);
     let field = format!("{}|{}", &input[..cursor], &input[cursor..]);
     p.row(
         Band::Selected,
@@ -1646,13 +1650,13 @@ fn setup_tick(m: &Mod) {
         p.text(note, Tone::Warn);
     }
     p.rule();
-    p.row(Band::Plain, [(1, "02   BASIC RULES".into(), PINK)]);
+    p.row(Band::Plain, [(1, "02   BASIC RULES".into(), LIME)]);
     for r in RULES {
         p.text(r, Tone::Text);
     }
     p.text("Also follow any rules your server posts.", Tone::Dim);
     p.rule();
-    p.row(Band::Plain, [(1, "03   CHAT QUICK GUIDE".into(), PINK)]);
+    p.row(Band::Plain, [(1, "03   CHAT QUICK GUIDE".into(), LIME)]);
     p.text("T opens chat. /help lists available commands.", Tone::Text);
     p.text("/me <action>    /l <nearby message>", Tone::Text);
     p.text("/w <name or #id> <message>    /r <reply>", Tone::Text);
@@ -1705,14 +1709,14 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
     p.row(
         Band::Title,
         [
-            (1, "SIXM  SERVER BROWSER".into(), Tone::Heading),
-            (COLUMNS - 1 - count.len() as u16, count, PINK),
+            (1, "FASTERMP  SERVER BROWSER".into(), Tone::Heading),
+            (COLUMNS - 1 - count.len() as u16, count, LIME),
         ],
     );
     p.row(
         Band::Meter {
             fill: 1.0,
-            colour: (255, 105, 180),
+            colour: (192, 250, 84),
             thick: 3,
         },
         [],
@@ -1736,7 +1740,7 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
         let tone = if old {
             Tone::Dim
         } else if here {
-            PINK
+            LIME
         } else {
             Tone::Heading
         };

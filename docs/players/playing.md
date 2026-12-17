@@ -143,7 +143,7 @@ and press the D-pad direction. A dash means no default.
 | Action ID | What it does | Keyboard | Controller |
 |---|---|---|---|
 | `menu` | Server browser | F8 | RB + Up |
-| `console` | SixM console | F9 | — |
+| `console` | FasterMP console | F9 | — |
 | `ride` | Passenger seat | H | RB + Right |
 | `spawn` | Vehicles and character models | F3 | LB + Left |
 | `chat` | Chat | T | LB + Right |

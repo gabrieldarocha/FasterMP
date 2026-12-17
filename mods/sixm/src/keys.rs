@@ -49,7 +49,7 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
         vk::F8,
         pad::RIGHT_SHOULDER | pad::UP,
     ),
-    (Console, "console", "SixM console", vk::F9, 0),
+    (Console, "console", "FasterMP console", vk::F9, 0),
     (
         Ride,
         "ride",

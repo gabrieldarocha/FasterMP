@@ -99,6 +99,9 @@ holds the id 15 s) and joins again at load. Dying never disconnects: the player 
 - **Puppets** (`puppets.rs`).
   - Every other player becomes an obedient ped. It plays 100 ms behind the newest state, on the sender's
     clock, interpolated between the two states around that moment.
+  - A player whose states come late or seldom plays later, by their own measured delay (`peer_delay.rs`,
+    100 to 250 ms): their send interval plus room for their late states. On foot the body's pose
+    playback keeps its own room. `SIXM_PEER_DELAY=0` turns it off.
   - On foot it is steered with TASK_GO_STRAIGHT_TO_COORD, aimed ahead of where it should be and at the
     sender's pace (walk 1, run 2, sprint 3). More than 6 m off, it is put in place.
 - **Vehicles are synced by their driver.**

@@ -8,7 +8,7 @@
 
 use sixm_egui::egui::{self, Color32, RichText};
 
-use super::browser::{DIM, PINK};
+use super::browser::{DIM, LIME, LINE, PANEL2};
 
 /// The longest line typed.
 const MAX_INPUT: usize = 300;
@@ -54,7 +54,7 @@ pub struct State {
 /// A channel's colour: always the same for the same name.
 fn channel_colour(channel: &str) -> Color32 {
     match channel {
-        "sixm" => PINK,
+        "sixm" => LIME,
         "command" => Color32::from_rgb(230, 230, 235),
         "net" => Color32::from_rgb(120, 190, 255),
         "resources" => Color32::from_rgb(190, 150, 255),
@@ -100,8 +100,8 @@ impl State {
         let height = (screen.height() * 0.45).clamp(260.0, screen.height() - 40.0);
         let rect = egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), height));
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(12, 12, 16, 232));
-        painter.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(2.0, PINK));
+        painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(9, 11, 14, 232));
+        painter.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(2.0, LIME));
 
         let input_id = egui::Id::unique("sixm-console-input");
         let filter_focused = ui
@@ -156,7 +156,7 @@ impl State {
         super::browser::region(ui, rect.shrink2(egui::vec2(14.0, 8.0)), |ui| {
             // The title bar.
             ui.horizontal(|ui| {
-                ui.label(RichText::new("SixM").strong().color(PINK));
+                ui.label(RichText::new("FasterMP").strong().color(LIME));
                 ui.label(RichText::new("console").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
@@ -221,12 +221,12 @@ impl State {
             // The command line.
             ui.add_space(4.0);
             let frame = egui::Frame::new()
-                .fill(Color32::from_rgb(28, 28, 36))
+                .fill(PANEL2)
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(8, 5));
             frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(">").monospace().strong().color(PINK));
+                    ui.label(RichText::new(">").monospace().strong().color(LIME));
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.input)
                             .id(input_id)
@@ -273,8 +273,8 @@ impl State {
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(12, 12, 16, 240))
-                        .stroke(egui::Stroke::new(1.0, Color32::from_gray(60)))
+                        .fill(Color32::from_rgba_unmultiplied(9, 11, 14, 240))
+                        .stroke(egui::Stroke::new(1.0, LINE))
                         .corner_radius(4.0)
                         .inner_margin(8.0)
                         .show(ui, |ui| {
@@ -283,7 +283,7 @@ impl State {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(name.as_str()).monospace().color(if chosen {
-                                            PINK
+                                            LIME
                                         } else {
                                             Color32::WHITE
                                         }),

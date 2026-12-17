@@ -756,7 +756,7 @@ fn clear_replicas(m: &Mod) {
     crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
     crate::tp::disconnected(m);
-    puppets::forget_far_bodies();
+    puppets::forget_connection();
     puppets::purge_streamed(m);
     objects::clear(m);
     crate::vehicle_looks::reset_session();

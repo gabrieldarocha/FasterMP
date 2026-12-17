@@ -195,9 +195,11 @@ fn mime(path: &str) -> &'static str {
 }
 /// What every page is served with. A resource page in the shared stage may be
 /// framed by the stage document only; a page with a view of its own by nobody.
+/// `allow-forms` lets a page's form fire its `submit` event (FiveM pages send
+/// on it); `form-action 'none'` still blocks any form from leaving the page.
 fn page_csp(ancestors: &str) -> String {
     format!(
-        "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}; sandbox allow-scripts allow-same-origin"
+        "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}; sandbox allow-scripts allow-same-origin allow-forms"
     )
 }
 /// The stage document: its own script, the resource frames, nothing else.
@@ -1786,6 +1788,7 @@ mod game_window_tests {
         let framed = page_csp("https://sixmnui.top1-7.localhost");
         assert!(framed.contains("frame-ancestors https://sixmnui.top1-7.localhost;"));
         assert!(page_csp("'none'").contains("frame-ancestors 'none';"));
+        assert!(framed.contains("allow-forms") && framed.contains("form-action 'none';"));
         assert!(STAGE_CSP.contains("script-src 'self';") && !STAGE_CSP.contains("unsafe-eval"));
         assert!(reserved(CONSOLE_PANE) && reserved(DIRECTORY_PANE) && !reserved("chat"));
     }

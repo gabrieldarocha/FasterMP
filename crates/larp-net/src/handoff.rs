@@ -156,7 +156,7 @@ impl Handle {
         let (said, msg) = h.spawn_object(id, ObjectKind::Vehicle, model, pos, heading, auto_place);
         let Some(ServerMsg::Object { mut object }) = msg else { return None };
         let oid = object.id;
-        object.looks = crate::VehicleLooks { version: 1, model, preset: version, ..Default::default() }.checked();
+        object.looks = crate::VehicleLooks { version: 1, model, preset: version, spawn_preset: (version != 0).then_some(version), ..Default::default() }.checked();
         if let Some(stored) = h.objects.get_mut(&oid) { stored.looks = object.looks.clone(); }
         h.grants.insert(oid, Grant { instance: instance.clone(), holder });
         h.tell_zone(zone, 0, &ServerMsg::Object { object });

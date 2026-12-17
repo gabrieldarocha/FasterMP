@@ -24,7 +24,8 @@ use sixm_egui::egui::{
     vec2,
 };
 
-use super::browser::PINK;
+/// The cards keep SixM's pink: they are not a menu.
+const PINK: Color32 = Color32::from_rgb(255, 105, 180);
 
 /// A nameplate to draw this frame.
 #[derive(Clone, Debug, PartialEq)]

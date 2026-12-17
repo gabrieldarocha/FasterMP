@@ -29,7 +29,7 @@ export default function Layout({ children }) {
             <a href="https://fluxer.gg/5G405E0X" rel="noopener">
               Community
             </a>
-            <a href="https://github.com/traidy2222/sixm" rel="noopener">
+            <a href="https://github.com/traidy2222/FasterMP" rel="noopener">
               Source code
             </a>
           </div>

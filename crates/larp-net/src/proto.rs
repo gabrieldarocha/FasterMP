@@ -521,6 +521,12 @@ pub struct VehicleLooks {
     pub extras_mask: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirt_level: Option<u8>,
+    /// The preset a script spawned this car in (`spawn_car` with `version`).
+    /// Only the server sets it, and it stays through every later look, so a
+    /// game whose copy has another kit puts it on before the parts. Older
+    /// games ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_preset: Option<u32>,
 }
 
 impl Default for VehicleLooks {
@@ -534,6 +540,7 @@ impl Default for VehicleLooks {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         }
     }
 }
@@ -560,6 +567,7 @@ impl VehicleLooks {
             parts_complete: self.parts_complete && complete,
             extras_mask: self.extras_mask,
             dirt_level: self.dirt_level,
+            spawn_preset: self.spawn_preset,
         }
     }
 
@@ -692,9 +700,11 @@ impl NetObject {
         if self.owner != owner {
             return LooksCacheResult::Rejected;
         }
-        let Some(looks) = looks.checked() else {
+        let Some(mut looks) = looks.checked() else {
             return LooksCacheResult::Rejected;
         };
+        // The spawn's preset is the server's: what a game sends never sets it.
+        looks.spawn_preset = self.looks.as_ref().and_then(|l| l.spawn_preset);
         if self.kind == ObjectKind::Vehicle && looks.model != self.model {
             return LooksCacheResult::Rejected;
         }
@@ -769,6 +779,7 @@ impl NetObject {
             parts_complete: last.is_none_or(|l| l.parts_complete),
             extras_mask: last.and_then(|l| l.extras_mask),
             dirt_level,
+            spawn_preset: self.looks.as_ref().and_then(|l| l.spawn_preset),
         };
         let Some(canon) = looks.checked() else {
             return Err("no looks given");
@@ -2727,6 +2738,7 @@ mod vehicle_paint_tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         assert_eq!(o.cache_looks(2, v1.clone()), LooksCacheResult::Updated);
         assert_eq!(
@@ -2811,6 +2823,7 @@ mod vehicle_paint_tests {
                 version: u, model: u64::MAX, kit: u, preset: u,
                 parts: (0..n).map(|i| (u - i, u - i)).collect(),
                 parts_complete: false, extras_mask: Some(u), dirt_level: Some(u8::MAX),
+                spawn_preset: None,
             };
             let msg = ClientMsg::VehicleLooks { object: u, looks };
             let size = checked_body(&msg, MAX_MESSAGE).unwrap().len();
@@ -2820,6 +2833,21 @@ mod vehicle_paint_tests {
             assert_eq!(within_looks_budget(&msg, LOOK_BODY, LARGE_LOOKS), n <= 256);
             assert!(!within_looks_budget(&msg, LOOK_BODY + 1, LARGE_LOOKS));
         }
+    }
+
+    #[test]
+    fn a_spawn_preset_stays_through_the_owners_looks_and_only_the_server_sets_it() {
+        let mut car = NetObject { auto_place: false, id: 3, owner: 2, kind: ObjectKind::Vehicle, model: 77, pos: [0.0; 3],
+            heading: 0.0, tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0,
+            looks: VehicleLooks { version: 1, model: 77, preset: 0x99, spawn_preset: Some(0x99), ..Default::default() }.checked() };
+        let full = VehicleLooks { version: 2, model: 77, kit: 0x900, preset: 0x99, parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xC1)], ..Default::default() };
+        assert_eq!(car.cache_looks(2, full), LooksCacheResult::Updated);
+        assert_eq!(car.looks.as_ref().and_then(|l| l.spawn_preset), Some(0x99));
+
+        let mut plain = NetObject { looks: None, ..car.clone() };
+        let claimed = VehicleLooks { version: 1, model: 77, kit: 0x100, preset: 0x10, spawn_preset: Some(0x10), ..Default::default() };
+        assert_eq!(plain.cache_looks(2, claimed), LooksCacheResult::Updated);
+        assert_eq!(plain.looks.and_then(|l| l.spawn_preset), None);
     }
 
     #[test]
@@ -2869,6 +2897,7 @@ mod vehicle_paint_tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         assert_eq!(parked.cache_looks(1, v1.clone()), LooksCacheResult::Rejected);
         assert_eq!(parked.cache_looks(2, VehicleLooks { model: 78, ..v1.clone() }), LooksCacheResult::Rejected);
@@ -2917,6 +2946,7 @@ mod vehicle_paint_tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         assert_eq!(npc.cache_looks(4, cop_car_looks.clone()), LooksCacheResult::Updated);
         assert_eq!(npc.looks, Some(cop_car_looks.canonicalized()));

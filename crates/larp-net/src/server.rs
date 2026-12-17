@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,7 @@ impl BuildPolicy {
     }
 }
 
+mod anticheat;
 mod bans;
 mod things;
 mod host_rules;
@@ -122,6 +124,8 @@ pub struct ServerOptions {
     /// `[console]`: who may use the F9 console's tools (all, by default).
     /// The server refuses a closed `share` and `drop` itself.
     pub console: crate::proto::ConsoleAccess,
+    /// Server-side god mode detection and kick (default: off; opt-in).
+    pub anticheat: bool,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -239,7 +243,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: false }
     }
 }
 
@@ -419,6 +423,8 @@ struct Peer {
     ped_killed_limit: Allowance,
     script_wanted_allowance: Allowance,
     busted_at: Option<Instant>,
+    /// Server-side god mode detector.
+    anticheat: anticheat::GodModeGuard,
 }
 
 /// How far (m) a voice carries.
@@ -717,6 +723,9 @@ struct Hub {
     object_window: ObjectWindow,
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
+    /// Server-side god mode detection and kick (shared atomic so hot paths
+    /// skip taking the admin lock when anticheat is off).
+    anticheat: Arc<AtomicBool>,
     next_id: u32,
     /// Each player's id, by key, for as long as the server runs: a player
     /// who comes back (a game reloaded, crashed or lost its network) gets
@@ -1440,6 +1449,16 @@ impl Server {
         hub(&self.hub).own_peds = own;
     }
 
+    /// Whether server-side god mode anticheat is enabled.
+    pub fn anticheat(&self) -> bool {
+        self.handle().anticheat()
+    }
+
+    /// Turns server-side god mode anticheat on or off and clears in-flight suspicion state.
+    pub fn set_anticheat(&self, enabled: bool) {
+        self.handle().set_anticheat(enabled);
+    }
+
     /// The world now, its clock run on.
     pub fn world(&self) -> World {
         hub(&self.hub).world_now()
@@ -1758,6 +1777,18 @@ impl Handle {
                 send_to(&self.hub, id, msg);
             }
         }
+    }
+
+    /// Sends an event to player `id` only while the connection with that
+    /// number is the one of key `key` (checked as it is sent): what is meant
+    /// for one player never reaches someone given their number later.
+    /// Whether it was sent.
+    pub fn emit_to_key(&self, id: u32, key: &str, name: &str, args: Vec<serde_json::Value>) -> bool {
+        let h = hub(&self.hub);
+        h.peers
+            .get(&id)
+            .filter(|p| p.info.key == key)
+            .is_some_and(|p| p.tx.send(ServerMsg::Event { name: name.to_owned(), args }).is_ok())
     }
 
     /// Sends an event only to peers that negotiated the feature.
@@ -2104,6 +2135,45 @@ impl Handle {
         true
     }
 
+    /// Whether server-side god mode anticheat is enabled.
+    pub fn anticheat(&self) -> bool {
+        hub(&self.hub).anticheat.load(Ordering::Relaxed)
+    }
+
+    /// Turns server-side god mode anticheat on or off and clears in-flight suspicion state.
+    pub fn set_anticheat(&self, enabled: bool) {
+        let mut h = hub(&self.hub);
+        h.anticheat.store(enabled, Ordering::Relaxed);
+        for p in h.peers.values_mut() {
+            p.anticheat.reset();
+        }
+    }
+
+    /// Marks or unmarks player `id` exempt from god mode anticheat on behalf of resource `holder`.
+    pub fn set_anticheat_exempt(&self, holder: &Arc<()>, id: u32, on: bool) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(peer) = h.peers.get_mut(&id) else { return false };
+        peer.anticheat.set_exempt(holder, on, Instant::now());
+        true
+    }
+
+    /// Releases all god mode anticheat exemptions held by resource `holder`.
+    pub fn stop_anticheat_exempt(&self, holder: &Arc<()>) {
+        let now = Instant::now();
+        let mut h = hub(&self.hub);
+        for peer in h.peers.values_mut() {
+            peer.anticheat.release_holder(holder, now);
+        }
+    }
+
+    /// Notes a legitimate script-initiated heal for player `id` so it does not trip combat auto-heal.
+    pub fn note_anticheat_heal(&self, id: u32) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(peer) = h.peers.get_mut(&id) else { return false };
+        peer.anticheat.note_heal(Instant::now());
+        true
+    }
+
     /// Closes player `id`'s connection with `reason`.
     pub fn kick(&self, id: u32, reason: &str) -> bool {
         let conn = hub(&self.hub).peers.get(&id).map(|p| p.conn.clone());
@@ -2181,6 +2251,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
         own_peds: false,
+        anticheat: Arc::new(AtomicBool::new(options.anticheat)),
         next_id: 1,
         ids: std::collections::HashMap::new(),
         peers: BTreeMap::new(),
@@ -3349,6 +3420,7 @@ fn the_door_leaves_out_only_this_machines_own_and_private_addresses() {
 }
 
 async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: Log, max_players: usize, builds: BuildPolicy, roles: Roles) -> Result<(), Error> {
+    let anticheat = hub(&shared).anticheat.clone();
     let from = conn.remote_address();
     let late = || Error::Protocol("did not join in time".into());
     let (mut send, mut recv) = waiting.until(conn.accept_bi()).await.ok_or_else(late)?.map_err(|e| Error::Io(e.to_string()))?;
@@ -3545,11 +3617,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Passed on to the other players, for a link to the profile.
         let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
         h.retire_things(id);
+        let admitted_at = Instant::now();
         let stale = h.peers.insert(id, Peer {
             mobility: Default::default(),
             claimed_key,
             fluxer: account.clone(),
-            admitted_at: Instant::now(),
+            admitted_at,
             session,
             things_ready: Some(false),
             things: things.map(|_| Default::default()),
@@ -3599,6 +3672,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             ped_killed_limit: Allowance::new(Some(PED_KILLED_LIMIT)),
             script_wanted_allowance: Allowance::new(Some(SCRIPT_WANTED_LIMIT)),
             busted_at: None,
+            anticheat: anticheat::GodModeGuard::new(admitted_at),
         });
         // Serialize the tail and initial looks with all later zone updates.
         let tx = &h.peers[&id].tx;
@@ -3891,6 +3965,20 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                         impact.damage = impact.damage.clamp(0, 10_000);
                         if send_to(&shared, owner, ServerMsg::Impact { from: id, impact }) && impact.damage > 0 {
+                            if matches!(impact.target, EntityRef::Player(target) if target == owner)
+                                && anticheat.load(Ordering::Relaxed)
+                            {
+                                // The admins before the hub, as a join takes them: never the other way round.
+                                let admins = roles.read().unwrap_or_else(|e| e.into_inner());
+                                let mut h = hub(&shared);
+                                if h.anticheat.load(Ordering::Relaxed)
+                                    && let Some(victim) = h.peers.get_mut(&owner)
+                                    && !is_admin(&admins, &victim.info.key, victim.fluxer.as_ref())
+                                {
+                                    let rtt = victim.conn.rtt();
+                                    victim.anticheat.on_impact(Instant::now(), impact.damage, rtt);
+                                }
+                            }
                             log(format!("#{id} hit {} for {} ({:?})", impact.target, impact.damage, impact.kind));
                         }
                     }
@@ -3983,6 +4071,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(match killer { Some(k) => format!("#{id} was killed by #{k}"), None => format!("#{id} died") });
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, false) { continue; }
+                        if let Some(p) = h.peers.get_mut(&id) {
+                            p.anticheat.on_died();
+                        }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Died { id, killer, weapon });
                         // The resources hear of it without the hub's lock.
                         // Only a real change of state, within the limit, goes on to them.
@@ -3994,6 +4085,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(format!("#{id} respawned"));
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, true) { continue; }
+                        if let Some(p) = h.peers.get_mut(&id) {
+                            p.anticheat.on_respawned(Instant::now());
+                        }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Respawned { id });
                         // Only after a death they were told of.
                         let heard = h.scripts.clone().filter(|_| deaths.respawned());
@@ -4239,6 +4333,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                     Some(Datagram::State { mut state, .. }) => {
                         moved = Some(Instant::now());
                         let others = {
+                            // The admins before the hub, as a join takes them: never the other way round.
+                            // Skip the read lock altogether when anticheat is off.
+                            let admins = anticheat.load(Ordering::Relaxed).then(|| roles.read().unwrap_or_else(|e| e.into_inner()));
                             let mut h=hub(&shared);
                             let Some(peer)=h.peers.get(&id) else { continue };
                             if peer.conn.stable_id()!=conn.stable_id() || !state.pos.iter().all(|v|v.is_finite())
@@ -4273,6 +4370,27 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 if let Some(clash)=seat_clash(seat_holders(&h.peers),id,car,state.seat,state.flags) {
                                     let n=if clash { &mut h.object_window.driver_conflict_states } else { &mut h.object_window.seat_conflict_states };
                                     *n=n.saturating_add(1);
+                                }
+                            }
+                            if let Some(admins) = admins {
+                                let has_chat = h.resources.contains_key("chat");
+                                let peer = h.peers.get_mut(&id).expect("same locked peer");
+                                let admin = is_admin(&admins, &peer.info.key, peer.fluxer.as_ref());
+                                drop(admins);
+                                if admin {
+                                    peer.anticheat.reset();
+                                } else if anticheat.load(Ordering::Relaxed)
+                                    && let Some(d) = peer.anticheat.on_state(Instant::now(), &state, peer.conn.rtt())
+                                    && peer.anticheat.mark_kicked()
+                                {
+                                    let (target_conn, name) = (peer.conn.clone(), peer.info.name.clone());
+                                    drop(h);
+                                    log(format!("#{id} kicked by anticheat: {}", d.detail()));
+                                    if has_chat {
+                                        broadcast(&shared, id, &anticheat::announcement(&name));
+                                    }
+                                    close_kicked(&target_conn, anticheat::KICK_REASON);
+                                    continue;
                                 }
                             }
                             let peer=h.peers.get_mut(&id).expect("same locked peer");

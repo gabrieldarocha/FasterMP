@@ -121,6 +121,16 @@ normally uses 0, story uses 1. If both in free roam but in different
 zones, ask an admin to use `/zone #id 0`. If you turned player copies off, use F9
 `puppets on`. `/blips on` affects markers, not who shares your zone.
 
+## Other players jump or stutter
+
+Each other player is played a little behind what their game sent, so their
+copy moves between real states. A player with a poor or uneven connection,
+or a game running under 20 fps, is played later than the rest (up to a
+quarter of a second): smoother, but a little behind. If someone's copy
+still jumps, report it with their ping and frame rate. To compare with the
+old fixed timing, start the game with the environment variable
+`SIXM_PEER_DELAY=0`.
+
 ## No sound or microphone
 
 Check Windows' default input and output devices. If you have more than

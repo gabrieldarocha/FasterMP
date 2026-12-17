@@ -32,6 +32,10 @@ first_join = false
 welcome = ""
 # Your own blocked names: one word a line in names.txt beside this file, then true.
 name_filter = false
+# Kick non-admin players detected using god mode (opt-in; set true to enable).
+# Custom resources using client `ped.set({invincible = true})` or combat `health.set`
+# should pair them with server-side `anticheat.exempt` / `anticheat.note_heal`.
+anticheat = false
 
 # The world, the same for everyone in it.
 time = "12:00"     # the time of day at the start, HH:MM
