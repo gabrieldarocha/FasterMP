@@ -145,6 +145,8 @@ doors with a rule change.
 | --- | --- | --- | --- |
 | `SixM.SetDoorLocked` | `id, locked` | Empty-world server only. ID is a 16-digit hex string. True locks, false unlocks, nil releases the rule. Up to 256 explicit rules per server. | `SixM.SetDoorLocked("6812ab5a722ab8ad", true)` |
 | `SixM.IsDoorLocked` | `id` | Empty-world server only. Boolean for the server's lock policy. A closed door can be unlocked. | `SixM.IsDoorLocked("6812ab5a722ab8ad")` |
+| `SixM.SetDoorOpen` | `id, ratio` | Empty-world server only. ID is a 16-digit hex string. Finite open ratio in `-1` to `1` (`1` or `-1` open depending on swing/slide direction, `0` closed), or `nil` to release the rule. Synced to connected and late-joining players; an explicit `SixM.SetDoorLocked(id, true)` lock takes priority. Up to 256 explicit open rules per server. | `SixM.SetDoorOpen("6812ab5a722ab8ad", 1)` |
+| `SixM.GetDoorOpen` | `id` | Empty-world server only. Number (`-1` to `1`) for the server's open-ratio rule, or `nil` when none is set. | `SixM.GetDoorOpen("6812ab5a722ab8ad")` |
 
 ## Client
 

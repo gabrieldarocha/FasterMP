@@ -1344,6 +1344,14 @@ pub fn tick(m: &Mod) {
                 }
                 continue;
             }
+            if let Event::Script { name, args } = &e
+                && name == "sixm:doors_open1"
+            {
+                if empty_world {
+                    crate::door_probe::open_snapshot(m, args);
+                }
+                continue;
+            }
             resources::queue(&e);
             // Pings go every few seconds on their own: `players` shows them.
             // Script events are the resources' (their contents may be private).

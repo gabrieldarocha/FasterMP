@@ -116,6 +116,37 @@ fn door_policy_reaches_late_join_and_clears_on_stop() {
     drop(host);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn door_open_policy_reaches_late_join_and_clears_on_stop() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    server.set_world(|w| w.empty_world = true);
+    let dir = std::env::temp_dir().join(format!("sixm-doors-open-{}-{}", std::process::id(), server.addr.port()));
+    std::fs::create_dir(&dir).unwrap();
+    let resource = dir.join("gate");
+    std::fs::create_dir(&resource).unwrap();
+    std::fs::write(resource.join("resource.toml"), r#"server_scripts = ["server.luau"]"#).unwrap();
+    std::fs::write(resource.join("server.luau"), "SixM.SetDoorOpen('6812ab5a722ab8ad', 1.0)").unwrap();
+    let host = Resources::start(&server, dir.clone(), Admins::default(), |line| println!("{line}"));
+    assert!(host.console("resources").contains("gate"));
+    let client = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    let received = |expected: Json| {
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until {
+            if wait(&client, 50).iter().any(|e| matches!(e, Event::Script { name, args }
+                if name == "sixm:doors_open1" && args.first() == Some(&expected))) { return true; }
+        }
+        false
+    };
+    assert!(received(json!({"6812ab5a722ab8ad": 1.0})));
+    host.console("stop gate");
+    assert!(received(json!({})));
+    drop(client);
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
 fn shipped() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
 }

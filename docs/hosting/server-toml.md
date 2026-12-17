@@ -73,7 +73,7 @@ and stamina is unlimited by default. Resources can set their own stamina drain.
 
 Loaded registered doors default to unlocked where the title exposes its door
 physics. An empty-world server resource can set a per-door lock with
-`SixM.SetDoorLocked`. Higher game script overrides still take priority.
+`SixM.SetDoorLocked` or a synced open ratio with `SixM.SetDoorOpen`. Higher game script overrides still take priority.
 Place [sixm-ipl](../../resources/sixm-ipl/README.md) in your server's resources
 to choose which IPLs to remove.
 
@@ -108,7 +108,7 @@ hide_map_tabs = false
 | `block_shops` | Blocks the stock shop interaction script. |
 | `unlimited_stamina` | Stamina never runs out and its HUD bar is hidden. Resources can set a drain with `SetStaminaDrainMultiplier`. Off, stamina is the game's own and that setting does nothing. |
 | `disable_focus` | Turns off focus (the player's special ability) and hides its HUD bar. |
-| `unlock_doors` | Registered doors default to unlocked. Off, only doors a resource set with `SixM.SetDoorLocked` change. |
+| `unlock_doors` | Registered doors default to unlocked. Off, only doors a resource set with `SixM.SetDoorLocked` or `SixM.SetDoorOpen` change. |
 
 Games from before these parts treat every part as on. The server log's
 world line names the parts that are off.
