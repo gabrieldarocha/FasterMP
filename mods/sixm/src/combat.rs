@@ -2767,7 +2767,8 @@ mod wanted_tests {
 
     #[test]
     fn wanted_helpers_never_hold_combat_mutex_across_reentrant_calls() {
-        use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION, n};
+        use larp_mod_api::natives as n;
+        use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION};
         use std::cell::Cell;
         use std::ffi::{c_char, c_void};
 
@@ -2815,7 +2816,7 @@ mod wanted_tests {
                 }
                 n::RESET_PLAYER_ARREST_STATE
                 | n::SET_POLICE_IGNORE_PLAYER
-                | n::SET_DISABLE_PLAYER_WANTED_LEVEL
+                | n::_SET_DISABLE_PLAYER_WANTED_LEVEL
                 | n::SET_MAX_WANTED_LEVEL
                 | n::GET_ENTITY_COORDS => true,
                 _ => false,
@@ -2909,7 +2910,10 @@ mod wanted_tests {
         assert_eq!(combat().wanted.last_level, 3);
 
         // 5. `apply_wanted`: due deferred lower (`poll_pending_lower` -> `release_clear_hold`).
-        combat().wanted.pending_lower = Some((1, Instant::now() - Duration::from_secs(1)));
+        combat().wanted.pending_lower = Some(PendingLower {
+            target: 1,
+            raise_at: Instant::now() - Duration::from_secs(1),
+        });
         apply_wanted(&m, None, larp_net::world::WANTED, w, false, false, false);
         assert_eq!(FAKE_WANTED.get(), 1);
         assert_eq!(combat().wanted.last_level, 1);

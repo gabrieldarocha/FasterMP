@@ -86,6 +86,12 @@ fn wire_items() -> usize {
 }
 /// A puppet is looked over this often, and items not on yet are tried again.
 const AGAIN: Duration = Duration::from_secs(3);
+/// A placed person is looked over this often while some of its clothes are
+/// not on yet: it is out of sight until they are (`peds.place`).
+const PLACED_AGAIN: Duration = Duration::from_millis(250);
+/// How long after a placed person is first dressed its clothes are first
+/// read: it was found, and its own came off, before this is asked.
+const PLACED_READY: Duration = Duration::from_millis(300);
 /// The normal colour key, put on when no key is wanted.
 const BASE_VARIANT: u32 = 0x44e2_1c90;
 
@@ -574,7 +580,7 @@ pub(crate) fn script_read(m: &Mod) -> Result<own::Look, String> {
 
 /// Takes the clothes and accessories off a ped this game made (a placed
 /// person), never its body, face or hair: what came off, or why none did.
-/// Nothing needs to go back on it: a person SixM made can be made again.
+/// Nothing needs to go back on it: a person FasterMP made can be made again.
 pub(crate) fn strip_ped(ped: Guid) -> Result<strip::Stripped, String> {
     strip::strip(ped, None)
 }
@@ -707,7 +713,8 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
         }
         let bare = dressed.hat.bare;
         dressed.clear_hat(m);
-        *dressed = Dressed { ped: Some(ped), ready: Some(now + Duration::from_secs(1)), placed: dressed.placed, ..Default::default() };
+        let wait = if dressed.placed { PLACED_READY } else { Duration::from_secs(1) };
+        *dressed = Dressed { ped: Some(ped), ready: Some(now + wait), placed: dressed.placed, ..Default::default() };
         dressed.hat.bare = bare;
     }
     let same = dressed.items == items && dressed.variants == variants;
@@ -715,7 +722,8 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     if !same {
         reconcile_queue(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue, ped, items, variants);
     }
-    let full = check_due(now, dressed.ready, same, dressed.checked);
+    let again = if dressed.placed && dressed.verified < items.len() { PLACED_AGAIN } else { AGAIN };
+    let full = check_due(now, dressed.ready, same, dressed.checked, again);
     if !full && (!verifying || dressed.ready.is_some_and(|at| now < at)) { return; }
     let Some(base) = base() else { return };
     if ped_object(base, ped).is_none() { return; }
@@ -872,9 +880,9 @@ fn wanted_variant(item:u32, pairs:&[(u32,u32)]) -> Option<u32> {
     (v != 0 && matches.next().is_none()).then_some(v)
 }
 
-fn check_due(now: Instant, ready: Option<Instant>, same: bool, checked: Option<Instant>) -> bool {
+fn check_due(now: Instant, ready: Option<Instant>, same: bool, checked: Option<Instant>, again: Duration) -> bool {
     ready.is_none_or(|at| now >= at)
-        && (!same || checked.is_none_or(|at| now.saturating_duration_since(at) >= AGAIN))
+        && (!same || checked.is_none_or(|at| now.saturating_duration_since(at) >= again))
 }
 
 #[derive(Default)]
@@ -1278,10 +1286,13 @@ mod tests {
     fn new_ped_waits_even_when_nonempty_outfit_arrived_early() {
         let now = Instant::now();
         let ready = now + Duration::from_secs(1);
-        assert!(!check_due(now, Some(ready), false, None));
-        assert!(check_due(ready, Some(ready), false, None));
-        assert!(!check_due(ready, Some(ready), true, Some(ready)));
-        assert!(check_due(ready + AGAIN, Some(ready), true, Some(ready)));
+        assert!(!check_due(now, Some(ready), false, None, AGAIN));
+        assert!(check_due(ready, Some(ready), false, None, AGAIN));
+        assert!(!check_due(ready, Some(ready), true, Some(ready), AGAIN));
+        assert!(check_due(ready + AGAIN, Some(ready), true, Some(ready), AGAIN));
+        // A placed person not dressed yet is looked over sooner.
+        assert!(!check_due(ready + PLACED_AGAIN / 2, Some(ready), true, Some(ready), PLACED_AGAIN));
+        assert!(check_due(ready + PLACED_AGAIN, Some(ready), true, Some(ready), PLACED_AGAIN));
     }
 
     /// A live puppet of `model` that takes every item, recording what went on.

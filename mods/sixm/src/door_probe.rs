@@ -249,6 +249,21 @@ fn release_open_trial(m: &Mod, trial: &OpenTrial) {
     }
 }
 
+fn open_natives_supported(m: &Mod) -> bool {
+    m.native_exists(SET_DOOR_RATIO)
+        && pool::matches_code(0x3cd6fa1, &[0xc5, 0xfa, 0x10, 0x48, 8, 0x83, 0x78, 0x10, 0])
+        && pool::matches_code(0x2c17f30, &[0x89, 0xca, 0x81, 0xe2, 0, 0, 0x28, 0])
+}
+
+fn set_door_ratio(m: &Mod, id: u64, ratio: f32) -> bool {
+    let args = larp_mod_api::Args::new()
+        .u64(id)
+        .float(ratio)
+        .bool(true)
+        .bool(false);
+    m.call(SET_DOOR_RATIO, &args).is_some()
+}
+
 pub fn open_command(m: &Mod, mut words: impl Iterator<Item = String>) -> Result<String, String> {
     if !crate::story::free(m)
         || !crate::net::view().is_some_and(|view| {
@@ -271,11 +286,7 @@ pub fn open_command(m: &Mod, mut words: impl Iterator<Item = String>) -> Result<
     }
 
     let (base, physics, _, bytes) = registry()?;
-    if !m.native_exists(SET_DOOR_RATIO)
-        || !m.native_exists(OVERRIDE)
-        || !pool::matches_code(0x3cd6fa1, &[0xc5, 0xfa, 0x10, 0x48, 8, 0x83, 0x78, 0x10, 0])
-        || !pool::matches_code(0x2c17f30, &[0x89, 0xca, 0x81, 0xe2, 0, 0, 0x28, 0])
-    {
+    if !open_natives_supported(m) || !m.native_exists(OVERRIDE) {
         return Err("door movement natives unavailable for this game build".into());
     }
     let player = game::player_ped(m).ok_or("player unavailable")?;
@@ -355,12 +366,7 @@ fn request_open(
     if after & 0x00300000 != 0 || after & 0x00280000 == 0x00080000 {
         return format!("game still blocks angle changes (flags {before:08x} -> {after:08x})");
     }
-    let args = larp_mod_api::Args::new()
-        .u64(id)
-        .float(ratio)
-        .bool(true)
-        .bool(false);
-    if m.call(SET_DOOR_RATIO, &args).is_none() {
+    if !set_door_ratio(m, id, ratio) {
         return "door movement native call failed".into();
     }
     format!(
@@ -386,6 +392,9 @@ struct Session {
     open_trial: Option<OpenTrial>,
     open_block_held: BTreeMap<u64, u32>,
     rules: BTreeMap<u64, bool>,
+    open_rules: BTreeMap<u64, f32>,
+    open_applied: BTreeMap<u64, (u32, f32)>,
+    open_unsupported_logged: bool,
     held: BTreeMap<u64, bool>,
     /// Doors without a resource's rule default to unlocked
     /// (`unlock_doors`); without it they stay as the game has them.
@@ -398,6 +407,9 @@ static STATE: Mutex<Session> = Mutex::new(Session {
     open_trial: None,
     open_block_held: BTreeMap::new(),
     rules: BTreeMap::new(),
+    open_rules: BTreeMap::new(),
+    open_applied: BTreeMap::new(),
+    open_unsupported_logged: false,
     held: BTreeMap::new(),
     unlock: true,
     scan_cursor: 0,
@@ -433,6 +445,76 @@ pub fn snapshot(m: &Mod, args: &[serde_json::Value]) {
     STATE.lock().unwrap().rules = rules;
 }
 
+fn decode_open(args: &[serde_json::Value]) -> Option<BTreeMap<u64, f32>> {
+    let [serde_json::Value::Object(map)] = args else {
+        return None;
+    };
+    if map.len() > 256 {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for (id, value) in map {
+        if id.len() != 16 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let id = u64::from_str_radix(id, 16).ok()?;
+        let ratio = value.as_f64()?;
+        if id == 0 || !ratio.is_finite() || !(-1.0..=1.0).contains(&ratio) {
+            return None;
+        }
+        let ratio = if ratio == 0.0 { 0.0 } else { ratio as f32 };
+        if out.insert(id, ratio).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+pub fn open_snapshot(m: &Mod, args: &[serde_json::Value]) {
+    let Some(rules) = decode_open(args) else {
+        m.log("doors: invalid open policy snapshot");
+        return;
+    };
+    let mut state = STATE.lock().unwrap();
+    // Forget applied records for cleared or changed ratios so a later
+    // re-apply runs cleanly even when the same handle stays loaded.
+    state.open_applied.retain(|id, (_, applied)| {
+        rules
+            .get(id)
+            .is_some_and(|want| (*want - *applied).abs() < 1e-4)
+    });
+    state.open_rules = rules;
+}
+
+#[derive(Debug, PartialEq)]
+enum OpenAction {
+    Forget,
+    Keep,
+    Apply(f32),
+}
+
+fn open_ratio_plan(
+    rule: Option<bool>,
+    open_rule: Option<f32>,
+    applied: Option<(u32, f32)>,
+    handle: u32,
+    flags: u32,
+) -> OpenAction {
+    if rule == Some(true) {
+        return OpenAction::Forget;
+    }
+    let Some(want) = open_rule else {
+        return OpenAction::Forget;
+    };
+    if state_bit(flags) || flags & 0x00300000 != 0 || flags & 0x00280000 == 0x00080000 {
+        return OpenAction::Forget;
+    }
+    if applied.is_some_and(|(h, r)| h == handle && (r - want).abs() < 1e-4) {
+        return OpenAction::Keep;
+    }
+    OpenAction::Apply(want)
+}
+
 // Script layer 0 maps to engine layer 7. Select, value and release masks
 // only address bit zero. Never replace a higher layer or copy back saved flags.
 fn change(m: &Mod, id: u64, lock: Option<bool>) -> bool {
@@ -452,12 +534,22 @@ enum Action {
     Set(bool),
     Release,
 }
+fn desired_lock(unlock_doors: bool, rule: Option<bool>, open_rule: Option<f32>) -> Option<bool> {
+    if let Some(lock) = rule {
+        Some(lock)
+    } else if unlock_doors || open_rule.is_some() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn plan(
     held: Option<bool>,
     layer: Option<bool>,
     higher: bool,
     current: bool,
-    desired: bool,
+    desired: Option<bool>,
 ) -> Action {
     if layer.is_some() && held != layer {
         return Action::Forget;
@@ -469,6 +561,13 @@ fn plan(
             Action::Forget
         };
     }
+    let Some(desired) = desired else {
+        return if held.is_some() && held == layer {
+            Action::Release
+        } else {
+            Action::Forget
+        };
+    };
     if layer == Some(desired) {
         return Action::Keep;
     }
@@ -501,14 +600,14 @@ enum MovementOverride {
 
 fn movement_override(
     owns_override: bool,
-    desired_locked: bool,
+    desired: Option<bool>,
     flags: u32,
     script_mask: u32,
 ) -> Option<MovementOverride> {
     if owns_override {
-        return desired_locked.then_some(MovementOverride::Release);
+        return (desired != Some(false)).then_some(MovementOverride::Release);
     }
-    (!desired_locked && flags & OPEN_BLOCK != 0 && script_mask & OPEN_BLOCK == 0)
+    (desired == Some(false) && flags & OPEN_BLOCK != 0 && script_mask & OPEN_BLOCK == 0)
         .then_some(MovementOverride::Clear)
 }
 
@@ -517,9 +616,9 @@ fn update_open_block(
     held: &mut BTreeMap<u64, u32>,
     id: u64,
     door: usize,
-    desired_locked: bool,
+    desired: Option<bool>,
     data: &[u8; 0xa8],
-    loaded: impl FnOnce() -> bool,
+    mut loaded: impl FnMut() -> bool,
 ) -> bool {
     let field = |offset: usize| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
     let handle = field(0x2c);
@@ -530,7 +629,7 @@ fn update_open_block(
         held.remove(&id);
     }
     let script_mask = (7..=12).fold(0, |mask, layer| mask | field(0x40 + layer * 8));
-    match movement_override(owns_override, desired_locked, field(0x34), script_mask) {
+    match movement_override(owns_override, desired, field(0x34), script_mask) {
         Some(MovementOverride::Release) => {
             if open_block_override(m, id, false) {
                 held.remove(&id);
@@ -550,16 +649,27 @@ fn update_open_block(
 #[test]
 fn door_policy_clears_movement_flags_without_overriding_resource_locks() {
     use MovementOverride::*;
-    assert_eq!(movement_override(false, false, 0x01270000, 0), Some(Clear));
-    assert_eq!(movement_override(false, false, 0x01200000, 1), Some(Clear));
-    assert_eq!(movement_override(false, false, 0x01000000, 0), None);
-    assert_eq!(movement_override(false, true, OPEN_BLOCK, 0), None);
     assert_eq!(
-        movement_override(false, false, OPEN_BLOCK, OPEN_BLOCK),
+        movement_override(false, Some(false), 0x01270000, 0),
+        Some(Clear)
+    );
+    assert_eq!(
+        movement_override(false, Some(false), 0x01200000, 1),
+        Some(Clear)
+    );
+    assert_eq!(movement_override(false, Some(false), 0x01000000, 0), None);
+    assert_eq!(movement_override(false, Some(true), OPEN_BLOCK, 0), None);
+    assert_eq!(movement_override(false, None, OPEN_BLOCK, 0), None);
+    assert_eq!(
+        movement_override(false, Some(false), OPEN_BLOCK, OPEN_BLOCK),
         None
     );
-    assert_eq!(movement_override(true, false, 0, OPEN_BLOCK), None);
-    assert_eq!(movement_override(true, true, 0, OPEN_BLOCK), Some(Release));
+    assert_eq!(movement_override(true, Some(false), 0, OPEN_BLOCK), None);
+    assert_eq!(
+        movement_override(true, Some(true), 0, OPEN_BLOCK),
+        Some(Release)
+    );
+    assert_eq!(movement_override(true, None, 0, OPEN_BLOCK), Some(Release));
 }
 
 fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
@@ -578,6 +688,17 @@ fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
     {
         return Err("registry changed".into());
     }
+    let can_open = if state.open_rules.is_empty() {
+        false
+    } else if open_natives_supported(m) {
+        true
+    } else {
+        if !state.open_unsupported_logged {
+            state.open_unsupported_logged = true;
+            m.log("doors: door movement natives unavailable for this game build");
+        }
+        false
+    };
     let mut changes = 0;
     let mut seen = std::collections::BTreeSet::new();
     let mut doors: Vec<_> = entries(&bytes).collect();
@@ -587,7 +708,10 @@ fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
         state.scan_cursor = start;
     }
     for (offset, (id, door)) in doors.into_iter().enumerate() {
-        if state.held.contains_key(&id) || state.open_block_held.contains_key(&id) {
+        if state.held.contains_key(&id)
+            || state.open_block_held.contains_key(&id)
+            || state.open_applied.contains_key(&id)
+        {
             seen.insert(id);
         }
         // Read flags and override masks together. Resolve physics only for changes.
@@ -601,21 +725,25 @@ fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
         let layer = (data[0x78] & 1 != 0).then_some(data[0x7c] & 1 != 0);
         let higher = (8..=12).any(|i| data[0x40 + i * 8] & 1 != 0);
         let rule = state.rules.get(&id).copied();
-        // Without `unlock_doors` only the doors a resource set a lock for
-        // are changed; one the policy already holds still goes its usual way.
-        if rule.is_none()
-            && !state.unlock
+        let open_rule = state.open_rules.get(&id).copied();
+        let desired = desired_lock(state.unlock, rule, open_rule);
+        // Without `unlock_doors` only doors with an active rule — or an
+        // override we still hold that now needs releasing — are visited.
+        if desired.is_none()
             && !state.held.contains_key(&id)
             && !state.open_block_held.contains_key(&id)
+            && !state.open_applied.contains_key(&id)
         {
             continue;
         }
-        let desired = rule.unwrap_or(false);
-        let loaded = || {
-            position(base, physics, door, id).is_some()
-                && object::door_system_get_is_physics_loaded(m, id) == Some(true)
+        let mut loaded_cache = None;
+        let mut loaded = || {
+            *loaded_cache.get_or_insert_with(|| {
+                position(base, physics, door, id).is_some()
+                    && object::door_system_get_is_physics_loaded(m, id) == Some(true)
+            })
         };
-        // Work from the same door snapshot and charge both writes against the scan limit.
+        // Work from the same door snapshot and charge all writes against the scan limit.
         // A lock rule yields the movement flag override as well as setting the lock bit.
         if update_open_block(
             m,
@@ -624,7 +752,7 @@ fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
             door,
             desired,
             &data,
-            loaded,
+            &mut loaded,
         ) {
             if state.open_block_held.contains_key(&id) {
                 seen.insert(id);
@@ -642,35 +770,86 @@ fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
             state_bit(flags),
             desired,
         );
-        let value = match action {
+        match action {
             Action::Forget => {
                 state.held.remove(&id);
-                continue;
             }
-            Action::Keep => continue,
-            Action::Set(lock) => Some(lock),
-            Action::Release => None,
-        };
-        if !loaded() {
+            Action::Keep => {}
+            Action::Set(lock) => {
+                if !loaded() {
+                    continue;
+                }
+                if !change(m, id, Some(lock)) {
+                    return Err("override call failed".into());
+                }
+                state.held.insert(id, lock);
+                seen.insert(id);
+                changes += 1;
+                if changes >= 16 {
+                    state.scan_cursor += offset + 1;
+                    return Ok(());
+                }
+            }
+            Action::Release => {
+                if !loaded() {
+                    continue;
+                }
+                if !change(m, id, None) {
+                    return Err("override call failed".into());
+                }
+                state.held.remove(&id);
+                changes += 1;
+                if changes >= 16 {
+                    state.scan_cursor += offset + 1;
+                    return Ok(());
+                }
+            }
+        }
+        if rule == Some(true) || open_rule.is_none() {
+            state.open_applied.remove(&id);
             continue;
         }
-        if !change(m, id, value) {
-            return Err("override call failed".into());
+        if !can_open {
+            continue;
         }
-        if let Some(lock) = value {
-            state.held.insert(id, lock);
-            seen.insert(id);
-        } else {
-            state.held.remove(&id);
+        if pointer(door) != Some(base + 0x633f2b0) || read(door + 16) != Some(id.to_le_bytes()) {
+            continue;
         }
-        changes += 1;
-        if changes >= 16 {
-            state.scan_cursor += offset + 1;
-            return Ok(());
+        let (Some(handle), Some(after_flags)) = (word(door + 0x2c), word(door + 0x34)) else {
+            continue;
+        };
+        match open_ratio_plan(
+            rule,
+            open_rule,
+            state.open_applied.get(&id).copied(),
+            handle,
+            after_flags,
+        ) {
+            OpenAction::Forget => {
+                state.open_applied.remove(&id);
+            }
+            OpenAction::Keep => {
+                seen.insert(id);
+            }
+            OpenAction::Apply(want) => {
+                if !loaded() {
+                    continue;
+                }
+                if set_door_ratio(m, id, want) {
+                    state.open_applied.insert(id, (handle, want));
+                    seen.insert(id);
+                }
+                changes += 1;
+                if changes >= 16 {
+                    state.scan_cursor += offset + 1;
+                    return Ok(());
+                }
+            }
         }
     }
     state.held.retain(|id, _| seen.contains(id));
     state.open_block_held.retain(|id, _| seen.contains(id));
+    state.open_applied.retain(|id, _| seen.contains(id));
     Ok(())
 }
 
@@ -678,6 +857,8 @@ fn release(m: &Mod, state: &mut Session) {
     if let Some(trial) = state.open_trial.take() {
         release_open_trial(m, &trial);
     }
+    state.open_applied.clear();
+    state.open_unsupported_logged = false;
     let held = std::mem::take(&mut state.held);
     let open_block_held = std::mem::take(&mut state.open_block_held);
     if !held.is_empty() || !open_block_held.is_empty() {
@@ -720,6 +901,7 @@ pub fn disconnected(m: &Mod) {
     let mut state = STATE.lock().unwrap();
     release(m, &mut state);
     state.rules.clear();
+    state.open_rules.clear();
 }
 
 pub fn tick(m: &Mod, empty: bool, unlock: bool) {
@@ -775,17 +957,41 @@ pub fn tick(m: &Mod, empty: bool, unlock: bool) {
 #[test]
 fn door_policy_transitions() {
     use Action::*;
-    assert_eq!(plan(None, None, false, true, false), Set(false));
-    assert_eq!(plan(None, None, false, false, false), Forget);
+    assert_eq!(plan(None, None, false, true, Some(false)), Set(false));
+    assert_eq!(plan(None, None, false, false, Some(false)), Forget);
     assert_eq!(
-        plan(Some(false), Some(false), false, false, true),
+        plan(Some(false), Some(false), false, false, Some(true)),
         Set(true)
     );
-    assert_eq!(plan(Some(true), Some(true), false, true, false), Set(false));
-    assert_eq!(plan(Some(false), Some(false), false, false, false), Keep);
-    assert_eq!(plan(None, Some(true), false, true, false), Forget);
-    assert_eq!(plan(Some(false), Some(false), true, true, false), Release);
-    assert_eq!(plan(Some(false), None, false, true, false), Set(false));
+    assert_eq!(
+        plan(Some(true), Some(true), false, true, Some(false)),
+        Set(false)
+    );
+    assert_eq!(
+        plan(Some(false), Some(false), false, false, Some(false)),
+        Keep
+    );
+    assert_eq!(plan(None, Some(true), false, true, Some(false)), Forget);
+    assert_eq!(
+        plan(Some(false), Some(false), true, true, Some(false)),
+        Release
+    );
+    assert_eq!(plan(Some(false), None, false, true, Some(false)), Set(false));
+    // Releasing the last rule when `unlock_doors = false` restores the game's lock state.
+    assert_eq!(plan(Some(false), Some(false), false, false, None), Release);
+    assert_eq!(plan(Some(true), Some(true), false, true, None), Release);
+    assert_eq!(plan(Some(false), None, false, true, None), Forget);
+    assert_eq!(plan(None, Some(false), false, false, None), Forget);
+}
+
+#[test]
+fn desired_lock_releases_unmanaged_doors_when_unlock_doors_is_off() {
+    assert_eq!(desired_lock(false, None, None), None);
+    assert_eq!(desired_lock(false, None, Some(0.0)), Some(false));
+    assert_eq!(desired_lock(false, Some(true), Some(1.0)), Some(true));
+    assert_eq!(desired_lock(false, Some(false), None), Some(false));
+    assert_eq!(desired_lock(true, None, None), Some(false));
+    assert_eq!(desired_lock(true, Some(true), None), Some(true));
 }
 
 #[test]
@@ -798,4 +1004,79 @@ fn door_snapshot_requires_exact_ids_and_booleans() {
     assert!(decode(&[json!({"6812ab5a722ab8ad":1})]).is_none());
     assert!(decode(&[json!({"invalid":true})]).is_none());
     assert!(decode(&[json!({})]).unwrap().is_empty());
+}
+
+#[test]
+fn door_open_snapshot_requires_exact_ids_and_bounded_ratios() {
+    use serde_json::json;
+    let parsed = decode_open(&[json!({
+        "ffffffffffffffff": 1,
+        "6812ab5a722ab8ad": -0.5,
+        "0000000000000001": -0.0,
+    })])
+    .unwrap();
+    assert_eq!(parsed[&u64::MAX], 1.0);
+    assert_eq!(parsed[&0x6812ab5a722ab8ad], -0.5);
+    assert_eq!(parsed[&1], 0.0);
+    assert!(!parsed[&1].is_sign_negative());
+    assert!(decode_open(&[json!({})]).unwrap().is_empty());
+
+    assert!(decode_open(&[json!({"6812ab5a722ab8ad": true})]).is_none());
+    assert!(decode_open(&[json!({"6812ab5a722ab8ad": "1"})]).is_none());
+    assert!(decode_open(&[json!({"6812ab5a722ab8ad": 1.5})]).is_none());
+    assert!(decode_open(&[json!({"6812ab5a722ab8ad": -1.01})]).is_none());
+    assert!(decode_open(&[json!({"0000000000000000": 1.0})]).is_none());
+    assert!(decode_open(&[json!({"invalid": 1.0})]).is_none());
+    assert!(decode_open(&[json!(1.0)]).is_none());
+
+    let mut too_many = serde_json::Map::new();
+    for i in 1..=257_u64 {
+        too_many.insert(format!("{i:016x}"), json!(1.0));
+    }
+    assert!(decode_open(&[serde_json::Value::Object(too_many)]).is_none());
+}
+
+#[test]
+fn door_open_plan_respects_lock_dedupes_and_reapplies_on_new_handle() {
+    use OpenAction::*;
+    // Explicit lock always takes precedence over an open ratio.
+    assert_eq!(open_ratio_plan(Some(true), Some(1.0), None, 7, 0), Forget);
+    // Cleared open rule forgets applied state.
+    assert_eq!(
+        open_ratio_plan(Some(false), None, Some((7, 1.0)), 7, 0),
+        Forget
+    );
+    // Still locked or movement-blocked: wait/forget until clear.
+    assert_eq!(
+        open_ratio_plan(None, Some(1.0), Some((7, 1.0)), 7, 0x01000001),
+        Forget
+    );
+    assert_eq!(
+        open_ratio_plan(None, Some(1.0), None, 7, OPEN_BLOCK),
+        Forget
+    );
+    assert_eq!(
+        open_ratio_plan(None, Some(1.0), None, 7, 0x00100000),
+        Forget
+    );
+    assert_eq!(
+        open_ratio_plan(None, Some(1.0), None, 7, 0x00080000),
+        Forget
+    );
+    // Unlocked and unblocked: applies once, then keeps for same handle + ratio.
+    assert_eq!(open_ratio_plan(None, Some(1.0), None, 7, 0), Apply(1.0));
+    assert_eq!(
+        open_ratio_plan(None, Some(1.0), Some((7, 1.0)), 7, 0),
+        Keep
+    );
+    // Ratio change re-applies.
+    assert_eq!(
+        open_ratio_plan(None, Some(0.0), Some((7, 1.0)), 7, 0),
+        Apply(0.0)
+    );
+    // New physics handle (re-streamed door) re-applies the same ratio.
+    assert_eq!(
+        open_ratio_plan(None, Some(1.0), Some((7, 1.0)), 8, 0),
+        Apply(1.0)
+    );
 }
