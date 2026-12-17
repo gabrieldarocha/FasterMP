@@ -193,6 +193,7 @@ mod seat;
 mod race_organizers;
 mod list_menu;
 mod game_interaction;
+mod gestures;
 mod game_prompt;
 mod script_lights;
 mod script_markers;

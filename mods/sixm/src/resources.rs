@@ -68,6 +68,14 @@ pub fn holding_input() -> bool {
     HOLDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// The list of interactions shares the input gate with the other menus.
+// Keep its ownership through the release of the key that closed it.
+static GESTURE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn gesture_input() -> bool {
+    GESTURE_INPUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Default)]
 struct Claim {
     /// Native editor (None), or the input generation of the page that asked.
@@ -3262,7 +3270,7 @@ impl Runtime {
         let menu_text = crate::menu::wants_text() && !directory_ready;
         crate::nui::set_suspended(console_open || (menu_open && !directory_ready));
         let nui_capture = crate::nui::captures_game_input();
-        let (capture, text) = {
+        let (other, text) = {
             // Forced release retires input even if the page is still mounted.
             // The ordinary held-control grace below still applies.
             let mut s = self.shared.borrow_mut();
@@ -3277,12 +3285,16 @@ impl Runtime {
         // closed a box is still down that frame, and the title would take
         // it as a press of its own (Esc opens the pause menu).
         // (At most about two seconds, should a key read as stuck down.)
+        let gesture = !other && crate::gestures::choosing();
+        let capture = other || gesture;
         let keep = if capture || !self.capturing {
             self.releasing.reset();
             capture
         } else {
             self.releasing.hold(std::time::Instant::now(), held_controls(m))
         };
+        let owns_input = !other && (gesture || (keep && gesture_input()));
+        GESTURE_INPUT.store(owns_input, std::sync::atomic::Ordering::Relaxed);
         self.capture(m, keep);
         let hidden = self.shared.borrow().pad_hidden.values().fold(0, |all, b| all | b);
         if hidden != self.pad_hidden {
@@ -4842,13 +4854,24 @@ fn car_lights_from(t: &Table) -> Result<crate::car_lights::Lights, String> {
 const INDICATORS: &str = "car.lights: indicators is \"off\", \"left\", \"right\" or \"hazard\"";
 
 /// `voice.radio_held()`, for every resource: true while this player talks on
-/// the radio, that is while the frames being taken go out as radio. A read
-/// only: it takes no input and cannot open the microphone, which only the held
+/// the radio, that is while the frames being taken go out as radio, with either
+/// Radio key; then a second value says which, `"radio"` or `"radio2"`. A read
+/// only: it takes no input and cannot open the microphone, which only a held
 /// Radio key does. False with voice off or no `voice` resource, and with a
 /// server that never armed the key.
 #[cfg(windows)]
 fn radio_api(vm: &Vm) -> Result<(), String> {
-    vm.function("voice", "radio_held", |_, ()| Ok(voice_running() && crate::voice::radio_open()))
+    vm.function("voice", "radio_held", |_, ()| {
+        Ok(radio_read(voice_running(), crate::voice::radio_key()))
+    })
+}
+
+/// What `voice.radio_held()` returns: whether the player talks on the radio, then with which key.
+/// Only `true` comes with a key; `false` has none.
+#[cfg(windows)]
+fn radio_read(running: bool, key: Option<&'static str>) -> (bool, Option<&'static str>) {
+    let key = key.filter(|_| running);
+    (key.is_some(), key)
 }
 
 /// `sound.play(file, opts?)`, `sound.stop(id)`, `sound.move(id, at)` and
@@ -5130,7 +5153,6 @@ mod seat_leave_tests {
 }
 
 #[cfg(test)]
-
 mod door_tests;
 
 #[cfg(test)]
@@ -6919,7 +6941,32 @@ mod input_tests {
             assert(type(voice.radio_held) == "function")
             assert(voice.radio_held() == false)
             assert(voice.radio_held(true) == false, "extra arguments are ignored")
+            local held, key = voice.radio_held()
+            assert(held == false and key == nil, "no key is named while nothing is on the radio")
         "#).unwrap();
+    }
+
+    /// `voice.radio_held()` is `true` for either Radio key, as it was for the one, and its second
+    /// value says which: a script that reads only the first value (#433's) works as it did.
+    #[cfg(windows)]
+    #[test]
+    fn the_radio_read_is_true_for_either_key_and_names_it() {
+        assert_eq!(
+            super::radio_read(true, Some("radio")),
+            (true, Some("radio"))
+        );
+        assert_eq!(
+            super::radio_read(true, Some("radio2")),
+            (true, Some("radio2"))
+        );
+        assert_eq!(super::radio_read(true, None), (false, None));
+        assert_eq!(
+            super::radio_read(false, Some("radio")),
+            (false, None),
+            "no voice resource: no radio"
+        );
+        assert_eq!(super::radio_read(false, Some("radio2")), (false, None));
+        assert_eq!(super::radio_read(false, None), (false, None));
     }
 
     #[test]
