@@ -401,7 +401,7 @@ pub(crate) fn visit(m: &Mod, v: &View, id: u32, notice: String, admin: bool, gro
     let [x,y,z] = if let Some((slot, centre)) = group {
         target::group_slot(centre, s.pos, received.elapsed(), slot)?
     } else {
-        target::destination(s.pos,received.elapsed(),clearance)?
+        target::beside(v, s.pos, received.elapsed(), clearance)?
     };
     let to=Vector3::new(x,y,z);
     start(m, to, &format!("#{}", player.id), group.is_some(), false, admin.then_some(v))?;

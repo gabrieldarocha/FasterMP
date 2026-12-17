@@ -683,6 +683,36 @@
    "tested": true
   },
   {
+   "name": "IS_VEHICLE_SIREN_AUDIO_ON",
+   "hash": "0xc32047aeeaf9e21b",
+   "return_type": "bool",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    }
+   ],
+   "comment": "Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog matches the slots. Whether this reports sound independently of the lights needs an in-game check.",
+   "tested": false
+  },
+  {
+   "name": "SET_VEHICLE_HAS_MUTED_SIRENS",
+   "hash": "0xa8f21f3c1960bf50",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    },
+    {
+     "type": "bool",
+     "name": "muted"
+    }
+   ],
+   "comment": "Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog matches the slots. The effect of unmuting a vehicle with its lights on needs an in-game check.",
+   "tested": false
+  },
+  {
    "name": "SET_VEHICLE_SIREN",
    "hash": "0xbf8db1700ae93dc1",
    "return_type": "void",

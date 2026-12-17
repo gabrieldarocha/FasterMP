@@ -21,6 +21,8 @@ use larp_net::{Client, EntityRef, Impact, ObjectKind, PlayerState, View, flags};
 
 use crate::{puppets, world};
 
+mod street;
+
 /// How often the leader looks for people to share, and a follower for its
 /// own people to clear.
 const SCAN_EVERY: Duration = Duration::from_millis(500);
@@ -166,7 +168,10 @@ struct Npcs {
     taken: u32,
     shared: u32,
     coverage: Option<Coverage>,
+    local_walkers: street::Scan,
     vehicle_source: Option<u32>,
+    /// The assigned street source and when it was first assigned.
+    source_since: Option<(u32, Instant)>,
     last_coverage_report: Option<Instant>,
     /// Empty cars moving near us, and when they were last looked at.
     ghosts: crate::ghost_cars::Watch,
@@ -454,6 +459,22 @@ pub fn authority(players: &[(u32, [f32; 3])], at: [f32; 3]) -> Option<u32> {
         .or_else(|| players.iter().min_by(|a, b| far(&a.1).total_cmp(&far(&b.1))).map(|(id, _)| *id))
 }
 
+// An assignment names the game responsible for new street life. Existing
+// objects keep their own IDs and owners through a change of source.
+fn local_source(me: u32, here: Vector3, assigned: Option<u32>, sample: Option<(Vector3, Duration)>) -> Option<(u32, Vector3)> {
+    let id = assigned?;
+    if id == me { return Some((me, here)); }
+    let (at, age) = sample?;
+    (age <= REPLICA_MAX_AGE && here.distance(at) < larp_net::world::LOCAL_LEAVE
+        && (here.z - at.z).abs() < 6.0).then_some((id, at))
+}
+
+fn source_at(players: &[(u32, [f32; 3])], sources: &[(u32, [f32; 3])], at: Vector3) -> Option<u32> {
+    let pos = [at.x, at.y, at.z];
+    larp_net::world::local_population_owner(pos, sources.iter().copied())
+        .or_else(|| authority(players, pos))
+}
+
 /// A car of ours this close (m) to another game's is the same spot taken
 /// twice: the shared one stays.
 const SAME_SPOT: f32 = 3.5;
@@ -640,32 +661,44 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // A race without traffic, or a server without ambient life, shares none
     // of this game's street life: it is cleared there, not shown.
     let quiet = crate::race::no_street_life(view.world_now().map(|w| w.ambient), !crate::story::active(m));
-    let together = !quiet && (view.population_leader.is_some() || view.population_followers > 0);
+    let together = !quiet && (view.population_source.is_some() || view.population_leader.is_some() || view.population_followers > 0);
     let now = Instant::now();
     let mut players: Vec<(u32, [f32; 3])> = view.states.iter()
         .filter(|(id, (_, at))| **id != me && now.saturating_duration_since(*at) <= OBSERVER_GRACE)
         .map(|(id, (s, _))| (*id, s.pos))
         .collect();
     players.push((me, [here.x, here.y, here.z]));
-    let assigned = view.population_leader.filter(|_| {
-        clearing() && !crate::story::active(m) && view.world_now().is_some_and(|w| w.ambient)
-    });
-    let source_pose = assigned.and_then(|id| view.states.get(&id)).map(|(state, received)| {
+    let local = view.population_source.filter(|_| together);
+    // A local source can itself follow someone in the wider streaming group.
+    // In that case it must still generate traffic on its own street.
+    let remote = local.or(view.population_leader).filter(|id| *id != me);
+    let pose = remote.and_then(|id| view.states.get(&id)).map(|(state, received)| {
         let [x, y, z] = state.pos;
         (Vector3::new(x, y, z), now.saturating_duration_since(*received))
     });
+    let source = local_source(me, here, local, pose);
+    let assigned = remote.filter(|_| {
+        clearing() && !crate::story::active(m) && view.world_now().is_some_and(|w| w.ambient)
+    });
+    let source_pose = pose.filter(|(at, _)| local.is_none() || (here.z - at.z).abs() < 6.0);
     let sample = source_pose.map(|(at, age)| (here.distance(at), age));
-    let leader = vehicle_source(None, assigned, sample);
+    // The server already applies the two distance thresholds. Applying
+    // the older 85 m threshold again would restart local traffic too early.
+    let chosen = assigned.filter(|id| source.is_some_and(|(owner, _)| owner == *id));
+    let leader = chosen.or_else(|| vehicle_source(None, assigned, sample));
     let (traffic_source, old_source, foot) = with(|s| {
         let old_source = s.vehicle_source;
-        s.vehicle_source = vehicle_source(old_source, assigned, sample);
+        s.vehicle_source = chosen.or_else(|| vehicle_source(old_source, assigned, sample));
         let foot = s.coverage.as_ref().is_some_and(|c| c.usable(now, here, leader) && c.foot(now));
         (s.vehicle_source, old_source, foot)
     });
     // With copies waiting for room, the gap they leave is not the game's to
     // fill: its own people would take that room.
     let short = leader.is_some() && crate::crashfix::people_short();
-    let foot = foot || short;
+    // A fresh assignment stops a second generator while the shared
+    // crowd loads. Removing a local walker needs separate evidence.
+    let loading = with(|s| street::source_loading(&mut s.source_since, chosen, now));
+    let foot = street::suppress(loading, foot, short);
     let lanes = [foot, traffic_source.is_some(), traffic_source.is_some()];
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }
@@ -812,23 +845,40 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     with(|s| s.scanned = Some(now));
     // A third of the way between spots further each look.
     let turn = (start.elapsed().as_secs() % 3) as f32 / 3.0;
-    let ours_at = |c: Vector3| authority(&players, [c.x, c.y, c.z]) == Some(me);
+    let mut streets = Vec::new();
+    if let Some((id, p)) = source {
+        streets.push((id, [p.x, p.y, p.z]));
+        for &other in &view.population_adjacent {
+            if let Some((s, seen)) = view.states.get(&other)
+                && now.saturating_duration_since(*seen) <= REPLICA_MAX_AGE {
+                streets.push((other, s.pos));
+            }
+        }
+    }
+    let ours_at = |c: Vector3| source_at(&players, &streets, c) == Some(me);
     let seen_by_others = |c: Vector3| players.iter().any(|(p, q)| *p != me && (q[0] - c.x).hypot(q[1] - c.y) < SEEN);
     let replicas = if together && clearing() {
         realized_population(m, view, now)
     } else { RealizedPopulation::default() };
     let (expected, ready) = traffic_source.map_or(([0; LANES], [0; LANES]), |id| leader_coverage(m, view, &replicas, id, here, now));
     let next = with(|s| Coverage::next(s.coverage.as_ref(), now, here, leader, expected, ready));
-    let new_lanes = [next.foot(now) || short, lanes[MOVING], lanes[PARKED]];
+    let verified = source.filter(|(id, _)| chosen == Some(*id)
+        && street::complete(&next, now, expected[FOOT], ready[FOOT])
+        && crate::race::current_lock().is_none()
+        && world::health(m, player).is_some_and(|hp| hp > 0));
+    let new_lanes = [street::suppress(loading, next.foot(now), short), lanes[MOVING], lanes[PARKED]];
     if new_lanes != lanes || old_source != traffic_source || (traffic_source.is_some() && with(|s| s.last_coverage_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)))) {
         with(|s| s.last_coverage_report = Some(now));
-        let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b}",
+        let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b} street={}",
             ready[FOOT], expected[FOOT], ready[MOVING], expected[MOVING], ready[PARKED], expected[PARKED],
-            u8::from(new_lanes[FOOT]) | (u8::from(new_lanes[MOVING]) << 1) | (u8::from(new_lanes[PARKED]) << 2));
+            u8::from(new_lanes[FOOT]) | (u8::from(new_lanes[MOVING]) << 1) | (u8::from(new_lanes[PARKED]) << 2), chosen.is_some());
         m.log(&status);
         if crate::crash::enabled() { client.emit("sixm:stats", vec![status.into()]); }
     }
-    with(|s| s.coverage = Some(next));
+    let previous = with(|s| {
+        s.coverage = Some(next);
+        std::mem::take(&mut s.local_walkers)
+    });
     // The extra grace prevents new local traffic, but never authorizes
     // cleanup using an old position.
     let vehicle_leader_at = source_pose.filter(|(_, age)| *age <= REPLICA_MAX_AGE).map(|(at, _)| at);
@@ -841,8 +891,10 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         return;
     }
     // People on foot.
+    let mut walkers = street::Scan::default();
     let mut cleared = 0;
     let mut new_foot = 0;
+    let mut candidates = Vec::new();
     for g in crate::low_fps::span("npc_scan", || people_around(m, here, turn)) {
         if !ambient(m, g, player) {
             continue;
@@ -852,9 +904,19 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         if puppets::pending_player_ped(g, model, c) {
             continue;
         }
+        // Fill the limited first batch with people closest to a viewer.
+        let rank = if local == Some(me) { street::priority(&players, me, c) } else { f32::INFINITY };
+        candidates.push((rank, g, model, c));
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, g, model, c) in candidates {
         if !ours_at(c) {
-            // Never retire an actor for an unfulfilled remote spawn.
-            if cleared < CLEAR_MOST && clearing() && near_replica(&replicas.foot, model, c, 1.8) {
+            let replaced = || near_replica(&replicas.foot, model, c, 1.8);
+            if cleared < CLEAR_MOST && clearing() && (if local.is_none() { replaced() } else {
+                verified.is_some_and(|(id, at)| in_authoritative_vehicle_scope(here, at, c)
+                    && (at.z - c.z).abs() < 6. && source_at(&players, &streets, c) == Some(id)
+                    && walkers.removable(&previous, m, id, g, model, now))
+            }) {
                 delete_ambient(m, g);
                 with(|s| s.cleared += 1);
                 cleared += 1;
@@ -873,6 +935,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now);
         new_foot += 1;
     }
+    with(|s| s.local_walkers = walkers);
     if !traffic() {
         return;
     }
@@ -1102,7 +1165,8 @@ pub fn apply(m: &Mod, impact: &Impact, source: Option<Guid>) -> bool {
 pub fn report(view: Option<&View>) -> String {
     let Some(view) = view else { return "not connected".into() };
     let theirs = view.objects.values().filter(|o| o.kind == ObjectKind::Ped && Some(o.owner) != view.id).count();
-    let who = match view.population_leader {
+    let who = match view.population_source.or(view.population_leader) {
+        Some(id) if Some(id) == view.id => "sharing our street with nearby players".into(),
         Some(l) => format!("one world with #{l} and those near"),
         None if view.population_followers > 0 => format!("one world with {} near", view.population_followers),
         None => "nobody near: our world as it is".into(),
@@ -1223,6 +1287,42 @@ mod tests {
         let near = [(2, Vector3::new(SAME_SPOT - 0.1, 0.0, 0.0))];
         assert!(!near_replica(&near, 3, here, SAME_SPOT));
         assert!(near_replica(&near, 2, here, SAME_SPOT));
+    }
+
+    #[test]
+    fn local_population_uses_the_driver_even_when_the_passenger_joined_first() {
+        let players = [(1, [0.; 3]), (2, [1., 0., 0.])];
+        let driver = &players[1..];
+        let at = Vector3::new(5., 0., 0.);
+        assert_eq!(source_at(&players, &[], at), Some(1));
+        assert_eq!(source_at(&players, driver, at), Some(2));
+        // Outside the assignment the established per-spot rule still applies.
+        assert_eq!(source_at(&players, driver, Vector3::new(5., 0., 6.)), Some(1));
+        assert_eq!(source_at(&players, driver, Vector3::new(-199., 0., 0.)), Some(1));
+    }
+
+    #[test]
+    fn local_population_neighbours_agree_at_a_junction() {
+        let players = [(1, [0.; 3]), (2, [100., 0., 0.])];
+        for sources in [players, [players[1], players[0]]] {
+            assert_eq!(source_at(&players, &sources, Vector3::new(50., 0., 0.)), Some(1));
+            assert_eq!(source_at(&players, &sources, Vector3::new(60., 0., 0.)), Some(2));
+        }
+    }
+
+    #[test]
+    fn local_population_stops_using_a_stale_or_distant_street() {
+        let here = Vector3::default();
+        let other = Vector3::new(80., 0., 0.);
+        let at = |age| Some((other, age));
+        assert_eq!(local_source(7, here, Some(7), None), Some((7, here)));
+        assert_eq!(local_source(7, here, Some(9), at(REPLICA_MAX_AGE)), Some((9, other)));
+        assert_eq!(local_source(7, here, None, at(Duration::ZERO)), None);
+        assert_eq!(local_source(7, here, Some(9), None), None);
+        assert_eq!(local_source(7, here, Some(9), at(Duration::from_secs(3))), None);
+        for observer in [Vector3::new(-61., 0., 0.), Vector3::new(80., 0., 6.)] {
+            assert_eq!(local_source(7, observer, Some(9), at(Duration::ZERO)), None);
+        }
     }
 
     #[test]

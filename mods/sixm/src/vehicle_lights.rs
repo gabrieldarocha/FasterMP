@@ -974,6 +974,7 @@ pub struct VehicleLightsApplied {
     siren: Edge,
     siren_state: SirenApply,
     horn: HornRelay,
+    patrol_until: Option<Instant>,
     touched_headlights: bool,
     touched_high_beams: bool,
     touched_indicators: bool,
@@ -997,7 +998,7 @@ impl VehicleLightsApplied {
             self.reset();
             return;
         }
-        if self.horn.is_on() && m.native_exists(STOP_VEHICLE_HORN) {
+        if (self.horn.is_on() || self.patrol_active()) && m.native_exists(STOP_VEHICLE_HORN) {
             m.call(STOP_VEHICLE_HORN, &Args::new().guid(veh));
         }
         if self.touched_headlights {
@@ -1038,13 +1039,43 @@ impl VehicleLightsApplied {
     /// Whether the remote vehicle already received and tracked this exact target on `veh`
     /// and has no active horn slice needing refresh or stale-owner stop.
     pub fn matches_target(&self, veh: Guid, target: Option<VehicleLights>) -> bool {
-        if self.horn.is_on() {
+        if self.horn.is_on() || self.patrol_active() {
             return false;
         }
         match target.map(VehicleLights::sanitized) {
             None => true,
             Some(t) => self.vehicle == Some(veh) && self.last_target == Some(t),
         }
+    }
+
+    pub(crate) fn patrol_active(&self) -> bool {
+        self.patrol_until.is_some()
+    }
+
+    /// Keep a responding copy's native control down across steering changes.
+    /// Each request expires on its own if the copy stops getting stepped.
+    pub(crate) fn patrol_siren(&mut self, m: &Mod, car: Guid, held: bool, now: Instant) -> bool {
+        if self.vehicle != Some(car) || self.horn.is_on() {
+            return false;
+        }
+        if !held {
+            if self.patrol_until.take().is_some() && m.native_exists(STOP_VEHICLE_HORN) {
+                m.call(STOP_VEHICLE_HORN, &Args::new().guid(car));
+            }
+            return false;
+        }
+        if self.patrol_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        const HOLD_MS: i32 = 3000;
+        let played = m.native_exists(PLAY_VEHICLE_HORN_FOR_DURATION)
+            && m.call(
+                PLAY_VEHICLE_HORN_FOR_DURATION,
+                &Args::new().guid(car).int(HOLD_MS),
+            )
+            .is_some();
+        self.patrol_until = played.then(|| now + Duration::from_millis(HOLD_MS as u64 - 300));
+        played
     }
 
     fn now_ms(&mut self, now: Instant) -> f64 {
@@ -1885,6 +1916,8 @@ pub(crate) fn apply(
         .step((target.flags & light_flags::HORN) != 0, now_ms)
     {
         HornAction::Play(dur) => {
+            // The sender's own horn now controls the same channel.
+            applied.patrol_until = None;
             if m.native_exists(PLAY_VEHICLE_HORN_FOR_DURATION) {
                 m.call(
                     PLAY_VEHICLE_HORN_FOR_DURATION,
@@ -2742,6 +2775,78 @@ mod tests {
         }));
         assert!(reset_calls.iter().any(|(h, a)| *h == n::SET_SIREN_WITH_NO_DRIVER && a[2] == 0));
         assert!(reset_calls.iter().any(|(h, a)| *h == SET_VEHICLE_SIREN && a[2] == 0));
+    }
+
+    #[test]
+    fn patrol_sirens_continue_independently_and_release_on_exit() {
+        let m = fake_host::test_mod();
+        let now = Instant::now();
+        let lights = VehicleLights {
+            flags: light_flags::SIREN,
+            siren: 5,
+        };
+        let mut cars = [VehicleLightsApplied::default(); 5];
+        for (i, app) in cars.iter_mut().enumerate() {
+            let car = Guid {
+                low: i as u64 + 1,
+                high: 1,
+            };
+            apply(&m, car, Some(lights), true, app, now);
+            fake_host::take_calls();
+            assert!(app.patrol_siren(&m, car, true, now));
+            let first = fake_host::take_calls();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].0, PLAY_VEHICLE_HORN_FOR_DURATION);
+            assert_eq!(first[0].1[2], 3000);
+            assert!(app.patrol_siren(&m, car, true, now + Duration::from_secs(2)));
+            assert!(fake_host::take_calls().is_empty());
+        }
+        let car = Guid { low: 1, high: 1 };
+        let later = now + Duration::from_millis(2750);
+        assert!(cars[0].patrol_siren(&m, car, true, later));
+        assert_eq!(fake_host::take_calls()[0].0, PLAY_VEHICLE_HORN_FOR_DURATION);
+        cars[0].stop_horn_and_reset(&m, car);
+        assert!(
+            fake_host::take_calls()
+                .iter()
+                .any(|(h, _)| *h == STOP_VEHICLE_HORN)
+        );
+        assert!(!cars[0].patrol_active());
+        assert!(cars[1..].iter().all(VehicleLightsApplied::patrol_active));
+        let other = Guid { low: 2, high: 1 };
+        assert!(!cars[1].patrol_siren(&m, other, false, later));
+        assert!(!cars[1].patrol_siren(&m, other, false, later));
+        let calls = fake_host::take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, STOP_VEHICLE_HORN);
+    }
+
+    #[test]
+    fn patrol_siren_yields_to_an_actual_driver_horn_and_checks_the_handle() {
+        let m = fake_host::test_mod();
+        let car = Guid { low: 1, high: 1 };
+        let other = Guid { low: 2, high: 1 };
+        let now = Instant::now();
+        let mut app = VehicleLightsApplied::default();
+        let lights = VehicleLights {
+            flags: light_flags::SIREN,
+            siren: 5,
+        };
+        apply(&m, car, Some(lights), true, &mut app, now);
+        fake_host::take_calls();
+        assert!(!app.patrol_siren(&m, other, true, now));
+        assert!(fake_host::take_calls().is_empty());
+        assert!(app.patrol_siren(&m, car, true, now));
+        let honk = VehicleLights {
+            flags: lights.flags | light_flags::HORN,
+            ..lights
+        };
+        apply(&m, car, Some(honk), true, &mut app, now);
+        fake_host::take_calls();
+        assert!(!app.patrol_active());
+        assert!(!app.patrol_siren(&m, car, true, now));
+        assert!(!app.patrol_siren(&m, car, false, now));
+        assert!(fake_host::take_calls().is_empty());
     }
 
     #[test]

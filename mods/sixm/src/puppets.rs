@@ -2555,27 +2555,32 @@ const SLEW: f64 = 0.001;
 
 fn sample_body(view: &View, npc: bool, id: u32, history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Duration, trim: f64) -> Option<PlayerState> {
     let newest = &history.back()?.0;
-    if newest.vehicle!=0 || !view.pose_windows.get(&(npc,id)).and_then(|q|q.back())
-        .is_some_and(|p| crate::pose::playback::read(&p.1).is_some()) {
-        crate::pose::playback::reset(npc,id);
-        return sample_at(history,now,lead,trim);
-    }
-    let mut cut = None;
+    let stamped = newest.vehicle == 0 && view.pose_windows.get(&(npc, id)).and_then(|q| q.back())
+        .is_some_and(|p| crate::pose::playback::read(&p.1).is_some());
+    // A distant player can arrive by /tp before their first pose. A spawn
+    // request keeps its original site, so even one frame at the old site matters.
+    let mut start = 0;
     for i in (1..history.len()).rev() {
-        let (a,b) = (&history[i-1].0,&history[i].0);
-        if !same_motion(a,b) || (a.flags ^ b.flags) & (flags::DEAD | flags::RAGDOLL) != 0
-            || b.time < a.time || b.time.wrapping_sub(a.time) > 500
-            || (0..3).any(|k| (b.pos[k] - a.pos[k]).abs() > 6.0 && b.vehicle == 0) {
-            cut = Some(history[i].1);
+        let (a, b) = (&history[i - 1].0, &history[i].0);
+        if !stamped && (npc || !foot_sample(a) || !foot_sample(b)) { break; }
+        let jumped = b.vehicle == 0 && (0..3).any(|k| (b.pos[k] - a.pos[k]).abs() > 6.0);
+        if jumped || stamped && (!same_motion(a, b) || (a.flags ^ b.flags) & (flags::DEAD | flags::RAGDOLL) != 0
+            || b.time < a.time || b.time.wrapping_sub(a.time) > 500) {
+            start = i;
             break;
         }
     }
-    // Never let a pre-wrap or pre-reload clock into the median.
+    // Cut by index: the last departure and first arrival can share a receive time.
     let recent;
-    let history = if let Some(start)=cut {
-        recent = history.iter().filter(|(_,t)|*t>=start).copied().collect::<VecDeque<_>>();
+    let history = if start != 0 {
+        recent = history.range(start..).copied().collect::<VecDeque<_>>();
         &recent
-    } else {history};
+    } else { history };
+    if !stamped {
+        crate::pose::playback::reset(npc, id);
+        return sample_at(history, now, lead, trim);
+    }
+    let cut = (start != 0).then_some(history[0].1);
     let offset = offset_of(history, now);
     let cursor = crate::pose::playback::cursor(view,npc,id,now, -offset * 1000., newest.vehicle != 0, cut);
     match cursor {
@@ -7814,6 +7819,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn on_foot_teleport_uses_the_arrival_before_new_poses() {
+        let id = 19302;
+        let start = Instant::now();
+        let now = start + Duration::from_millis(100);
+        let old = PlayerState { time: 0, health: 100, model: 1, pos: [1000., 0., 1.], ..Default::default() };
+        let here = PlayerState { time: 100, pos: [2., 0., 1.], ..old };
+        let mut history = VecDeque::from([(old, start), (here, now)]);
+        let mut view = View::default();
+        let play = |view: &View, history: &VecDeque<_>, at, npc| {
+            sample_body(view, npc, id, history, at, Duration::ZERO, 0.).unwrap()
+        };
+        // Distant players send states without poses. The very first local
+        // request must be at the destination, even with playback delay.
+        assert_eq!(play(&view, &history, now, false).pos, here.pos);
+        assert_eq!(play(&view, &history, now + DELAY / 2, false).pos, here.pos);
+        assert_eq!(play(&view, &history, now, true).pos, old.pos);
+        // The last departure and first arrival can share a receive time.
+        history.insert(1, (PlayerState { time: 50, ..old }, now));
+        assert_eq!(play(&view, &history, now, false).pos, here.pos);
+
+        // A stamped pose from before the trip can still be in the window.
+        // SXR2 at sender time zero, with the stamp's check byte in slots 32..40.
+        let mut packet = b"SXR2".to_vec();
+        packet.extend(old.model.to_le_bytes());
+        packet.extend(40u16.to_le_bytes());
+        packet.extend(0u32.to_le_bytes());
+        packet.extend([255; 5]);
+        for i in 0..40 {
+            packet.extend([0, 0, 0, 0, 0, (((0xd1u64 << 32) >> i) as u8 & 1) << 7]);
+        }
+        packet.push(0);
+        assert_eq!(crate::pose::playback::read(&packet), Some(0));
+        view.pose_windows.insert((false, id), std::sync::Arc::new(VecDeque::from([(1, packet.into(), start)])));
+        let before = VecDeque::from([(old, start)]);
+        assert_eq!(play(&view, &before, start, false).pos, old.pos);
+        assert_eq!(play(&view, &history, now, false).pos, here.pos);
+        crate::pose::playback::reset(false, id);
     }
 
     #[test]

@@ -37,6 +37,26 @@ pub const STATION_AUDIO: u32 = 4096;
 pub const PHONE_HELD: u32 = 8192;
 /// Extended wanted/police AI controls, arrest interception, and ped-kill events.
 pub const WANTED: u32 = 16384;
+/// Accept a server-selected source for nearby pedestrians and traffic.
+pub const LOCAL_POPULATION: u32 = 32768;
+/// The held player's visual pose during a close-range grapple.
+pub const GRAPPLE: u32 = 524288;
+
+/// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
+/// The separate leave distance keeps the source stable near the boundary.
+pub const LOCAL_JOIN: f32 = 120.;
+pub const LOCAL_LEAVE: f32 = 140.;
+
+/// Use the same rule before offering an NPC or car and when admitting it.
+/// Streets can overlap. A bridge above one can have a different source.
+pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, [f32; 3])>) -> Option<u32> {
+    sources.filter_map(|(id, p)| {
+        let dz = p[2] - at[2];
+        let d2 = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + dz * dz;
+        (dz.abs() < 6. && d2 < 200. * 200.).then_some((id, d2))
+    }).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))).map(|(id, _)| id)
+}
+
 // Reserve the message bits without enabling them in either handshake.
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
@@ -52,9 +72,11 @@ const ENABLED: u32 = SHOVE
     | STREAM_FILES
     | STATION_AUDIO
     | PHONE_HELD
-    | WANTED; // MAP stays off
+    | WANTED
+    | LOCAL_POPULATION
+    | GRAPPLE; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 16] = [
+const FEATURES: [u32; 18] = [
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -69,8 +91,10 @@ const FEATURES: [u32; 16] = [
     STATION_AUDIO,
     PHONE_HELD,
     WANTED,
+    LOCAL_POPULATION,
     PATROL_RETURN,
     EMERGENCY_VEHICLES,
+    GRAPPLE,
 ];
 
 /// The Police category also contains story characters. Only the dispatch
@@ -226,8 +250,12 @@ mod tests {
                     | STATION_AUDIO
                     | PHONE_HELD
                     | WANTED
+                    | LOCAL_POPULATION
+                    | GRAPPLE
             )
         );
+        assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
+        assert_eq!(accepted(Some(GRAPPLE)), Some(GRAPPLE));
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
@@ -275,6 +303,8 @@ mod tests {
                     | STATION_AUDIO
                     | PHONE_HELD
                     | WANTED
+                    | LOCAL_POPULATION
+                    | GRAPPLE
             )
         );
     }

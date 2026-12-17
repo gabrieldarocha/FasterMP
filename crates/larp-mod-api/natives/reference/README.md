@@ -56,7 +56,7 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [UIEVENTS](UIEVENTS.md) | 19 | 3 | 0 | 0 |
 | [UILOG](UILOG.md) | 6 | 2 | 0 | 0 |
 | [UNLOCK](UNLOCK.md) | 6 | 4 | 0 | 0 |
-| [VEHICLE](VEHICLE.md) | 623 | 155 | 29 | 4 |
+| [VEHICLE](VEHICLE.md) | 623 | 157 | 31 | 4 |
 | [VOLUME](VOLUME.md) | 98 | 19 | 0 | 1 |
 | [WATER](WATER.md) | 10 | 3 | 0 | 0 |
 | [WEAPON](WEAPON.md) | 215 | 64 | 8 | 0 |

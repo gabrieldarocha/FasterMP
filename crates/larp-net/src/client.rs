@@ -141,6 +141,7 @@ pub struct View {
     /// Shared car, other occupant, stars, receipt time. Expires on the client.
     pub shared_wanted: Option<(u32, u32, u8, Instant)>,
     pub shove_poses: HashMap<u32,(u32,u32)>,
+    pub held: crate::grapple::Held,
     pub map_snapshot:crate::world::Mirror,
     pub id: Option<u32>,
     /// Everyone else, by id.
@@ -213,6 +214,9 @@ pub struct View {
     pub population_leader: Option<u32>,
     /// While ours: how many players near us show clones of our people.
     pub population_followers: u32,
+    /// The local street population source, or no override of the wide group.
+    pub population_source: Option<u32>,
+    pub population_adjacent: Vec<u32>,
 }
 
 impl View {
@@ -254,6 +258,7 @@ impl View {
         self.history.remove(&id);
         self.poses.remove(&id);
         self.shove_poses.remove(&id);
+        self.held.forget(id);
         self.pose_windows.remove(&(false,id));
         self.player_radios.remove(&id);
         self.looks.remove(&id);
@@ -470,6 +475,7 @@ enum Cmd {
     Ping(u32),
     State(PlayerState),
     Pose(u32, Vec<u8>),
+    Grapple(crate::grapple::Frame),
     ObjectPose(u32, u32, Vec<u8>),
     ThingAt(crate::proto::ThingMotion),
     Radio(EntityRef, u32, VehicleRadio),
@@ -735,6 +741,26 @@ impl Client {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn connect_without_grapple(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::GRAPPLE),
+            },
+            Ways::usual(),
+            None,
+        )
+    }
+
     /// A game from before [`crate::world::COMPACT_VOICE`]: a wideband one still gets each voice frame whole.
     #[cfg(test)]
     pub(crate) fn connect_without_compact_voice(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
@@ -750,6 +776,26 @@ impl Client {
                 things: false,
                 share: false,
                 mod_v1: crate::world::offer_without(crate::world::COMPACT_VOICE),
+            },
+            Ways::usual(),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_without_local_population(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::LOCAL_POPULATION),
             },
             Ways::usual(),
             None,
@@ -899,6 +945,10 @@ impl Client {
     /// Our ped's body pose, counted by `seq`.
     pub fn send_pose(&self, seq: u32, pose: Vec<u8>) {
         let _ = self.cmd.send(Cmd::Pose(seq, pose));
+    }
+
+    pub fn send_grapple(&self, frame: crate::grapple::Frame) {
+        let _ = self.cmd.send(Cmd::Grapple(frame));
     }
 
     /// Where a thing we let go of is now, while it moves.
@@ -1240,9 +1290,17 @@ async fn run(
     let to = conn.remote_address();
     lock(&view).server = tls::peer_fingerprint(&conn);
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
+    // The relay can serve peers with playback support. Until the game can
+    // render the held player, only the protocol tests opt in here.
+    #[cfg(not(test))]
+    let non_test_withheld = crate::world::GRAPPLE;
+    #[cfg(test)]
+    let non_test_withheld = 0;
+    // What we left out of the offer stays off whatever the reply says.
     let offered_mod_v1 = offer
         .mod_v1
         .map(|bits| {
+            let bits = bits & !non_test_withheld;
             if downloads.is_some() {
                 bits
             } else {
@@ -1332,6 +1390,7 @@ async fn run(
     let _ = events.send(Event::Connected { id, players: players.len() });
 
     let compact_poses = lock(&view).mod_bits & crate::world::COMPACT_POSE != 0;
+    let grapple = lock(&view).mod_bits & crate::world::GRAPPLE != 0;
     let compact_states = lock(&view).mod_bits & crate::world::COMPACT_STATE != 0;
     let wanted_enabled = lock(&view).mod_bits & crate::world::WANTED != 0;
     let out = Outbox::new(conn.clone(), Duration::ZERO);
@@ -1381,6 +1440,11 @@ async fn run(
                 }
                 Some(Cmd::Pose(seq, pose)) => {
                     out.send(Kind::Pose(Thing::Player(0)), crate::proto::encode_pose(0, seq, &pose).into());
+                }
+                Some(Cmd::Grapple(frame)) => {
+                    if grapple && frame.actor == id && let Some(bytes) = frame.encode() {
+                        let _ = conn.send_datagram(bytes.into());
+                    }
                 }
                 Some(Cmd::ObjectPose(id, seq, pose)) => {
                     out.send(Kind::Pose(Thing::Object(id)), crate::proto::encode_object_pose(id, seq, &pose).into());
@@ -1458,6 +1522,11 @@ async fn run(
                 }
                 Some(ServerMsg::Left { id }) => {
                     let mut v = lock(&view);
+                    if v.population_source == Some(id) {
+                        v.population_source = None;
+                        v.population_adjacent.clear();
+                    }
+                    v.population_adjacent.retain(|other| *other != id);
                     v.remember_departure(id);
                     v.clear_peer_samples(id);
                     drop(v);
@@ -1551,9 +1620,16 @@ async fn run(
                     drop(v);
                     let _ = events.send(Event::Removed(object));
                 }
-                Some(ServerMsg::Population { leader, followers }) => {
+                Some(ServerMsg::Population { leader, followers, source, adjacent }) => {
                     let mut v = lock(&view);
                     (v.population_leader, v.population_followers) = (leader, followers);
+                    v.population_source = source.filter(|&owner| {
+                        v.mod_bits & crate::world::LOCAL_POPULATION != 0
+                            && (v.id == Some(owner) || v.players.contains_key(&owner))
+                    });
+                    v.population_adjacent = if v.population_source.is_some() {
+                        adjacent.into_iter().filter(|id| v.players.contains_key(id)).collect()
+                    } else { Vec::new() };
                 }
                 Some(ServerMsg::WantedSet { level }) => {
                     if wanted_enabled {
@@ -1577,6 +1653,14 @@ async fn run(
                 Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
                     if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
                         lock(&view).heard_voice(from, seq, frame);
+                    }
+                }
+                Ok(bytes) if grapple && bytes.first() == Some(&crate::grapple::TAG) => {
+                    if let Some(frame) = crate::grapple::Frame::decode(&bytes) && frame.target == id {
+                        let mut v = lock(&view);
+                        if v.players.contains_key(&frame.actor) {
+                            v.held.receive(frame, Instant::now());
+                        }
                     }
                 }
                 Ok(bytes) if compact_poses && bytes.first() == Some(&crate::compact_pose::TAG) => {

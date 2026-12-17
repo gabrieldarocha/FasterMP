@@ -74,9 +74,23 @@ fn turn(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
     [r[0], r[1], r[2], v[3]]
 }
 
+// Conjugation is an inverse only for a unit turn. Otherwise turning a
+// displacement also multiplies its length by the squared norm.
+fn unit(q: [f32; 4]) -> Option<[f32; 4]> {
+    let n = q.iter().map(|x| x*x).sum::<f32>();
+    (0.8..1.2).contains(&n).then(|| {
+        let length = n.sqrt();
+        q.map(|v| v / length)
+    })
+}
+
+fn valid_joint((q, t): &Local) -> bool {
+    unit(*q).is_some() && t[..3].iter().all(|v| v.is_finite())
+}
+
 /// `child` against `parent`: (rotation, place).
 fn local(parent: &Bone, child: &Bone) -> ([f32; 4], [f32; 4]) {
-    let back = conj(parent.q);
+    let Some(back) = unit(parent.q).map(conj) else { return ([0.; 4], [0.; 4]) };
     let d = [child.t[0] - parent.t[0], child.t[1] - parent.t[1], child.t[2] - parent.t[2], child.t[3]];
     (mul(back, child.q), turn(back, d))
 }
@@ -189,7 +203,18 @@ fn unpack(b: &[u8], shared: usize) -> Option<Pose> {
     let mut q = vec![None; shared];
     for (i, slot) in q.iter_mut().enumerate() {
         if mask[i / 8] & (1 << (i % 8)) != 0 {
-            *slot = Some(unpack_quat(b.get(cursor..cursor + 6)?));
+            let packed = b.get(cursor..cursor + 6)?;
+            let q = unpack_quat(packed);
+            // The omitted component was the largest. An older sender packed
+            // without normalising, so a near-tie can come back with it a
+            // little smaller: such a joint is dropped on its own, never the
+            // whole pose and its clip drive. The four root joints are
+            // required, so an impossible root still rejects the frame.
+            if q.iter().any(|v| !v.is_finite()) { return None; }
+            let largest = q[usize::from(packed[0] & 3)];
+            let odd = q.iter().any(|v| v.abs() > largest + 0.01);
+            if odd && i < 4 { return None; }
+            *slot = if odd { None } else { Some(q) };
             cursor += 6;
         } else if i < 4 { return None }
     }
@@ -375,6 +400,12 @@ impl Bones {
         !self.driven(i) && self.animated.get(i).is_some_and(|d| d.load(Ordering::Relaxed))
     }
 
+    fn writable(&self, i: usize, npc: bool) -> bool {
+        // Writing an unknown slot before learned() reads it would count our
+        // own write as proof that an animation owns that bone.
+        if npc || i < 4 { !self.driven(i) } else { self.animated(i) }
+    }
+
     /// Whether enough was seen to tell a driven bone.
     fn known(&self) -> bool {
         self.seen.load(Ordering::Relaxed) >= STEPS_TO_KNOW
@@ -420,6 +451,17 @@ fn is_set(v: [u32; 4]) -> bool {
     v[0] != u32::MAX
 }
 
+fn player_offset(i: usize, game: [f32; 4], remote: [f32; 3]) -> bool {
+    if i < 2 {
+        return remote.iter().map(|v| v*v).sum::<f32>() <= 1.6 * 1.6;
+    }
+    // The local rig supplies the proportions. Allow small translations
+    // (up to 15% or the movement threshold), never replace a rest slot.
+    let len2 = game[..3].iter().map(|x| x*x).sum::<f32>();
+    let delta2 = (0..3).map(|k| (remote[k] - game[k]).powi(2)).sum::<f32>();
+    len2.is_finite() && delta2 <= (0.15 * 0.15 * len2).max(SHIFTED * SHIFTED)
+}
+
 /// Writes `target`'s pose into the pose data of its skeleton.
 ///
 /// # Safety
@@ -439,7 +481,7 @@ unsafe fn write(skeleton: usize, frame: usize, map: usize, target: &Target) {
         if weight <= 0.0 { return }
         let mut assigned = false;
         for i in 0..shared {
-            if target.bones.driven(i) { continue }
+            if !target.bones.writable(i, target.npc) { continue }
             let Some(q) = target.to.rotation(&target.from, i, t, now) else { continue };
             if let Some(slot) = slots(frame, map, i).0 {
                 let q = if weight < 1. {
@@ -453,10 +495,11 @@ unsafe fn write(skeleton: usize, frame: usize, map: usize, target: &Target) {
             }
         }
         for &(i, _) in &target.to.t {
-            if target.bones.driven(i) { continue }
+            if !target.bones.writable(i, target.npc) { continue }
             if let (Some(v), Some(slot)) = (target.to.position(&target.from, i, t), slots(frame, map, i).1) {
+                let game = slot.read_unaligned();
+                if !target.npc && !player_offset(i, game, v) { continue }
                 let v: [f32;3] = if weight < 1. {
-                    let game = slot.read_unaligned();
                     if !game[..3].iter().all(|x|x.is_finite()) { continue }
                     std::array::from_fn(|k|game[k]+(v[k]-game[k])*weight)
                 } else {v};
@@ -646,10 +689,13 @@ fn sample(me: Guid) -> Option<Sample> {
             if shared == 0 { return None }
             let bones = std::slice::from_raw_parts((buffer + 48 * (n + 1)) as *const Bone, n);
             let parents: Vec<Option<usize>> = (0..shared).map(|i| parent(skeleton, shared, i)).collect();
-            let locals = (0..shared).map(|i| match parents[i] {
+            let locals: Vec<_> = (0..shared).map(|i| match parents[i] {
                 Some(p) => local(&bones[p], &bones[i]),
                 None => (bones[i].q, bones[i].t),
             }).collect();
+            // These four turns are mandatory on the wire. An unset
+            // quaternion would otherwise decode as a valid rotation.
+            if !locals.iter().take(4).all(valid_joint) { return None }
             let mut reach = vec![0f32; shared];
             for i in 0..shared {
                 let mut a = parents[i];
@@ -751,7 +797,7 @@ fn select(in_play: &[bool], reach: &[f32], recent: &[f32], roots: usize, cap: us
 /// knelt there).
 fn encode(model: u64, print: u32, m: &Motion, worth: &[bool], most: usize) -> Vec<u8> {
     let shared = m.previous.len();
-    let worth = |i: usize| worth.get(i).copied().unwrap_or(true);
+    let worth = |i: usize| worth.get(i).copied().unwrap_or(true) && valid_joint(&m.previous[i]);
     let shifted: Vec<bool> = m.shifted.iter().enumerate().map(|(i, &s)| s && worth(i)).collect();
     let placed = select(&shifted, &m.reach, &m.translation, 2, 6);
     let mask = shared.div_ceil(8);
@@ -761,7 +807,7 @@ fn encode(model: u64, print: u32, m: &Motion, worth: &[bool], most: usize) -> Ve
     let mut body = vec![0u8; mask];
     for i in turns {
         body[i / 8] |= 1 << (i % 8);
-        body.extend_from_slice(&pack_quat(m.previous[i].0));
+        body.extend_from_slice(&pack_quat(unit(m.previous[i].0).unwrap_or(m.previous[i].0)));
     }
     body.push(placed.len() as u8);
     for i in placed {
@@ -1139,7 +1185,69 @@ pub fn report(m: &Mod, view: Option<&View>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_older_senders_near_tie_drops_one_joint_not_the_pose() {
+        // Not normalised and nearly tied, as an older sender packed it.
+        let odd = super::pack_quat([0.62, 0.61, 0.38, 0.33]);
+        let fine = super::pack_quat([0.0, 0.0, 0.0, 1.0]);
+        let q = super::unpack_quat(&odd);
+        let largest = q[usize::from(odd[0] & 3)];
+        if !q.iter().any(|v| v.abs() > largest + 0.01) { return } // this packing came back clean
+        let shared = 6;
+        let mut b = vec![0b11_1111u8];
+        for i in 0..shared { b.extend_from_slice(if i == 5 { &odd } else { &fine }); }
+        b.push(2);
+        for i in 0..2u16 { b.extend_from_slice(&i.to_le_bytes()); b.extend_from_slice(&[0; 6]); }
+        let pose = super::unpack(&b, shared).expect("the pose survives");
+        assert!(pose.q[5].is_none(), "only the odd joint goes");
+        assert!(pose.q[..5].iter().all(Option::is_some));
+    }
+
     use super::*;
+
+    #[test]
+    fn a_remote_joint_cannot_collapse_or_invert_the_local_body() {
+        let native = [0., 0., 0.20, 0.];
+        for z in [0., 0.08, -0.20, 0.35] {
+            assert!(!player_offset(7, native, [0., 0., z]));
+        }
+        assert!(!player_offset(7, [f32::from_bits(u32::MAX); 4], [0., 0., 0.2]));
+        assert!(player_offset(7, native, [0.002, 0., 0.205]));
+        // The base still needs to move freely when kneeling.
+        assert!(player_offset(1, native, [0., 0.1, -0.4]));
+        assert!(!player_offset(0, native, [0., 0., 20.]));
+    }
+
+    #[test]
+    fn learning_cannot_turn_an_unclassified_joint_into_an_animation() {
+        let b = Bones::new(8);
+        b.seen.store(STEPS_TO_KNOW, Ordering::Relaxed);
+        assert!(!b.writable(7, false));
+        b.animated[7].store(true, Ordering::Relaxed);
+        assert!(b.writable(7, false));
+        b.driven[7].store(true, Ordering::Relaxed);
+        assert!(!b.writable(7, false));
+        assert!(!b.writable(7, true));
+    }
+
+    #[test]
+    fn source_turns_cannot_scale_a_joint_or_encode_unset_values() {
+        let parent = Bone { q: [0., 0., 0., 0.95], t: [0.; 4], s: [1.; 4] };
+        let child = Bone { q: ID, t: [0., 0., 0.2, 0.], ..parent };
+        let (q, t) = local(&parent, &child);
+        assert!((t[2] - 0.2).abs() < 1e-6);
+        assert_eq!(q, ID);
+        let mut frame = vec![(ID, [0.; 4]); 8];
+        frame[6].0 = [0.; 4];
+        frame[7].1[1] = f32::NAN;
+        let mut m = Motion::default();
+        m.observe(frame, &[1.; 8]);
+        m.shifted.fill(true);
+        let packet = encode(1, 2, &m, &[], larp_net::MAX_POSE);
+        let p = unpack(&packet[HEADER..], 8).unwrap();
+        assert!(p.q[6].is_none() && p.q[7].is_none());
+        assert!(p.t.iter().all(|&(i, _)| i < 6));
+    }
 
     #[test]
     fn only_matching_players_can_drive_or_end_clips() {
@@ -1183,6 +1291,16 @@ mod tests {
         assert_eq!(select(&active, &rank, &rank, 2, 4), [0, 1, 2, 5]);
         assert_eq!(select(&active, &rank, &rank, 6, 2), [0, 1, 2, 3, 4, 5]);
         assert!(select(&[], &[], &[], 2, 1).is_empty());
+    }
+
+    #[test]
+    fn a_bad_rotation_cannot_distort_the_rest_of_a_limb() {
+        let mut m = Motion::default();
+        m.observe(vec![(ID, [0.; 4]); 8], &[0.; 8]);
+        let mut packet = encode(99, 123, &m, &[], larp_net::MAX_POSE);
+        // All three components at their limit cannot be a unit rotation.
+        packet[HEADER+1..HEADER+7].fill(0);
+        assert!(unpack(&packet[HEADER..], 8).is_none());
     }
 
     #[test]

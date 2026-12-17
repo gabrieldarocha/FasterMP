@@ -75,6 +75,74 @@ pub(super) fn destination(pos: [f32; 3], age: Duration, clearance: f32) -> Resul
     Ok(offset)
 }
 
+// A driver's state reaches farther than the car's. Only the exact driver's
+// seat can tell us that a car has left its registered spot.
+fn car_position(view: &larp_net::View, car: &larp_net::NetObject, now: std::time::Instant) -> Option<[f32; 3]> {
+    use larp_net::flags;
+    if car.kind != larp_net::ObjectKind::Vehicle || car.model == 0 { return None; }
+    let valid = |pos: [f32; 3]| pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.);
+    let fresh = |s: &larp_net::PlayerState, at| {
+        s.vehicle == car.model && valid(s.pos) && now.saturating_duration_since(at) < Duration::from_secs(2)
+            && view.object_handoff.get(&car.id).is_none_or(|t| at >= *t)
+    };
+    // Both samples can be fresh: the newer one says where the car is now.
+    let object = view.object_states.get(&car.id).filter(|(s, at)| fresh(s, *at)).map(|(s, at)| (s.pos, *at));
+    let driver = view.states.get(&car.owner).filter(|(s, at)| fresh(s, *at)
+        && s.seat_parent == car.id && s.seat == -1 && s.flags & (flags::DRIVER | flags::DEAD) == flags::DRIVER)
+        .map(|(s, at)| (s.pos, *at));
+    if let Some(pos) = newest(object, driver) {
+        return Some(pos);
+    }
+    (!car.auto_place && valid(car.pos)).then_some(car.pos)
+}
+
+fn newest(a: Option<([f32; 3], std::time::Instant)>, b: Option<([f32; 3], std::time::Instant)>) -> Option<[f32; 3]> {
+    match (a, b) {
+        (Some((p, t)), Some((q, u))) => Some(if u > t { q } else { p }),
+        (x, y) => x.or(y).map(|(p, _)| p),
+    }
+}
+
+#[cfg(test)]
+mod newest_tests {
+    #[test]
+    fn the_newer_car_sample_wins_in_either_order() {
+        let t = std::time::Instant::now();
+        let later = t + std::time::Duration::from_millis(500);
+        let (old, new) = ([0.; 3], [5., 0., 0.]);
+        assert_eq!(super::newest(Some((old, t)), Some((new, later))), Some(new));
+        assert_eq!(super::newest(Some((new, later)), Some((old, t))), Some(new));
+        assert_eq!(super::newest(None, Some((new, later))), Some(new));
+        assert_eq!(super::newest(Some((old, t)), None), Some(old));
+        assert_eq!(super::newest(None, None), None);
+    }
+}
+
+/// Landing inside a shared car's spawn radius keeps it from appearing until
+/// we walk away. Try other nearby spots at the same height before travelling.
+pub(super) fn beside(view: &larp_net::View, pos: [f32; 3], age: Duration, clearance: f32) -> Result<[f32; 3], String> {
+    let usual = destination(pos, age, clearance)?;
+    if clearance != ON_FOOT { return Ok(usual); }
+    let now = std::time::Instant::now();
+    // Match puppets::someone_at at ground level, before the 0.5 m drop.
+    let cars: Vec<_> = view.objects.values().filter_map(|car| car_position(view, car, now))
+        .filter(|[x, y, z]| (z - pos[2]).abs() < 3. && (x - pos[0]).hypot(y - pos[1]) <= BY_CAR + 3.)
+        .collect();
+    let clear = |[x, y, _]: [f32; 3]| {
+        x.abs() < 100_000. && y.abs() < 100_000.
+            && cars.iter().all(|car| (car[0] - x).powi(2) + (car[1] - y).powi(2) > 9.)
+    };
+    if clear(usual) { return Ok(usual); }
+    for r in [ON_FOOT, BY_CAR] {
+        let d = r * std::f32::consts::FRAC_1_SQRT_2;
+        for [dx, dy] in [[-r, 0.], [0., r], [0., -r], [r, 0.], [-d, d], [-d, -d], [d, d], [d, -d]] {
+            let spot = [pos[0] + dx, pos[1] + dy, usual[2]];
+            if clear(spot) { return Ok(spot); }
+        }
+    }
+    Ok(usual)
+}
+
 /// How far (m, each way) a group's centre may be from where we see the target:
 /// the target may walk or drive off while the group is sent, and everybody
 /// still lands around the centre. Further is no longer their group.
@@ -191,6 +259,71 @@ mod tests {
             destination([0.; 3], Duration::from_secs(3), ON_FOOT).unwrap(),
             [2., 0., 0.5]
         );
+    }
+
+    fn car(id: u32, pos: [f32; 3]) -> larp_net::NetObject {
+        larp_net::NetObject {
+            auto_place: false, id, owner: 9, kind: larp_net::ObjectKind::Vehicle, model: 42, pos,
+            heading: 0., tag: 1, parked_source: None, street: None, paint_epoch: None, paint: None,
+            owner_epoch: 0, looks: None,
+        }
+    }
+
+    #[test]
+    fn on_foot_landing_keeps_the_shared_car_clear() {
+        let mut v = View::default();
+        let land = |v: &View, clearance| super::beside(v, [0.; 3], Duration::ZERO, clearance).unwrap();
+        let normal = [2., 0., 0.5];
+        assert_eq!(land(&v, ON_FOOT), normal);
+        v.objects.insert(1, car(1, [1.5, 0., 0.]));
+        let [x, y, z] = land(&v, ON_FOOT);
+        assert!((x - 1.5).hypot(y) > 3.);
+        assert_eq!((x.hypot(y), z), (ON_FOOT, 0.5));
+        // Avoid a second car on the opposite side, too.
+        v.objects.insert(2, car(2, [-1.5, 0., 0.]));
+        let [x, y, z] = land(&v, ON_FOOT);
+        assert!((x - 1.5).hypot(y) > 3. && (x + 1.5).hypot(y) > 3.);
+        assert!(x.hypot(y) <= super::BY_CAR && z == 0.5);
+        for clearance in [super::BY_CAR, BY_AIRCRAFT] {
+            assert_eq!(land(&v, clearance), [clearance, 0., 0.5]);
+        }
+        assert!(super::beside(&v, [0.; 3], Duration::from_secs(4), ON_FOOT).is_err());
+        v.objects.insert(1, car(1, [1.5, 0., 4.]));
+        assert_eq!(land(&v, ON_FOOT), normal);
+    }
+
+    #[test]
+    fn on_foot_landing_uses_current_car_positions() {
+        use larp_net::{PlayerState, flags};
+        let mut v = View::default();
+        let now = std::time::Instant::now();
+        let stale = now - Duration::from_secs(3);
+        let land = |v: &View| super::beside(v, [0.; 3], Duration::ZERO, ON_FOOT).unwrap();
+        let normal = [2., 0., 0.5];
+        let near = [1.5, 0., 0.];
+        let far = [100., 0., 0.];
+        let state = PlayerState { vehicle: 42, pos: far, ..Default::default() };
+        v.objects.insert(1, car(1, near));
+        v.object_states.insert(1, (state, now));
+        assert_eq!(land(&v), normal);
+        v.object_handoff.insert(1, now + Duration::from_millis(1));
+        assert_ne!(land(&v), normal);
+        v.object_handoff.clear();
+        v.object_states.insert(1, (state, stale));
+        assert_ne!(land(&v), normal);
+        let driver = PlayerState { seat_parent: 1, seat: -1, flags: flags::IN_VEHICLE | flags::DRIVER, ..state };
+        v.states.insert(9, (driver, now));
+        assert_eq!(land(&v), normal);
+        v.states.insert(9, (driver, stale));
+        assert_ne!(land(&v), normal);
+        v.states.insert(9, (PlayerState { seat_parent: 2, ..driver }, now));
+        assert_ne!(land(&v), normal);
+        v.objects.insert(1, larp_net::NetObject { auto_place: true, ..car(1, near) });
+        assert_eq!(land(&v), normal);
+        v.object_states.insert(1, (PlayerState { pos: near, ..state }, now));
+        assert_ne!(land(&v), normal);
+        v.objects.remove(&1);
+        assert_eq!(land(&v), normal);
     }
 }
 

@@ -1106,7 +1106,17 @@ pub enum ServerMsg {
     /// Whose game runs the people around you: `leader` (you hide your own
     /// and show clones of theirs), or yours when `None`, with `followers`
     /// players near you showing clones of yours. Sent when it changes.
-    Population { leader: Option<u32>, followers: u32 },
+    Population {
+        leader: Option<u32>,
+        followers: u32,
+        /// LOCAL_POPULATION only. The server may choose a nearer
+        /// source than the group leader, including the receiver itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<u32>,
+        /// Other sources with overlapping streets. Positions already arrive in player states.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        adjacent: Vec<u32>,
+    },
     /// Set the player's wanted level (gated by [`crate::world::WANTED`]).
     WantedSet {
         level: u8,
@@ -1945,6 +1955,17 @@ async fn read_sized<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_population_preserves_the_original_message_without_an_assignment() {
+        let wire = br#"{"t":"population","leader":3,"followers":0}"#;
+        let old = ServerMsg::Population { leader: Some(3), followers: 0, source: None, adjacent: vec![] };
+        assert_eq!(serde_json::from_slice::<ServerMsg>(wire).unwrap(), old);
+        assert_eq!(serde_json::to_vec(&old).unwrap(), wire);
+        let shared = ServerMsg::Population { leader: Some(3), followers: 0, source: Some(8), adjacent: vec![11] };
+        let bytes = serde_json::to_vec(&shared).unwrap();
+        assert_eq!(serde_json::from_slice::<ServerMsg>(&bytes).unwrap(), shared);
+    }
 
     #[test]
     fn parked_and_returned_vehicles_have_distinct_messages() {

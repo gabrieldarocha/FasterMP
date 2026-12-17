@@ -22,6 +22,7 @@ mod idle;
 mod pose_change;
 pub mod fluxer;
 pub mod group_slots;
+pub mod grapple;
 pub mod host_release;
 pub mod identity;
 mod keyfile;
@@ -1394,6 +1395,35 @@ mod tests {
         (rt, server, addr)
     }
 
+    #[test]
+    fn grapple_reaches_only_the_held_player_and_ends_on_release() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (a,b) = (join("actor"),join("held"));
+        let old = Client::connect_without_grapple(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let (actor,target,legacy) = (id_of(&a), id_of(&b), id_of(&old));
+        assert_eq!(old.view().mod_bits & world::GRAPPLE, 0);
+        for c in [&a,&b,&old] {
+            c.send_state(PlayerState { seq:1, health:100, ..Default::default() });
+        }
+        for c in [&a,&b,&old] { assert_eq!(wait_for(c,|v| v.states.len()==2).states.len(),2); }
+        let frame = grapple::Frame {actor,target,seq:1,offset:[0.,0.6],turn:0.,pose:vec![7;128].into()};
+        a.melee(Some(target));
+        until(|| b.events().iter().any(|e| matches!(e,Event::Melee { from, target: Some(to) } if *from == actor && *to == target)));
+        a.send_grapple(frame.clone());
+        let got = wait_for(&b,|v| v.held.active(Instant::now()).is_some());
+        assert_eq!(got.held.active(Instant::now()).map(|p|p.0),Some(&frame));
+        a.send_grapple(grapple::Frame {seq:2, pose:Arc::from([]), ..frame.clone()});
+        until(|| b.view().held.active(Instant::now()).is_none());
+        a.melee(Some(legacy));
+        a.send_grapple(grapple::Frame {target:legacy,seq:3,..frame.clone()});
+        old.melee(Some(actor));
+        old.send_grapple(grapple::Frame {actor:legacy,target:actor,seq:4,..frame});
+        until(|| a.events().iter().any(|e| matches!(e, Event::Melee { from,.. } if *from == legacy)));
+        assert!(old.view().held.active(Instant::now()).is_none());
+        assert!(a.view().held.active(Instant::now()).is_none());
+    }
+
     /// A still player's states reach another 4-5 times a second, or with
     /// the host's `idle_heartbeat = false` each of them (crate::idle).
     #[test]
@@ -1599,6 +1629,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!b.events().iter().any(|e| matches!(e, Event::Impact { .. })), "nothing else reached b");
         assert!(!c.events().iter().chain(a.events().iter()).any(|e| matches!(e, Event::Impact { .. })), "nor anyone else");
+    }
+
+    #[test]
+    fn a_hit_after_a_teleport_uses_the_new_position_even_without_a_body_pose() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "arriving", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "waiting", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 1).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 1).id.unwrap();
+        let state = PlayerState { seq: 1, health: 200, ..Default::default() };
+        b.send_state(state);
+        wait_for(&a, |v| v.states.contains_key(&ib));
+        for (seq, x) in [(1, 45.), (2, 2.)] {
+            a.send_state(PlayerState { seq, pos: [x, 0., 0.], ..state });
+            wait_for(&b, |v| v.states.get(&ia).is_some_and(|(s, _)| s.pos[0] == x));
+            let hit = Impact::hit(ib, ImpactKind::Melee, 20, 0, [0.; 3]);
+            a.impact(hit);
+            // Same ordered stream. Count every impact up to the following swing.
+            a.melee(Some(ib));
+            let mut hits = Vec::new();
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut swing = false;
+                for e in b.events() {
+                    if matches!(e, Event::Melee { from, .. } if from == ia) { swing = true; }
+                    if matches!(e, Event::Impact { .. }) { hits.push(e); }
+                }
+                if swing { break; }
+                assert!(Instant::now() < end, "swing did not arrive");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if seq == 1 { assert!(hits.is_empty()); }
+            else { assert_eq!(hits, [Event::Impact { from: ia, impact: hit }]); }
+        }
     }
 
     /// The server's resources see each impact and may cancel it.
@@ -2345,7 +2409,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false
@@ -2692,6 +2756,161 @@ mod tests {
         assert_eq!(wait_for(&b, |v| v.population_leader == Some(aid)).population_leader, Some(aid));
         a.share(ObjectKind::Ped, 99, [0.0, 1.0, 0.0], 0.0, 5);
         assert_eq!(wait_for(&b, |v| v.objects.len() == 2).objects.len(), 2);
+    }
+
+    #[test]
+    fn local_population_is_shared_even_when_the_group_leader_is_far_away() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let far = join("far");
+        let first = id_of(&far);
+        let source = join("near");
+        let second = id_of(&source);
+        let viewer = join("viewer");
+        let third = id_of(&viewer);
+        let send = |seq| {
+            for (client, x) in [(&far, 0.), (&source, 300.), (&viewer, 310.)] {
+                client.send_state(PlayerState { health: 200, seq, pos: [x, 0., 0.], ..Default::default() });
+            }
+        };
+        send(1);
+        until(|| viewer.view().population_source == Some(second) && source.view().population_source == Some(second));
+        assert_eq!(viewer.view().population_leader, Some(first));
+        send(2);
+        until(|| source.view().states.get(&third).is_some_and(|(s, _)| s.seq == 2)
+            && viewer.view().states.get(&second).is_some_and(|(s, _)| s.seq == 2));
+
+        for (c, model) in [(&source, 10), (&viewer, 20)] {
+            c.share(ObjectKind::Ped, model, [306., 0., 0.], 0., 1);
+            c.share(ObjectKind::Vehicle, model + 1, [309., 0., 0.], 0., PARKED_TAG | 1);
+            // An ordinary object is a barrier on this connection's reliable stream.
+            c.spawn_object(ObjectKind::Vehicle, model + 2, [301., 0., 0.], 0.);
+        }
+        let ready = |v: &View| [12, 22].iter().all(|model| v.objects.values().any(|o| o.model == *model));
+        for client in [&source, &viewer] {
+            let view = wait_for(client, ready);
+            let mut models: Vec<_> = view.objects.values().map(|o| o.model).collect();
+            models.sort_unstable();
+            assert_eq!(models, [10, 11, 12, 22]);
+        }
+        let late = join("late");
+        let view = wait_for(&late, ready);
+        assert!(ready(&view));
+        assert_eq!(view.objects, viewer.view().objects);
+        // Keep the existing IDs when the game that supplied them leaves.
+        let ids: Vec<_> = view.objects.values().filter(|o| o.model == 10 || o.model == 11).map(|o| o.id).collect();
+        assert_eq!(ids.len(), 2);
+        source.close();
+        until(|| ids.iter().all(|id| viewer.view().objects.get(id).is_some_and(|o| o.owner == third && o.owner_epoch == 1)));
+    }
+
+    #[test]
+    fn local_population_removes_a_culled_ped_from_both_games_on_the_same_street() {
+        let (_rt, _server, addr) = serve();
+        let source = Client::connect(&addr, "source", Identity::generate().unwrap()).unwrap();
+        let owner = id_of(&source);
+        let viewer = Client::connect(&addr, "viewer", Identity::generate().unwrap()).unwrap();
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        source.send_state(state);
+        viewer.send_state(PlayerState { pos: [10., 0., 0.], ..state });
+        until(|| source.view().population_source == Some(owner) && viewer.view().population_source == Some(owner));
+
+        source.share(ObjectKind::Ped, 10, [5., 0., 0.], 0., 1);
+        let shared = wait_for(&viewer, |v| !v.objects.is_empty());
+        let id = shared.objects.values().next().unwrap().id;
+        source.send_object_state(id, PlayerState { model: 10, pos: [5., 0., 0.], ..state });
+        until(|| viewer.view().object_states.contains_key(&id));
+        source.culled_object(id);
+        // A reliable message after the cull distinguishes removal from transfer.
+        source.spawn_object(ObjectKind::Vehicle, 12, [12., 0., 0.], 0.);
+        for game in [&source, &viewer] {
+            let view = wait_for(game, |v| v.objects.values().any(|o| o.model == 12));
+            assert!(view.objects.values().any(|o| o.model == 12));
+            assert!(!view.objects.contains_key(&id) && !view.object_states.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn local_population_hands_a_culled_ped_to_the_source_of_its_new_street() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let west = join("west");
+        let owner = id_of(&west);
+        let viewer = join("viewer");
+        let follower = id_of(&viewer);
+        let east = join("east");
+        let next = id_of(&east);
+        assert!(follower < next);
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        for (c, x) in [(&west, 0.), (&viewer, 20.), (&east, 150.)] {
+            c.send_state(PlayerState { pos: [x, 0., 0.], ..state });
+        }
+        until(|| west.view().population_source == Some(owner) && viewer.view().population_source == Some(owner)
+            && east.view().population_source == Some(next));
+        // The follower is closer and joined earlier, but the ped crossed into the east street.
+        west.share(ObjectKind::Ped, 10, [70., 0., 0.], 0., 1);
+        let shared = wait_for(&east, |v| !v.objects.is_empty());
+        let id = shared.objects.values().next().unwrap().id;
+        west.send_object_state(id, PlayerState { model: 10, pos: [80., 0., 0.], ..state });
+        until(|| east.view().object_states.contains_key(&id));
+        west.culled_object(id);
+        let view = wait_for(&viewer, |v| v.objects.get(&id).is_some_and(|o| o.owner != owner));
+        assert_eq!(view.objects.get(&id).map(|o| (o.owner, o.owner_epoch)), Some((next, 1)));
+    }
+
+    #[test]
+    fn local_population_sources_receive_the_same_junction_assignment() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "west", Identity::generate().unwrap()).unwrap();
+        let west = id_of(&a);
+        let b = Client::connect(&addr, "east", Identity::generate().unwrap()).unwrap();
+        let east = id_of(&b);
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        a.send_state(state);
+        b.send_state(PlayerState { pos: [150., 0., 0.], ..state });
+        until(|| a.view().population_adjacent == [east] && b.view().population_adjacent == [west]);
+        assert_eq!(a.view().population_source, Some(west));
+        assert_eq!(b.view().population_source, Some(east));
+        for (c, model) in [(&a, 10), (&b, 20)] {
+            c.share(ObjectKind::Ped, model, [75., 0., 0.], 0., 1);
+            c.share(ObjectKind::Vehicle, model + 1, [80., 0., 0.], 0., PARKED_TAG | 1);
+            c.spawn_object(ObjectKind::Vehicle, model + 2, [55., 0., 0.], 0.);
+        }
+        let ready = |v: &View| [12, 22].iter().all(|model| v.objects.values().any(|o| o.model == *model));
+        let v = wait_for(&a, ready);
+        assert!(ready(&v));
+        let mut models: Vec<_> = v.objects.values().map(|o| o.model).collect();
+        models.sort_unstable();
+        assert_eq!(models, [10, 12, 21, 22]);
+        assert_eq!(wait_for(&b, ready).objects, v.objects);
+    }
+
+    #[test]
+    fn local_population_returns_to_group_rules_with_an_older_player() {
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "first", Identity::generate().unwrap()).unwrap();
+        let first = id_of(&a);
+        let b = Client::connect(&addr, "second", Identity::generate().unwrap()).unwrap();
+        let state = PlayerState { health: 200, seq: 1, ..Default::default() };
+        a.send_state(state);
+        b.send_state(state);
+        until(|| b.view().population_source == Some(first));
+        let old = Client::connect_without_local_population(&addr, "older", Identity::generate().unwrap()).unwrap();
+        let old_id = id_of(&old);
+        assert_eq!(old.view().mod_bits & world::LOCAL_POPULATION, 0);
+        old.send_state(state);
+        a.send_state(PlayerState { seq: 2, ..state });
+        b.send_state(PlayerState { seq: 2, ..state });
+        until(|| old.view().population_leader == Some(first)
+            && a.view().population_followers == 2 && b.view().population_source.is_none());
+        assert_eq!(old.view().population_source, None);
+        assert_eq!(a.view().population_source, None);
+        assert_eq!(b.view().population_leader, Some(first));
+        old.close();
+        until(|| !a.view().players.contains_key(&old_id));
+        a.send_state(PlayerState { seq: 3, ..state });
+        b.send_state(PlayerState { seq: 3, ..state });
+        until(|| b.view().population_source == Some(first));
     }
 
     #[test]

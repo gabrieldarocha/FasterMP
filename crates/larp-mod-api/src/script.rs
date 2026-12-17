@@ -7358,6 +7358,18 @@ pub mod vehicle {
     pub fn is_vehicle_siren_on(m: &Mod, vehicle: Guid) -> Option<bool> {
         m.call(crate::natives::vehicle::IS_VEHICLE_SIREN_ON, &Args::new().guid(vehicle)).map(|r| r.bool())
     }
+    /// `bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn is_vehicle_siren_audio_on(m: &Mod, vehicle: Guid) -> Option<bool> {
+        m.call(crate::natives::vehicle::IS_VEHICLE_SIREN_AUDIO_ON, &Args::new().guid(vehicle)).map(|r| r.bool())
+    }
+    /// `void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool muted)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_vehicle_has_muted_sirens(m: &Mod, vehicle: Guid, muted: bool) -> Option<()> {
+        m.call(crate::natives::vehicle::SET_VEHICLE_HAS_MUTED_SIRENS, &Args::new().guid(vehicle).bool(muted)).map(|_| ())
+    }
     /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
     pub fn set_vehicle_siren(m: &Mod, vehicle: Guid, toggle: bool) -> Option<()> {
         m.call(crate::natives::vehicle::SET_VEHICLE_SIREN, &Args::new().guid(vehicle).bool(toggle)).map(|_| ())

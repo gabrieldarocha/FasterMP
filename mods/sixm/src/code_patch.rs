@@ -119,8 +119,17 @@ pub(super) unsafe fn replace(
                 return Err("peer is inside the patch site; restart to retry");
             }
         }
-        if std::slice::from_raw_parts(at, expected.len()) != expected {
-            return Err("code changed during installation");
+        // Copied with a read that may fail: the image may have gone since the
+        // caller looked. A buffer of its own: nothing allocates here.
+        let mut there = [0; 64];
+        for (i, part) in expected.chunks(there.len()).enumerate() {
+            let there = &mut there[..part.len()];
+            if !crate::pool::copy(at as usize + i * 64, there) {
+                return Err("code can't be read any more");
+            }
+            if there != part {
+                return Err("code changed during installation");
+            }
         }
         let mut old = 0;
         if VirtualProtect(at.cast(), bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
@@ -141,7 +150,7 @@ pub(super) unsafe fn replace(
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
     };
     #[test]
     fn executable_patch_rechecks_bytes_and_resumes_peers() {
@@ -171,6 +180,17 @@ mod tests {
                 Err("code changed during installation")
             );
             assert_eq!(f(), 2);
+            // Longer than the buffer it is read into, and wrong at the end only.
+            let long = std::slice::from_raw_parts(p, 100).to_vec();
+            let mut wrong = long.clone();
+            wrong[99] ^= 1;
+            assert_eq!(replace(p, &wrong, &first), Err("code changed during installation"));
+            replace(p, &long, &first).unwrap();
+            assert_eq!(f(), 1);
+            // The image went between the caller's look and the patch.
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p.cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+            assert_eq!(replace(p, &first, &second), Err("code can't be read any more"));
             assert_ne!(VirtualFree(p.cast(), 0, MEM_RELEASE), 0);
         }
     }

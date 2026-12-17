@@ -21,6 +21,8 @@ const NEW_PER_SCAN: usize = 4;
 /// The most of our own cleared in one look.
 const CLEAR_MOST: usize = 10;
 const PENDING_WAIT: Duration = Duration::from_secs(5);
+/// Keep one grant while its owner is still by the car, even when alone.
+const BY_CAR: f32 = 25.0;
 
 #[derive(Default)]
 struct Parked {
@@ -28,6 +30,7 @@ struct Parked {
     pending: HashMap<u32, (Guid, Instant, u64, [f32;3])>,
     /// Cars our player has sat in: never cleared.
     used: HashSet<String>,
+    last_used: Option<(u32, Guid)>,
 }
 
 static PARKED: Mutex<Option<Parked>> = Mutex::new(None);
@@ -38,7 +41,7 @@ fn with<R>(f: impl FnOnce(&mut Parked) -> R) -> R {
 
 /// Drop connection-scoped handle claims. Preserve the tag counter across reconnects.
 pub fn clear() {
-    with(|s| { s.pending.clear(); s.used.clear(); });
+    with(|s| { s.pending.clear(); s.used.clear(); s.last_used = None; });
 }
 
 pub enum Claim { Bound(Guid), Defer, Reject }
@@ -65,7 +68,14 @@ pub fn pending_car(g:Guid)->bool { with(|s|s.pending.values().any(|(car,..)|*car
 /// Every tick: remembers what our player sits in.
 pub fn note_used(m: &Mod, player: Guid) {
     if let Some(v) = world::vehicle_of(m, player) {
-        with(|s| s.used.insert(v.to_string()));
+        // The object can be granted after we got in. Remember the exact
+        // binding so a later use of the same handle cannot inherit it.
+        if with(|s| s.last_used.is_some_and(|(_, g)| g == v)) { return; }
+        let last = objects::object_id_for_vehicle(v).map(|id| (id, v));
+        with(|s| {
+            s.used.insert(v.to_string());
+            s.last_used = last;
+        });
     }
 }
 
@@ -106,28 +116,45 @@ fn parked_and_empty(
     (-1..count).all(|index| seat(index) == Some(None))
 }
 
+fn keep_empty(quiet: bool, reported: Vector3, used: Option<Vector3>, here: Option<Vector3>, seen: &dyn Fn(Vector3) -> bool) -> bool {
+    !quiet && (seen(used.unwrap_or(reported)) || used.zip(here).is_some_and(|(car, owner)| car.distance(owner) <= BY_CAR))
+}
+
 /// From the population's tick. `together`: someone is near enough to share
 /// with; `ours_at`: whether a spot is in our charge; `seen`: whether another
 /// player is near enough to see it.
 pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, ours_at: &dyn Fn(Vector3) -> bool, seen: &dyn Fn(Vector3) -> bool, covered: &dyn Fn(u64, Vector3) -> bool, shared_vehicle_spot: &dyn Fn(Vector3) -> bool) {
-    with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
-    let mine: Vec<(u32, [f32; 3])> = view
+    let last = with(|s| {
+        s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT);
+        s.last_used
+    });
+    let here = game::player_ped(m).and_then(|p| game::coords(m, p));
+    let mine: Vec<_> = view
         .objects
         .values()
         .filter(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && Some(o.owner) == view.id)
-        .map(|o| (o.id, view.object_states.get(&o.id).map_or(o.pos, |s| s.0.pos)))
         .collect();
     // Ours that no one needs: off the list, the car staying here.
-    for (id, p) in &mine {
+    for &o in &mine {
+        let p = view.object_states.get(&o.id).map_or(o.pos, |s| s.0.pos);
+        // Our own states aren't echoed. After a drive the grant can still
+        // say where we first shared the car. Once removed, a used car is
+        // protected from the ordinary scan and wouldn't be shared again.
+        let used = last.and_then(|(id, g)| {
+            if quiet || id != o.id || !o.claims_local_parked(o.owner, view.street_session)
+                || !objects::grant_ready(o, g) || world::existence(m, g) != Some(true)
+                || o.model == 0 || world::model_of(m, g) != Some(o.model) { return None; }
+            game::coords(m, g).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite())
+        });
         // Scope loss alone is not retirement: the original owner can still be
         // driving a car marked PARKED_TAG. Absence of a local handle is not
         // evidence that the car is empty, either; objects::tick handles loss.
         // `quiet`: none of ours is shared (a race without traffic, a server
         // without ambient life).
-        if (quiet || !seen(Vector3::new(p[0], p[1], p[2])))
-            && objects::seat_vehicle(*id).is_some_and(|g| world::existence(m, g) == Some(true) && stationary_and_unoccupied(m, g))
+        if !keep_empty(quiet, Vector3::new(p[0], p[1], p[2]), used, here, seen)
+            && objects::seat_vehicle(o.id).is_some_and(|g| world::existence(m, g) == Some(true) && stationary_and_unoccupied(m, g))
         {
-            client.remove_object(*id);
+            client.remove_object(o.id);
         }
     }
     if !together {
@@ -137,7 +164,7 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
     let mut added = 0;
     let mut cleared = 0;
     // Nearest first: what the cap leaves out is the farthest.
-    let here = game::player_ped(m).and_then(|p| game::coords(m, p)).unwrap_or_default();
+    let here = here.unwrap_or_default();
     let mut all: Vec<(f32, Guid, Vector3)> = crate::pool::vehicles().unwrap_or_default().into_iter().filter_map(|g| game::coords(m, g).map(|c| (c.distance(here), g, c))).collect();
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (far, g, c) in all {
@@ -352,6 +379,30 @@ pub fn report(m: &Mod) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_car_just_left_stays_shared_for_an_arrival_at_its_current_spot() {
+        let old = Vector3::new(700., 0., 0.);
+        let here = Some(Vector3::default());
+        let car = Vector3::new(2., 0., 0.);
+        // Drove away from the original share, got out alone, then a visitor arrived.
+        assert!(keep_empty(false, old, Some(car), here, &|_| false));
+        assert!(keep_empty(false, old, Some(car), Some(old), &|p| p == car));
+        assert!(!keep_empty(false, old, Some(car), Some(old), &|p| p == old));
+        assert!(!keep_empty(true, old, Some(car), here, &|_| true));
+    }
+
+    #[test]
+    fn only_a_verified_used_car_near_its_owner_outlives_the_last_observer() {
+        let here = Some(Vector3::default());
+        let at = Vector3::new(25., 0., 0.);
+        assert!(keep_empty(false, at, Some(at), here, &|_| false));
+        for car in [None, Some(Vector3::new(25.1, 0., 0.)), Some(Vector3::new(f32::NAN, 0., 0.))] {
+            assert!(!keep_empty(false, at, car, here, &|_| false));
+        }
+        assert!(!keep_empty(false, at, Some(at), None, &|_| false));
+        assert!(keep_empty(false, at, None, None, &|p| p == at));
+    }
 
     #[test]
     fn same_tag_is_not_proof_of_the_same_vehicle() {

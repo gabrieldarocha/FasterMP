@@ -67,6 +67,10 @@ const VEHICLE_LOOKS_RESEND_MAX: Duration = Duration::from_secs(16);
 /// Client-side send budget, half the server's allowance (burst 24, one per 150 ms),
 /// so a mass handover never runs into the server dropping sends.
 const SEND_BURST: f32 = 12.0;
+// Keep a pair of sends inside the burst for occupied player cars and
+// patrols. A street full of parked cars can otherwise delay a preset until
+// its driver is already seated and the copy is travelling at speed.
+const SEND_RESERVED: f32 = 2.0;
 const SEND_EVERY: Duration = Duration::from_millis(300);
 
 const PAINT_SLOTS: [u32; 4] = [
@@ -142,13 +146,14 @@ impl Pacer {
         }
     }
 
-    fn take(&mut self, now: Instant) -> bool {
+    fn take(&mut self, now: Instant, priority: bool) -> bool {
         if let Some(at) = self.at {
             let gained = now.saturating_duration_since(at).as_secs_f32() / SEND_EVERY.as_secs_f32();
             self.tokens = (self.tokens + gained).min(SEND_BURST);
         }
         self.at = Some(now);
-        if self.tokens >= 1.0 {
+        let reserve = if priority { 0.0 } else { SEND_RESERVED };
+        if self.tokens >= 1.0 + reserve {
             self.tokens -= 1.0;
             true
         } else {
@@ -157,8 +162,8 @@ impl Pacer {
     }
 }
 
-fn paced(now: Instant) -> bool {
-    PACER.lock().unwrap_or_else(|e| e.into_inner()).take(now)
+fn paced(now: Instant, priority: bool) -> bool {
+    PACER.lock().unwrap_or_else(|e| e.into_inner()).take(now, priority)
 }
 
 /// Add/remove diff computed by [`plan_vehicle_looks_fit`].
@@ -286,6 +291,39 @@ fn wants_preset(want: &VehicleLooks, have: &VehicleLooks) -> bool {
     want.preset != have.preset
         && (names_version(want)
             || want.spawn_preset == Some(want.preset) && !kit_matches(want.kit, have.kit))
+}
+
+// Live patrols can report a police kit and fitted parts with a zero preset.
+// Model, kit and one base preset per observed variant. ACDevkit/Kerosene
+// (MIT), data/vehicles.txt and data/vehicle_parts.txt. See docs/CREDITS.md.
+const POLICE_BASES: [(u64, u32, u32); 4] = [
+    (0xab8a_9425_d879_b1c4, 0x3eb9_5635, 0xb621_3fb3), // Montagne
+    (0xbf0a_70c5_2349_c98f, 0xe94c_8542, 0x8bde_041c), // Stanier G2
+    (0x006f_b871_5d52_8cae, 0xd5b0_c1fb, 0x845c_4327), // Buffalo
+    (0xe72c_8698_3fef_4c16, 0x5542_604e, 0x25a2_17e7), // Lowline
+];
+
+fn base_preset(want: &VehicleLooks, have: &VehicleLooks) -> Option<u32> {
+    if wants_preset(want, have) {
+        return Some(want.preset);
+    }
+    if kit_matches(want.kit, have.kit) || want.model != have.model {
+        return None;
+    }
+    // A live patrol can be reported without a spawn preset. Only a
+    // recognised police model and kit can supply its missing base, and only
+    // that base: a named or script-set preset that `wants_preset` turned down
+    // keeps its provenance and never reaches the setter this way.
+    if names_version(want) || want.spawn_preset.is_some() {
+        return None;
+    }
+    let &(_, _, base) = POLICE_BASES.iter().find(|&&(model, kit, _)| {
+        want.model == model && want.kit == kit
+    })?;
+    if want.preset != 0 && want.preset != base {
+        return None;
+    }
+    (base != have.preset).then_some(base)
 }
 
 /// Items are only fitted on a copy whose kit is the sender's.
@@ -634,11 +672,22 @@ fn fit_copy(
     paint_ok: impl Fn(u32) -> bool,
 ) -> VehicleLooksApplyOutcome {
     let (mut have, mut siren_on) = (have, siren_on);
-    if wants_preset(want, &have) {
+    if let Some(preset) = base_preset(want, &have) {
         siren_on |= copy.siren_on();
-        let sent = copy.apply_preset(want.preset);
+        let sent = copy.apply_preset(preset);
         match copy.read() {
-            Some(now) if sent && now.preset == want.preset => have = now,
+            // The kit is the proof for an unnamed police variant. If the
+            // title refused that base, never retry it or fit mismatched parts.
+            Some(now) if want.preset == 0 && sent && kit_matches(want.kit, now.kit) => have = now,
+            _ if want.preset == 0 => {
+                if siren_on {
+                    copy.reassert_siren();
+                }
+                return VehicleLooksApplyOutcome::Skipped(
+                    "police base did not yield the requested kit",
+                );
+            }
+            Some(now) if sent && now.preset == preset => have = now,
             _ => {
                 return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
                     kit: have.kit,
@@ -1149,6 +1198,7 @@ pub struct RemoteVehicleLooksState {
     desired_owner: u32,
     applied_version: Option<u32>,
     apply_tries: u8,
+    preset_waiting: bool,
     not_ready_tries: u8,
     defer_tries: u8,
     next_try_at: Option<Instant>,
@@ -1253,6 +1303,7 @@ impl RemoteVehicleLooksState {
     fn restart(&mut self) {
         self.applied_version = None;
         self.apply_tries = 0;
+        self.preset_waiting = false;
         self.not_ready_tries = 0;
         self.defer_tries = 0;
         self.next_try_at = None;
@@ -1354,6 +1405,7 @@ impl RemoteVehicleLooksState {
             }
             VehicleLooksApplyOutcome::Applied(report) => {
                 self.apply_tries = self.apply_tries.saturating_add(1);
+                self.preset_waiting = report.preset_waits;
                 self.awaiting = report.awaiting.clone();
                 // Kept until the siren is back on, however many passes that takes.
                 self.siren_on = report.siren_on;
@@ -1533,7 +1585,7 @@ pub(crate) fn drive_local(
     car: Guid,
     model: u64,
     baseline: Option<&VehicleLooks>,
-    active_driver: bool,
+    priority_driver: bool,
 ) {
     let now = Instant::now();
     tracker.follow_model(model);
@@ -1542,13 +1594,15 @@ pub(crate) fn drive_local(
         reconcile(m, tracker, object_id, car, model, now);
         return;
     }
-    tracker.set_poll_interval(if active_driver {
+    tracker.set_poll_interval(if priority_driver && tracker.last_sent_wire.is_none() {
+        VEHICLE_LOOKS_NOT_READY_RETRY
+    } else if priority_driver {
         VEHICLE_LOOKS_POLL_INTERVAL
     } else {
         VEHICLE_LOOKS_IDLE_POLL_INTERVAL
     });
 
-    if active_driver {
+    if priority_driver {
         let (epoch, at) = current_newcomer();
         if epoch != tracker.newcomer_seen {
             tracker.newcomer_seen = epoch;
@@ -1556,7 +1610,7 @@ pub(crate) fn drive_local(
                 tracker.on_newcomer_joined(joined_at);
             }
         }
-        if let Some(resend) = tracker.take_newcomer_resend(now, paced) {
+        if let Some(resend) = tracker.take_newcomer_resend(now, |at| paced(at, false)) {
             client.vehicle_looks(object_id, resend);
         }
     }
@@ -1567,7 +1621,7 @@ pub(crate) fn drive_local(
             let _ = tracker.observe(object_id, model, &reading, now);
         }
     }
-    if let Some(wire) = tracker.take_send(now, paced) {
+    if let Some(wire) = tracker.take_send(now, |at| paced(at, priority_driver)) {
         client.vehicle_looks(object_id, wire);
     }
 }
@@ -1589,6 +1643,83 @@ pub(crate) fn drive_remote(
     state.sync_entity(car);
     state.accept(owner_id, looks);
     state.step(m, object_id, car, model, priority, Instant::now())
+}
+
+/// A moving patrol uses the officer's object for its appearance. Give the
+/// stopped, empty copy its first fitting pass before putting the driver in.
+/// A missing snapshot must never hold up the chase beyond one readiness poll.
+#[derive(Debug, Default)]
+pub(crate) struct PatrolLooks {
+    remote: RemoteVehicleLooksState,
+    started: Option<Instant>,
+}
+
+impl PatrolLooks {
+    fn bind(
+        &mut self,
+        car: Guid,
+        model: u64,
+        owner: u32,
+        looks: Option<&VehicleLooks>,
+        now: Instant,
+    ) {
+        if self.remote.bound_guid != Some(car) {
+            self.remote = RemoteVehicleLooksState::default();
+            self.remote.sync_entity(car);
+            self.started = Some(now);
+        }
+        if let Some(looks) = looks.filter(|l| l.model == model) {
+            self.remote.accept(owner, looks);
+        }
+    }
+
+    fn holding(&mut self, now: Instant) -> bool {
+        let Some(started) = self.started else {
+            return false;
+        };
+        if self.remote.done
+            || self.remote.defer_tries > 0
+            || (self.remote.apply_tries > 0 && !self.remote.preset_waiting)
+            || now.saturating_duration_since(started) >= VEHICLE_LOOKS_NOT_READY_RETRY
+        {
+            self.started = None;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        m: &Mod,
+        id: u32,
+        owner: u32,
+        car: Guid,
+        model: u64,
+        looks: Option<&VehicleLooks>,
+    ) -> bool {
+        let now = Instant::now();
+        self.bind(car, model, owner, looks, now);
+        let attempts = self.remote.not_ready_tries;
+        if self.remote.desired_owner == owner && looks.is_some_and(|l| l.model == model) {
+            self.remote.step(m, id, car, model, true, now);
+        }
+        if !self.holding(now) {
+            return false;
+        }
+        // A draw handler can arrive a few frames after the vehicle handle.
+        // Retry while empty. Once moving, keep the usual fitting cadence.
+        if self.remote.not_ready_tries > attempts {
+            self.remote.next_try_at = Some(now + VEHICLE_LOOKS_NOT_READY_RETRY / 5);
+        }
+        let speed = m
+            .call(n::GET_ENTITY_SPEED, &Args::new().guid(car))
+            .map(|r| r.float());
+        if copy_writable(speed, seats_empty(m, car)).is_err() {
+            self.started = None;
+            return false;
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -2309,7 +2440,7 @@ mod tests {
                     ..looks.clone()
                 });
                 t.sync_baseline(id, model, stored.as_ref());
-                if let Some(wire) = t.take_send(now, |at| pacer.take(at)) {
+                if let Some(wire) = t.take_send(now, |at| pacer.take(at, false)) {
                     server.receive(now, id, wire.version);
                 }
             }
@@ -2602,6 +2733,8 @@ mod tests {
         reassert_failures: usize,
         /// The presets the game has for this model, with their kits.
         presets: Vec<(u32, u32)>,
+        preset_calls: Vec<u32>,
+        hide_preset: bool,
     }
 
     impl FakeCopy {
@@ -2630,8 +2763,12 @@ mod tests {
             true
         }
         fn apply_preset(&mut self, preset: u32) -> bool {
+            self.preset_calls.push(preset);
             if let Some(&(preset, kit)) = self.presets.iter().find(|p| p.0 == preset) {
-                self.looks = make_looks(kit, preset, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA1)]);
+                self.looks = VehicleLooks {
+                    model: self.looks.model,
+                    ..make_looks(kit, preset, vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xA1)])
+                };
             }
             true
         }
@@ -2639,7 +2776,11 @@ mod tests {
             true
         }
         fn read(&mut self) -> Option<VehicleLooks> {
-            Some(self.looks.clone())
+            let mut looks = self.looks.clone();
+            if self.hide_preset {
+                looks.preset = 0;
+            }
+            Some(looks)
         }
         fn reassert_siren(&mut self) -> bool {
             if self.reassert_failures > 0 {
@@ -2660,12 +2801,157 @@ mod tests {
             reasserts: 0,
             reassert_failures: 0,
             presets: vec![(0x10, 0x100), (0x99, 0x900)],
+            ..Default::default()
         }
     }
 
     fn fit(copy: &mut FakeCopy, want: &VehicleLooks) -> VehicleLooksApplyOutcome {
         let have = copy.looks.clone();
         fit_copy(copy, want, have, &[], false, catalog, paint)
+    }
+
+    #[test]
+    fn patrol_gets_its_driver_look_before_seating_even_if_the_state_arrives_first() {
+        let t = Instant::now();
+        let car = Guid { low: 7, high: 8 };
+        let mut copy = plain_copy();
+        let mut patrol = PatrolLooks::default();
+        // A live patrol has no script spawn record. Use an actual police
+        // model and kit so the regular car's preset rules still apply.
+        let (model, kit, preset) = POLICE_BASES[1];
+        copy.looks.model = model;
+        copy.presets.push((preset, kit));
+        let want = VehicleLooks {
+            model,
+            version: 1,
+            ..make_looks(
+                kit,
+                preset,
+                vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)],
+            )
+        };
+        let wrong = VehicleLooks { model: 42, ..want.clone() };
+        for looks in [None, Some(&wrong)] {
+            patrol.bind(car, want.model, 5, looks, t);
+            assert!(patrol.holding(t));
+            assert!(!patrol.remote.is_due(want.model, t));
+        }
+        patrol.bind(car, want.model, 5, Some(&want), t);
+        assert!(patrol.remote.is_due(want.model, t));
+        let _ = patrol.remote.pass(8, t, |_, _, _| {
+            VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
+                preset_waits: true,
+                ..Default::default()
+            })
+        });
+        assert!(patrol.holding(t));
+        let ready = t + VEHICLE_LOOKS_NOT_READY_RETRY;
+        assert!(patrol.remote.is_due(want.model, ready));
+        let _ = patrol.remote.pass(8, ready, |w, _, _| fit(&mut copy, w));
+        assert!(!patrol.holding(ready));
+        assert_eq!(copy.looks.preset, want.preset);
+        assert_eq!(copy.queued, [0xB1, 0xC1]);
+        let next = VehicleLooks {
+            version: 2,
+            ..want.clone()
+        };
+        patrol.bind(car, want.model, 5, Some(&next), ready);
+        assert!(
+            !patrol.holding(ready),
+            "a revision cannot interrupt a moving car"
+        );
+    }
+
+    #[test]
+    fn patrol_readiness_is_bounded_and_a_new_car_does_not_inherit_the_last_look() {
+        let t = Instant::now();
+        let mut patrol = PatrolLooks::default();
+        let want = versioned(1, &make_looks(0x900, 0x99, Vec::new()));
+        patrol.bind(Guid { low: 7, high: 8 }, want.model, 5, Some(&want), t);
+        let car = Guid { low: 8, high: 8 };
+        patrol.bind(car, want.model, 5, None, t);
+        assert!(patrol.remote.desired().is_none());
+        assert!(patrol.holding(t));
+        let later = t + VEHICLE_LOOKS_NOT_READY_RETRY;
+        assert!(!patrol.holding(later));
+        patrol.bind(car, want.model, 5, Some(&want), later);
+        assert!(patrol.remote.is_due(want.model, later));
+        assert!(!patrol.holding(later));
+    }
+
+    #[test]
+    fn police_kit_without_a_preset_gets_one_base_then_the_reported_parts() {
+        let t = Instant::now();
+        let mut copy = plain_copy();
+        copy.looks.model = 0xbf0a_70c5_2349_c98f;
+        copy.hide_preset = true;
+        copy.presets.push((0x8bde_041c, 0xe94c_8542));
+        let want = VehicleLooks {
+            model: copy.looks.model,
+            version: 1,
+            ..make_looks(
+                0xe94c_8542,
+                0,
+                vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)],
+            )
+        };
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.accept(2, &want);
+        fit_frame(&mut remote, &mut copy, t);
+        assert_eq!(copy.preset_calls, [0x8bde_041c]);
+        assert_eq!(copy.queued, [0xB1, 0xC1]);
+        copy.land(&[0xB1, 0xC1]);
+        fit_frame(&mut remote, &mut copy, t + VEHICLE_LOOKS_RETRY_INTERVAL);
+        assert_eq!(remote.applied_version(), Some(1));
+        assert_eq!(copy.preset_calls.len(), 1);
+    }
+
+    #[test]
+    fn police_base_never_crosses_models_or_kits_or_replaces_a_named_preset() {
+        for (model, kit, preset) in POLICE_BASES {
+            let want = VehicleLooks {
+                version: 1,
+                model,
+                kit,
+                ..Default::default()
+            };
+            let have = VehicleLooks {
+                model,
+                kit: 42,
+                ..Default::default()
+            };
+            assert_eq!(base_preset(&want, &have), Some(preset));
+            assert_eq!(base_preset(&want, &want), None);
+            let mut other = want.clone();
+            other.kit = 1;
+            assert_eq!(base_preset(&other, &have), None);
+            other.kit = kit;
+            other.model = 1;
+            assert_eq!(base_preset(&other, &have), None);
+            other.kit = 42;
+            assert_eq!(base_preset(&want, &other), None);
+            other.model = model;
+            other.kit = kit;
+            other.preset = 17;
+            assert_eq!(base_preset(&other, &have), None, "only the listed base, never another preset");
+            other.preset = preset;
+            assert_eq!(base_preset(&other, &have), Some(preset));
+            let mut named = other.clone();
+            named.preset = 17;
+            named.spawn_preset = Some(5); // not the preset it names, so wants_preset turns it down
+            assert_eq!(base_preset(&named, &have), None, "a turned-down script preset keeps its provenance");
+            let mut copy = FakeCopy {
+                looks: have,
+                presets: vec![(preset, 99)],
+                ..Default::default()
+            };
+            let mut remote = RemoteVehicleLooksState::default();
+            remote.accept(2, &want);
+            let failed = fit_frame(&mut remote, &mut copy, Instant::now());
+            assert!(failed.counted_failed && remote.is_done());
+            assert_eq!(copy.preset_calls, [preset]);
+            assert!(copy.queued.is_empty());
+        }
     }
 
     #[test]
@@ -3053,16 +3339,31 @@ mod tests {
     }
 
     #[test]
+    fn patrol_and_player_looks_share_the_reserved_end_of_the_existing_burst() {
+        let t = Instant::now();
+        let mut pacer = Pacer::new();
+        for _ in 0..(SEND_BURST - SEND_RESERVED) as usize {
+            assert!(pacer.take(t, false));
+        }
+        assert!(!pacer.take(t, false));
+        for _ in 0..SEND_RESERVED as usize {
+            assert!(pacer.take(t, true));
+        }
+        assert!(!pacer.take(t, true));
+        assert!(pacer.take(t + SEND_EVERY, true));
+    }
+
+    #[test]
     fn pacer_allows_a_burst_then_one_send_per_interval() {
         let t0 = Instant::now();
         let mut pacer = Pacer::new();
         for _ in 0..SEND_BURST as usize {
-            assert!(pacer.take(t0));
+            assert!(pacer.take(t0, true));
         }
-        assert!(!pacer.take(t0));
-        assert!(!pacer.take(t0 + SEND_EVERY / 2));
-        assert!(pacer.take(t0 + SEND_EVERY + Duration::from_millis(1)));
-        assert!(!pacer.take(t0 + SEND_EVERY + Duration::from_millis(2)));
+        assert!(!pacer.take(t0, true));
+        assert!(!pacer.take(t0 + SEND_EVERY / 2, true));
+        assert!(pacer.take(t0 + SEND_EVERY + Duration::from_millis(1), true));
+        assert!(!pacer.take(t0 + SEND_EVERY + Duration::from_millis(2), true));
     }
 
     #[test]

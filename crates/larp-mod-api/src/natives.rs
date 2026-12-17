@@ -4240,6 +4240,20 @@ pub mod vehicle {
     /// title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's emergency lights are
     /// on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran).
     pub const IS_VEHICLE_SIREN_ON: u64 = 0x2bd8340a7e0612f6;
+    /// `bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle)`
+    ///
+    /// Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog
+    /// matches the slots. Whether this reports sound independently of the lights needs an in-game check.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const IS_VEHICLE_SIREN_AUDIO_ON: u64 = 0xc32047aeeaf9e21b;
+    /// `void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool muted)`
+    ///
+    /// Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog
+    /// matches the slots. The effect of unmuting a vehicle with its lights on needs an in-game check.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const SET_VEHICLE_HAS_MUTED_SIRENS: u64 = 0xa8f21f3c1960bf50;
     /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
     ///
     /// title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off. Tested
@@ -5313,6 +5327,7 @@ pub use vehicle::IS_VEHICLE_MODEL;
 pub use path::IS_VEHICLE_NODE_ID_VALID;
 pub use vehicle::IS_VEHICLE_ON_ALL_WHEELS;
 pub use vehicle::IS_VEHICLE_SEAT_FREE;
+pub use vehicle::IS_VEHICLE_SIREN_AUDIO_ON;
 pub use vehicle::IS_VEHICLE_SIREN_ON;
 pub use vehicle::IS_VEHICLE_STOPPED;
 pub use vehicle::IS_VEHICLE_STUCK_TIMER_UP;
@@ -5723,6 +5738,7 @@ pub use vehicle::SET_VEHICLE_FIXED;
 pub use vehicle::SET_VEHICLE_FORWARD_SPEED;
 pub use vehicle::SET_VEHICLE_HANDBRAKE;
 pub use vehicle::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER;
+pub use vehicle::SET_VEHICLE_HAS_MUTED_SIRENS;
 pub use vehicle::SET_VEHICLE_HAS_STRONG_AXLES;
 pub use vehicle::SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS;
 pub use vehicle::SET_VEHICLE_INDIVIDUAL_DOORS_LOCKED;
@@ -8351,6 +8367,8 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("VEHICLE", "_ADD_MOD_ITEM_TO_VEHICLE", 0xf8d9720ab9633c40),
     ("VEHICLE", "_REMOVE_MOD_ITEM_FROM_VEHICLE", 0xbaf45734dd937c4e),
     ("VEHICLE", "IS_VEHICLE_SIREN_ON", 0x2bd8340a7e0612f6),
+    ("VEHICLE", "IS_VEHICLE_SIREN_AUDIO_ON", 0xc32047aeeaf9e21b),
+    ("VEHICLE", "SET_VEHICLE_HAS_MUTED_SIRENS", 0xa8f21f3c1960bf50),
     ("VEHICLE", "SET_VEHICLE_SIREN", 0xbf8db1700ae93dc1),
     ("VEHICLE", "_SET_EMERGENCY_VEHICLE_SIREN_STATE", 0x23e82748bcee97b8),
     ("VEHICLE", "SET_VEHICLE_CHEAT_POWER_INCREASE", 0xad41e5e73182066b),
