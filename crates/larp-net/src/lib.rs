@@ -2762,7 +2762,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::SCRIPT_PROPS, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false

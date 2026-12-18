@@ -3597,3 +3597,263 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     drop(r);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_legacy_clients() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "sixm-srv-props-{}-{}",
+        std::process::id(),
+        server.addr.port()
+    ));
+    let res_a = root.join("roadblocks");
+    let res_b = root.join("other");
+    std::fs::create_dir_all(&res_a).unwrap();
+    std::fs::create_dir_all(&res_b).unwrap();
+    std::fs::write(res_a.join("resource.toml"), r#"server_scripts = ["server.luau"]"#).unwrap();
+    std::fs::write(
+        res_a.join("server.luau"),
+        r#"
+            local g = prop.place({model = "0x29d36e3922988b3d", x = 10, y = 20, z = 30, heading = 90})
+            local z7 = prop.place({model = "0x29d36e3922988b3d", x = 1, y = 2, z = 3, zone = 7})
+            print("boot_ids", g, z7)
+            -- Invalid model and spoofed wire event must both be refused.
+            local ok_bad = pcall(prop.place, {model = "unknown_model", x = 0, y = 0, z = 0})
+            local ok_both = pcall(prop.place, {model = "0x29d36e3922988b3d", x = 0, y = 0, z = 0, rz = 10, heading = 20})
+            local ok_spoof = pcall(net.emit, -1, "sixm:props1", {op = "del", ids = {g}})
+            print("checks", ok_bad, ok_both, ok_spoof)
+            local live_id = nil
+            register_command("place_live", function()
+                live_id = prop.place({model = "0x1111111111111111", x = 5, y = 6, z = 7, solid = false})
+                print("live_placed", live_id)
+            end, {restricted = true})
+            register_command("remove_live", function()
+                print("live_removed", prop.remove(live_id))
+            end, {restricted = true})
+        "#,
+    )
+    .unwrap();
+    std::fs::write(res_b.join("resource.toml"), r#"server_scripts = ["server.luau"]"#).unwrap();
+    std::fs::write(
+        res_b.join("server.luau"),
+        r#"
+            register_command("steal_prop", function(_, args)
+                local ok, err = pcall(prop.remove, tonumber(args[1]))
+                print("steal", ok, tostring(err))
+            end, {restricted = true})
+        "#,
+    )
+    .unwrap();
+
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let host = Resources::start(&server, root.clone(), Admins::default(), move |line| {
+        sink.lock().unwrap().push(line);
+    });
+    assert!(host.console("resources").contains("roadblocks"));
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("checks false false false")));
+
+    let addr = server.addr.to_string();
+    let prop_msgs = |evs: &[Event]| -> Vec<Json> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Event::Script { name, args } if name == "sixm:props1" => args.first().cloned(),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Modern client joins in zone 0: receives late-join snapshot with ONLY the global prop (not zone 7).
+    let alice = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    // Legacy/bot client without SCRIPT_PROPS joins: must receive zero sixm:props1 messages.
+    let legacy = Client::connect_bot(&addr, "legacy", Identity::generate().unwrap()).unwrap();
+
+    let mut snap = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        snap.extend(prop_msgs(&wait(&alice, 50)));
+        if snap.iter().any(|m| m["op"] == "snap" && m["done"] == true) {
+            break;
+        }
+    }
+    let first = snap.iter().find(|m| m["op"] == "snap").expect("initial snapshot");
+    assert_eq!(first["reset"], true);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "zone 7 prop must stay out of zone 0: {items:?}");
+    let global_id = items[0]["id"].as_u64().unwrap();
+    assert_eq!(items[0]["m"], "0x29d36e3922988b3d");
+    assert_eq!(items[0]["rot"], json!([0.0, 0.0, 90.0]));
+    assert_eq!(items[0]["s"], true);
+    assert!(prop_msgs(&wait(&legacy, 200)).is_empty(), "peer without SCRIPT_PROPS gets nothing");
+
+    // Another resource cannot remove roadblocks' prop.
+    host.console(&format!("steal_prop {global_id}"));
+    assert!(
+        lines.lock().unwrap().iter().any(|l| l.contains("another resource owns this prop")),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+
+    // Move alice to zone 7: receives fresh snapshot with BOTH the global and zone 7 props.
+    let alice_id = alice.view().id.unwrap();
+    assert!(server.handle().set_zone(alice_id, 7));
+    let mut z7_msgs = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        z7_msgs.extend(prop_msgs(&wait(&alice, 50)));
+        if z7_msgs.iter().any(|m| m["op"] == "snap" && m["items"].as_array().is_some_and(|a| a.len() == 2)) {
+            break;
+        }
+    }
+    assert!(z7_msgs.iter().any(|m| m["op"] == "snap" && m["items"].as_array().unwrap().len() == 2), "{z7_msgs:?}");
+
+    // Move back to zone 0: zone 7 prop disappears cleanly.
+    assert!(server.handle().set_zone(alice_id, 0));
+    let mut z0_msgs = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        z0_msgs.extend(prop_msgs(&wait(&alice, 50)));
+        if z0_msgs.iter().any(|m| m["op"] == "snap" && m["items"].as_array().is_some_and(|a| a.len() == 1)) {
+            break;
+        }
+    }
+    assert!(z0_msgs.iter().any(|m| m["op"] == "snap" && m["items"].as_array().unwrap().len() == 1), "{z0_msgs:?}");
+
+    // Live place & remove send incremental set and del deltas.
+    host.console("place_live");
+    let mut set_msgs = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        set_msgs.extend(prop_msgs(&wait(&alice, 50)));
+        if set_msgs.iter().any(|m| m["op"] == "set") {
+            break;
+        }
+    }
+    let live_item = &set_msgs.iter().find(|m| m["op"] == "set").unwrap()["items"][0];
+    let live_id = live_item["id"].as_u64().unwrap();
+    assert_eq!(live_item["m"], "0x1111111111111111");
+    assert_eq!(live_item["s"], false);
+
+    host.console("remove_live");
+    let mut del_msgs = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        del_msgs.extend(prop_msgs(&wait(&alice, 50)));
+        if del_msgs.iter().any(|m| m["op"] == "del" && m["ids"] == json!([live_id])) {
+            break;
+        }
+    }
+    assert!(del_msgs.iter().any(|m| m["op"] == "del" && m["ids"] == json!([live_id])), "{del_msgs:?}");
+
+    // Restart removes old global_id and sends a brand-new id without collision.
+    assert!(host.console("restart roadblocks").contains("restarted"));
+    let mut restart_msgs = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        restart_msgs.extend(prop_msgs(&wait(&alice, 50)));
+        let saw_del = restart_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().is_some_and(|a| a.contains(&json!(global_id))));
+        let saw_new = restart_msgs.iter().any(|m| m["op"] == "set" && m["items"].as_array().is_some_and(|a| a.len() == 1));
+        if saw_del && saw_new {
+            break;
+        }
+    }
+    let new_global_id = restart_msgs
+        .iter()
+        .find(|m| m["op"] == "set")
+        .unwrap()["items"][0]["id"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(new_global_id, global_id);
+
+    // Stopping the resource deletes the remaining prop.
+    assert!(host.console("stop roadblocks").contains("stopped"));
+    let mut stop_msgs = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        stop_msgs.extend(prop_msgs(&wait(&alice, 50)));
+        if stop_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().is_some_and(|a| a.contains(&json!(new_global_id)))) {
+            break;
+        }
+    }
+    assert!(stop_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().unwrap().contains(&json!(new_global_id))));
+    assert!(prop_msgs(&wait(&legacy, 150)).is_empty(), "legacy peer never receives any sixm:props1");
+
+    alice.close();
+    legacy.close();
+    drop(host);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn server_props_resolve_named_own_models_from_resource() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "sixm-srv-named-props-{}-{}",
+        std::process::id(),
+        server.addr.port()
+    ));
+    let res = root.join("cones_named_test");
+    std::fs::create_dir_all(res.join("models")).unwrap();
+    std::fs::write(
+        res.join("models/cone.model.json"),
+        r#"{"version":1,"name":"road_cone","parts":[{"corners":[[0,0,0,0,0,1],[0.5,0,0,0,0,1],[0,0.5,0.8,0,0,1]],"faces":[[0,1,2]]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        res.join("resource.toml"),
+        "server_scripts = [\"server.luau\"]\nmodels = [\"models/cone.model.json\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        res.join("server.luau"),
+        r#"
+            local id = prop.place({model = "road_cone", x = 10, y = 20, z = 30})
+            local ok_bad = pcall(prop.place, {model = "no_such_cone", x = 0, y = 0, z = 0})
+            print("named_placed", id, ok_bad)
+        "#,
+    )
+    .unwrap();
+
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let host = Resources::start(&server, root.clone(), Admins::default(), move |line| {
+        sink.lock().unwrap().push(line);
+    });
+    assert!(host.console("resources").contains("cones_named_test"));
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("named_placed") && l.contains("false")));
+
+    let given = super::names::given("cones_named_test");
+    assert_eq!(given.len(), 1);
+    let expected_hash = format!("0x{:016x}", given[0].1);
+
+    let alice = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    let mut found = None;
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        for e in wait(&alice, 50) {
+            if let Event::Script { name, args } = e
+                && name == "sixm:props1"
+                && let Some(msg) = args.first()
+                && msg["op"] == "snap"
+            {
+                found = Some(msg.clone());
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let snap = found.expect("named model snapshot");
+    assert_eq!(snap["items"][0]["m"], expected_hash, "named model resolved to donor hash");
+    assert_eq!(snap["items"][0]["s"], true, "solid defaults true so #668 collision applies");
+
+    host.console("stop cones_named_test");
+    alice.close();
+    drop(host);
+    let _ = std::fs::remove_dir_all(root);
+}

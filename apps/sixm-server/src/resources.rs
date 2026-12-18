@@ -87,6 +87,7 @@ mod places;
 mod areas;
 mod projection;
 mod doors;
+mod props;
 mod player_data;
 mod event_limits;
 
@@ -640,6 +641,7 @@ struct Running {
 
 struct Host {
     doors: std::rc::Rc<std::cell::RefCell<doors::Doors>>,
+    props: std::rc::Rc<std::cell::RefCell<props::Props>>,
     online: bool,
     db: crate::database::Engine,
     session: std::rc::Rc<std::cell::Cell<Option<(Option<u64>, Instant)>>>,
@@ -1021,6 +1023,7 @@ impl Host {
     ) -> Host {
         Host {
             doors: Default::default(),
+            props: Default::default(),
             online,
             db,
             session: Default::default(),
@@ -1116,6 +1119,7 @@ impl Host {
             self.sample_places();
             self.projection.tick(&self.handle,&self.world);
             self.doors.borrow_mut().send(&self.handle, None);
+            self.props.borrow_mut().sync(&self.handle);
         }
     }
 
@@ -1123,6 +1127,7 @@ impl Host {
         match i {
             In::Joined(p) => {
                 self.doors.borrow_mut().send(&self.handle, Some(p.id));
+                self.props.borrow_mut().sync(&self.handle);
                 // What is waiting goes first: the snapshot is the latest, and the
                 // joiner hears nothing older after it.
                 self.send_player_data();
@@ -1519,8 +1524,9 @@ impl Host {
                 self.calls.withdraw(name);
                 r.lease.seal();
                 r.vm.fire("resource_stopping", &[]);
-                // After its last callback, which may still set a limit.
+                // After its last callback, which may still set a limit or place a prop.
                 self.limits.borrow_mut().stopped(r.owner);
+                self.props.borrow_mut().stopped(r.owner);
                 r.db.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
@@ -1569,7 +1575,7 @@ impl Host {
             vm.join(&self.calls);
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
-            self.api(&vm, cars.1.clone(), owner)?;
+            self.api(&vm, cars.1.clone(), owner, picks.clone())?;
             maps::bind(&vm, &manifest, &bundle.files)?;
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
@@ -1634,8 +1640,9 @@ impl Host {
                     self.calls.withdraw(name);
                     old.lease.seal();
                     old.vm.fire("resource_stopping", &[]);
-                    // After its last callback, which may still set a limit.
+                    // After its last callback, which may still set a limit or place a prop.
                     self.limits.borrow_mut().stopped(old.owner);
+                    self.props.borrow_mut().stopped(old.owner);
                     old.db.stop();
                 }
                 if had_client && !r.has_client {
@@ -1667,6 +1674,7 @@ impl Host {
             Err(e) => {
                 // What its scripts set before they failed goes with them.
                 self.limits.borrow_mut().stopped(owner);
+                self.props.borrow_mut().stopped(owner);
                 format!("{name} not started: {e}")
             }
         }
@@ -1683,8 +1691,15 @@ impl Host {
     }
 
     /// The server's functions for a resource's scripts.
-    fn api(&self, vm: &Vm, instance: Arc<()>, owner: u64) -> Result<(), String> {
+    fn api(
+        &self,
+        vm: &Vm,
+        instance: Arc<()>,
+        owner: u64,
+        picks: BTreeMap<String, u64>,
+    ) -> Result<(), String> {
         doors::bind(vm, self.doors.clone(), self.handle.world().empty_world)?;
+        props::bind(vm, self.props.clone(), owner, picks)?;
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
             vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {
@@ -1710,6 +1725,9 @@ impl Host {
         vm.function("net", "emit", move |lua, (target, name, args): (i64, String, Variadic<Value>)| {
             if name == player_data::EVENT {
                 return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use player_data.set)", player_data::EVENT)));
+            }
+            if name == props::EVENT {
+                return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use prop.place / prop.remove)", props::EVENT)));
             }
             let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
             h.emit(to, &name, to_json(lua, args)?);

@@ -927,7 +927,8 @@ impl Client {
                         | crate::world::COMPACT_VOICE
                         | crate::world::STATION_AUDIO
                         | crate::world::GESTURES
-                        | crate::world::GRAPPLE,
+                        | crate::world::GRAPPLE
+                        | crate::world::SCRIPT_PROPS,
                 ),
             },
             Ways::usual(),

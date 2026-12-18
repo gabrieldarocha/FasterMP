@@ -1,5 +1,6 @@
-//! The objects of a server's map files (`maps` in resource.toml) and of client
-//! scripts (`prop.set`, `prop.hide`), placed in this game.
+//! The objects of a server's map files (`maps` in resource.toml), of server
+//! resources (`prop.place` / `prop.remove`, received over `sixm:props1`), and
+//! of client scripts (`prop.set`, `prop.hide`), placed in this game.
 //!
 //! A resource's map files come with its bundle, already checked by the server;
 //! they are read again here and nothing in them is trusted. Client scripts may
@@ -40,6 +41,13 @@ const ALL: usize = 131_072;
 /// together, may keep. They share [`SHOWN_MAX`] and [`ASK_A_LOOK`] with map files.
 pub(crate) const SCRIPT_PER_RESOURCE: usize = 512;
 pub(crate) const SCRIPT_ALL: usize = 2048;
+/// The wire event carrying server-placed resource props (`prop.place` / `prop.remove`).
+pub(crate) const SERVER_EVENT: &str = "sixm:props1";
+/// The most server-placed props (`prop.place`) one resource, and all resources
+/// together, may keep on the client.
+pub(crate) const SERVER_PER_RESOURCE: usize = 512;
+pub(crate) const SERVER_ALL: usize = 2048;
+const MAX_SERVER_OWNER_BYTES: usize = 64;
 /// The most script-placed model hides (`prop.hide`) one resource may keep
 /// (sharing [`HIDES_MAX`] with map files).
 pub(crate) const SCRIPT_HIDES_PER_RESOURCE: usize = 64;
@@ -241,16 +249,66 @@ impl State {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Origin {
+    /// Static entry from `.map.json`, retired by `(owner, generation)`.
+    MapFile { generation: u64 },
+    /// Client-side Luau `prop.set(id, spec)`, scoped to `owner`.
+    ClientScript { key: Id },
+    /// Authoritative server-placed prop (`prop.place`), keyed by server-assigned `id`.
+    ServerProp { id: u64 },
+}
+
 struct Entry {
     owner: String,
-    /// Which start of its resource it came with (`0` for `prop.set`).
-    generation: u64,
-    /// `None` for `.map.json` entries, `Some(id)` for `prop.set`.
-    key: Option<Id>,
+    origin: Origin,
     spec: Spec,
     state: State,
     /// A script updated `spec` (same model) while `Shown`: re-apply transform.
     transform_dirty: bool,
+    /// Whether `ask()` installed collision boxes before `CREATE_OBJECT` (true when spawned `solid`).
+    solid_ready: bool,
+}
+
+impl Entry {
+    #[cfg(test)]
+    fn is_map_file(&self) -> bool {
+        matches!(self.origin, Origin::MapFile { .. })
+    }
+
+    fn map_generation(&self) -> Option<u64> {
+        match self.origin {
+            Origin::MapFile { generation } => Some(generation),
+            _ => None,
+        }
+    }
+
+    fn is_client_script(&self) -> bool {
+        matches!(self.origin, Origin::ClientScript { .. })
+    }
+
+    fn client_key(&self) -> Option<&Id> {
+        match &self.origin {
+            Origin::ClientScript { key } => Some(key),
+            _ => None,
+        }
+    }
+
+    fn is_server_prop(&self) -> bool {
+        matches!(self.origin, Origin::ServerProp { .. })
+    }
+
+    fn server_id(&self) -> Option<u64> {
+        match self.origin {
+            Origin::ServerProp { id } => Some(id),
+            _ => None,
+        }
+    }
+
+    fn map_leaving(&self, leaving: &[(String, u64)]) -> bool {
+        self.map_generation()
+            .is_some_and(|g| leaves(leaving, &self.owner, g))
+    }
 }
 
 #[derive(Default)]
@@ -262,11 +320,11 @@ struct Placer {
     /// Requests given up on (timed out, or their entry retired): an object that turns up for one
     /// is deleted, until [`LATE_FOR`].
     late: Vec<(Spec, Instant)>,
-    /// Objects removed or replaced by `prop.clear` / `prop.set`, deleted on the next ticks.
+    /// Objects removed or replaced by `prop.clear` / `prop.set` / server removals, deleted on the next ticks.
     delete_guids: Vec<Guid>,
     /// Objects already sent to `DELETE_OBJECT` whose asynchronous teardown may still be in flight.
     deleting: Vec<(Guid, Instant)>,
-    /// Models released by `prop.clear` / `prop.set` / leaving sweeps, unloaded on the next ticks.
+    /// Models released by `prop.clear` / `prop.set` / server removals / leaving sweeps, unloaded on the next ticks.
     unload_models: Vec<u64>,
     /// Active hides removed or replaced by `prop.unhide` / `prop.hide`, taken back on the next ticks.
     unhide_queue: Vec<HideSpec>,
@@ -285,14 +343,21 @@ struct Placer {
     reach: f32,
     /// Entries in play: asked for, loading, shown or waiting. Every other one is away or refused.
     live: Vec<usize>,
-    /// Indices into `entries` with `key.is_some()`, so script lookups never scan map files.
+    /// Indices into `entries` with `Origin::ClientScript`, so client script lookups never scan map files.
     script_idx: Vec<usize>,
+    /// Indices into `entries` with `Origin::ServerProp`, so server prop lookups never scan map files.
+    server_idx: Vec<usize>,
+    /// Staged snapshot across a multi-chunk `snap` (`reset: true` .. `done: true`).
+    /// Committed atomically on `done: true` (pruning replaced entries *before* inserting new ones).
+    server_snap: Option<std::collections::BTreeMap<u64, (String, Spec)>>,
     /// Grid cells or max reach changed: rebuild `grid` on the next `look()` (never in `flush_pending`).
     grid_dirty: bool,
     /// `entries` shrank via `retain`: rebuild `live` before the next frame's moves or look.
     live_dirty: bool,
-    /// `entries` shrank via `retain`: rebuild `script_idx` before the next script lookup.
+    /// `entries` shrank via `retain`: rebuild `script_idx` before the next client script lookup.
     script_dirty: bool,
+    /// `entries` shrank via `retain`: rebuild `server_idx` before the next server prop lookup.
+    server_dirty: bool,
     /// At least one `Shown` entry has `transform_dirty == true`.
     pending_moves: bool,
 }
@@ -311,25 +376,29 @@ fn rebuild_live(p: &mut Placer) {
     p.live_dirty = false;
 }
 
-/// The grid, live list and script index made again from the entries.
+/// The grid, live list and script/server indices made again from the entries.
 fn index(p: &mut Placer) {
     p.grid.clear();
     p.reach = 0.0;
     p.live.clear();
     p.script_idx.clear();
+    p.server_idx.clear();
     for (i, e) in p.entries.iter().enumerate() {
         p.grid.entry(cell_of(e.spec.pos)).or_default().push(i as u32);
         p.reach = p.reach.max(e.spec.distance + KEEP_BEYOND);
         if in_play(e.state) {
             p.live.push(i);
         }
-        if e.key.is_some() {
-            p.script_idx.push(i);
+        match e.origin {
+            Origin::MapFile { .. } => {}
+            Origin::ClientScript { .. } => p.script_idx.push(i),
+            Origin::ServerProp { .. } => p.server_idx.push(i),
         }
     }
     p.grid_dirty = false;
     p.live_dirty = false;
     p.script_dirty = false;
+    p.server_dirty = false;
 }
 
 fn ensure_script_idx(p: &mut Placer) {
@@ -338,11 +407,24 @@ fn ensure_script_idx(p: &mut Placer) {
     }
     p.script_idx.clear();
     for (i, e) in p.entries.iter().enumerate() {
-        if e.key.is_some() {
+        if e.is_client_script() {
             p.script_idx.push(i);
         }
     }
     p.script_dirty = false;
+}
+
+fn ensure_server_idx(p: &mut Placer) {
+    if !p.server_dirty {
+        return;
+    }
+    p.server_idx.clear();
+    for (i, e) in p.entries.iter().enumerate() {
+        if e.is_server_prop() {
+            p.server_idx.push(i);
+        }
+    }
+    p.server_dirty = false;
 }
 
 fn queue_unload(unload_models: &mut Vec<u64>, model: u64) {
@@ -385,6 +467,99 @@ fn retire_entry_state(p: &mut Placer, state: State, spec: Spec, now: Instant) {
 }
 
 impl Placer {
+    fn update_entry_in_place(&mut self, idx: usize, spec: Spec, now: Instant) {
+        let old_spec = self.entries[idx].spec;
+        if old_spec == spec {
+            return;
+        }
+        let needs_solid_recreate = !old_spec.solid
+            && spec.solid
+            && !self.entries[idx].solid_ready
+            && matches!(self.entries[idx].state, State::Shown { .. } | State::Asked { .. });
+        if old_spec.model != spec.model || needs_solid_recreate {
+            let old_state = std::mem::replace(&mut self.entries[idx].state, State::Away);
+            self.entries[idx].spec = spec;
+            self.entries[idx].transform_dirty = false;
+            self.entries[idx].solid_ready = false;
+            retire_entry_state(self, old_state, old_spec, now);
+            if cell_of(old_spec.pos) != cell_of(spec.pos) || old_spec.distance != spec.distance {
+                self.grid_dirty = true;
+            }
+            return;
+        }
+        // Same model: update in place without deleting/respawning a live object.
+        self.entries[idx].spec = spec;
+        if cell_of(old_spec.pos) != cell_of(spec.pos) || old_spec.distance != spec.distance {
+            self.grid_dirty = true;
+        }
+        let transform_changed = old_spec.pos != spec.pos
+            || old_spec.rotation != spec.rotation
+            || old_spec.solid != spec.solid
+            || old_spec.frozen != spec.frozen;
+        match self.entries[idx].state {
+            State::Shown { .. } if transform_changed => {
+                self.entries[idx].transform_dirty = true;
+                self.pending_moves = true;
+            }
+            State::Wait(_) if dist(old_spec.pos, v3(spec.pos)) > FIND_WITHIN => {
+                self.entries[idx].state = State::Away;
+            }
+            // `Asked` keeps its original `pos` so `made()` still finds the object
+            // being created and `settle()` immediately moves it to the latest `spec`.
+            // `Refused` stays refused until the model changes.
+            _ => {}
+        }
+    }
+
+    fn has_global_room(&self) -> bool {
+        if self.entries.len() < ALL {
+            return true;
+        }
+        let active_all = if self.leaving.is_empty() {
+            self.entries.len()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| !e.map_leaving(&self.leaving))
+                .count()
+        };
+        active_all < ALL
+    }
+
+    /// Removes `entries[idx]` via `swap_remove`, keeping `script_idx`, `server_idx`
+    /// and `live` consistent without rescanning `entries`. The caller must already
+    /// have removed `idx` from its own origin index (`script_idx` or `server_idx`).
+    fn remove_entry_at(&mut self, idx: usize, now: Instant) {
+        let removed = self.entries.swap_remove(idx);
+        let last = self.entries.len();
+        if idx != last {
+            match self.entries[idx].origin {
+                Origin::MapFile { .. } => {}
+                Origin::ClientScript { .. } if !self.script_dirty => {
+                    if let Some(slot) = self.script_idx.iter_mut().find(|slot| **slot == last) {
+                        *slot = idx;
+                    }
+                }
+                Origin::ServerProp { .. } if !self.server_dirty => {
+                    if let Some(slot) = self.server_idx.iter_mut().find(|slot| **slot == last) {
+                        *slot = idx;
+                    }
+                }
+                _ => {}
+            }
+            if !self.live_dirty {
+                self.live.retain(|&i| i != idx);
+                if let Some(slot) = self.live.iter_mut().find(|slot| **slot == last) {
+                    *slot = idx;
+                }
+            }
+        } else if !self.live_dirty {
+            self.live.retain(|&i| i != idx);
+        }
+        retire_entry_state(self, removed.state, removed.spec, now);
+        self.grid_dirty = true;
+    }
+
     fn set_script_prop(
         &mut self,
         owner: &str,
@@ -399,49 +574,13 @@ impl Placer {
             let e = &self.entries[idx];
             if e.owner == owner {
                 owned += 1;
-                if e.key.as_ref().is_some_and(|k| id.is(k)) {
+                if e.client_key().is_some_and(|k| id.is(k)) {
                     existing = Some(idx);
                 }
             }
         }
         if let Some(idx) = existing {
-            let old_spec = self.entries[idx].spec;
-            if old_spec == spec {
-                return Ok(());
-            }
-            if old_spec.model != spec.model {
-                let old_state = std::mem::replace(&mut self.entries[idx].state, State::Away);
-                self.entries[idx].spec = spec;
-                self.entries[idx].transform_dirty = false;
-                retire_entry_state(self, old_state, old_spec, now);
-                if cell_of(old_spec.pos) != cell_of(spec.pos) || old_spec.distance != spec.distance
-                {
-                    self.grid_dirty = true;
-                }
-                return Ok(());
-            }
-            // Same model: update in place without deleting/respawning a live object.
-            self.entries[idx].spec = spec;
-            if cell_of(old_spec.pos) != cell_of(spec.pos) || old_spec.distance != spec.distance {
-                self.grid_dirty = true;
-            }
-            let transform_changed = old_spec.pos != spec.pos
-                || old_spec.rotation != spec.rotation
-                || old_spec.solid != spec.solid
-                || old_spec.frozen != spec.frozen;
-            match self.entries[idx].state {
-                State::Shown { .. } if transform_changed => {
-                    self.entries[idx].transform_dirty = true;
-                    self.pending_moves = true;
-                }
-                State::Wait(_) if dist(old_spec.pos, v3(spec.pos)) > FIND_WITHIN => {
-                    self.entries[idx].state = State::Away;
-                }
-                // `Asked` keeps its original `pos` so `made()` still finds the object
-                // being created and `settle()` immediately moves it to the latest `spec`.
-                // `Refused` stays refused until the model changes.
-                _ => {}
-            }
+            self.update_entry_in_place(idx, spec, now);
             return Ok(());
         }
         if owned >= SCRIPT_PER_RESOURCE {
@@ -450,27 +589,17 @@ impl Placer {
         if self.script_idx.len() >= SCRIPT_ALL {
             return Err("prop.set: at most 2048 props in all");
         }
-        if self.entries.len() >= ALL {
-            let active_all = if self.leaving.is_empty() {
-                self.entries.len()
-            } else {
-                self.entries
-                    .iter()
-                    .filter(|e| !(e.key.is_none() && leaves(&self.leaving, &e.owner, e.generation)))
-                    .count()
-            };
-            if active_all >= ALL {
-                return Err("prop.set: map object limit reached");
-            }
+        if !self.has_global_room() {
+            return Err("prop.set: map object limit reached");
         }
         let idx = self.entries.len();
         self.entries.push(Entry {
             owner: owner.to_owned(),
-            generation: 0,
-            key: Some(id.own()),
+            origin: Origin::ClientScript { key: id.own() },
             spec,
             state: State::Away,
             transform_dirty: false,
+            solid_ready: false,
         });
         self.script_idx.push(idx);
         if !self.grid_dirty {
@@ -484,31 +613,12 @@ impl Placer {
         ensure_script_idx(self);
         let Some(pos) = self.script_idx.iter().position(|&idx| {
             let e = &self.entries[idx];
-            e.owner == owner && e.key.as_ref().is_some_and(|k| id.is(k))
+            e.owner == owner && e.client_key().is_some_and(|k| id.is(k))
         }) else {
             return false;
         };
         let idx = self.script_idx.swap_remove(pos);
-        let removed = self.entries.swap_remove(idx);
-        let last = self.entries.len();
-        // Keep `script_idx` and `live` valid in O(script_idx + live) without rescanning `entries`.
-        if idx != last {
-            if self.entries[idx].key.is_some()
-                && let Some(slot) = self.script_idx.iter_mut().find(|slot| **slot == last)
-            {
-                *slot = idx;
-            }
-            if !self.live_dirty {
-                self.live.retain(|&i| i != idx);
-                if let Some(slot) = self.live.iter_mut().find(|slot| **slot == last) {
-                    *slot = idx;
-                }
-            }
-        } else if !self.live_dirty {
-            self.live.retain(|&i| i != idx);
-        }
-        retire_entry_state(self, removed.state, removed.spec, now);
-        self.grid_dirty = true;
+        self.remove_entry_at(idx, now);
         true
     }
 
@@ -519,7 +629,7 @@ impl Placer {
         }
         let mut to_retire = Vec::new();
         self.entries.retain(|e| {
-            if e.owner == owner && e.key.is_some() {
+            if e.owner == owner && e.is_client_script() {
                 to_retire.push((e.state, e.spec));
                 false
             } else {
@@ -532,6 +642,155 @@ impl Placer {
         self.grid_dirty = true;
         self.live_dirty = true;
         self.script_dirty = true;
+        self.server_dirty = true;
+        true
+    }
+
+    fn set_server_prop(
+        &mut self,
+        owner: &str,
+        id: u64,
+        spec: Spec,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        if id == 0 || owner.is_empty() || owner.len() > MAX_SERVER_OWNER_BYTES {
+            return Err("server prop: invalid id or owner");
+        }
+        ensure_server_idx(self);
+        let mut owned = 0usize;
+        let mut existing = None;
+        for &idx in &self.server_idx {
+            let e = &self.entries[idx];
+            if e.server_id() == Some(id) {
+                existing = Some(idx);
+            }
+            if e.owner == owner {
+                owned += 1;
+            }
+        }
+        if let Some(idx) = existing {
+            if self.entries[idx].owner != owner {
+                if owned >= SERVER_PER_RESOURCE {
+                    return Err("server prop: at most 512 props per resource");
+                }
+                self.entries[idx].owner = owner.to_owned();
+            }
+            self.update_entry_in_place(idx, spec, now);
+            return Ok(());
+        }
+        if owned >= SERVER_PER_RESOURCE {
+            return Err("server prop: at most 512 props per resource");
+        }
+        if self.server_idx.len() >= SERVER_ALL {
+            return Err("server prop: at most 2048 props in all");
+        }
+        if !self.has_global_room() {
+            return Err("server prop: map object limit reached");
+        }
+        let idx = self.entries.len();
+        self.entries.push(Entry {
+            owner: owner.to_owned(),
+            origin: Origin::ServerProp { id },
+            spec,
+            state: State::Away,
+            transform_dirty: false,
+            solid_ready: false,
+        });
+        self.server_idx.push(idx);
+        if !self.grid_dirty {
+            self.grid.entry(cell_of(spec.pos)).or_default().push(idx as u32);
+            self.reach = self.reach.max(spec.distance + KEEP_BEYOND);
+        }
+        Ok(())
+    }
+
+    fn remove_server_prop(&mut self, id: u64, now: Instant) -> bool {
+        ensure_server_idx(self);
+        let Some(pos) = self
+            .server_idx
+            .iter()
+            .position(|&idx| self.entries[idx].server_id() == Some(id))
+        else {
+            return false;
+        };
+        let idx = self.server_idx.swap_remove(pos);
+        self.remove_entry_at(idx, now);
+        true
+    }
+
+    fn remove_server_props_batch(
+        &mut self,
+        ids: &std::collections::HashSet<u64>,
+        now: Instant,
+    ) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        if ids.len() <= 32 {
+            let mut any = false;
+            for &id in ids {
+                any |= self.remove_server_prop(id, now);
+            }
+            return any;
+        }
+        ensure_server_idx(self);
+        let any_drop = self.server_idx.iter().any(|&idx| {
+            self.entries[idx]
+                .server_id()
+                .is_some_and(|id| ids.contains(&id))
+        });
+        if !any_drop {
+            return false;
+        }
+        let mut to_retire = Vec::new();
+        self.entries.retain(|e| {
+            if let Some(id) = e.server_id()
+                && ids.contains(&id)
+            {
+                to_retire.push((e.state, e.spec));
+                false
+            } else {
+                true
+            }
+        });
+        for (state, spec) in to_retire {
+            retire_entry_state(self, state, spec, now);
+        }
+        self.grid_dirty = true;
+        self.live_dirty = true;
+        self.script_dirty = true;
+        self.server_dirty = true;
+        true
+    }
+
+    fn retain_server_props(&mut self, keep: &std::collections::HashSet<u64>, now: Instant) -> bool {
+        ensure_server_idx(self);
+        let any_drop = self.server_idx.iter().any(|&idx| {
+            self.entries[idx]
+                .server_id()
+                .is_some_and(|id| !keep.contains(&id))
+        });
+        if !any_drop {
+            return false;
+        }
+        let mut to_retire = Vec::new();
+        self.entries.retain(|e| {
+            if let Some(id) = e.server_id()
+                && !keep.contains(&id)
+            {
+                to_retire.push((e.state, e.spec));
+                false
+            } else {
+                true
+            }
+        });
+        for (state, spec) in to_retire {
+            retire_entry_state(self, state, spec, now);
+        }
+        self.grid_dirty = true;
+        self.live_dirty = true;
+        self.script_dirty = true;
+        self.server_dirty = true;
         true
     }
 
@@ -674,13 +933,219 @@ pub fn release_script(owner: &str) {
     with(|p| p.release_script(owner, Instant::now()));
 }
 
+/// Whether any map-file, client-script, or server-placed prop or hide is held.
+pub fn has_any() -> bool {
+    with(|p| !p.entries.is_empty() || !p.hides.is_empty())
+}
+
+fn parse_server_item(v: &serde_json::Value) -> Option<(u64, &str, Spec)> {
+    let o = v.as_object()?;
+    let id = o.get("id")?.as_u64().filter(|&id| id > 0)?;
+    let owner = o.get("r")?.as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= MAX_SERVER_OWNER_BYTES
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })?;
+    let model = parse_script_model(o.get("m")?.as_str()?)?;
+    let three = |key: &str| -> Option<[f64; 3]> {
+        let a = o.get(key)?.as_array()?;
+        if a.len() != 3 {
+            return None;
+        }
+        Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+    };
+    let pos = three("p")?;
+    let rot = three("rot")?;
+    let solid = o.get("s")?.as_bool()?;
+    let frozen = o.get("f")?.as_bool()?;
+    let distance = o.get("d")?.as_f64()?;
+    let spec = Spec::new(model, pos, rot, solid, frozen, distance).ok()?;
+    Some((id, owner, spec))
+}
+
+fn stage_server_item(
+    staged: &mut std::collections::BTreeMap<u64, (String, Spec)>,
+    id: u64,
+    owner: &str,
+    spec: Spec,
+) -> Result<(), &'static str> {
+    if let Some((prev_owner, _)) = staged.get(&id) {
+        if prev_owner != owner {
+            let owned = staged.values().filter(|(o, _)| o == owner).count();
+            if owned >= SERVER_PER_RESOURCE {
+                return Err("server prop: at most 512 props per resource");
+            }
+        }
+        staged.insert(id, (owner.to_owned(), spec));
+        return Ok(());
+    }
+    if staged.len() >= SERVER_ALL {
+        return Err("server prop: at most 2048 props in all");
+    }
+    let owned = staged.values().filter(|(o, _)| o == owner).count();
+    if owned >= SERVER_PER_RESOURCE {
+        return Err("server prop: at most 512 props per resource");
+    }
+    staged.insert(id, (owner.to_owned(), spec));
+    Ok(())
+}
+
+/// Applies one `sixm:props1` message from the server (`snap`, `set`, or `del`).
+/// Every field and array length is bounded and re-checked on the client before
+/// entering [`Placer`]. Snapshots stage items until `done: true` and prune
+/// replaced entries *before* inserting new ones so full-cap replacements never drop props.
+pub(crate) fn apply_server_event(m: &Mod, args: &[serde_json::Value]) {
+    let Some(obj) = args.first().and_then(|v| v.as_object()) else {
+        return;
+    };
+    let Some(op) = obj.get("op").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let now = Instant::now();
+    let mut logged_err = false;
+    with(|p| match op {
+        "snap" => {
+            let reset = obj.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let done = obj.get("done").and_then(|v| v.as_bool()).unwrap_or(true);
+            if reset {
+                p.server_snap = Some(std::collections::BTreeMap::new());
+            } else if p.server_snap.is_none() {
+                return;
+            }
+            if let Some(items) = obj.get("items").and_then(|v| v.as_array())
+                && let Some(staged) = p.server_snap.as_mut()
+            {
+                for item in items.iter().take(SERVER_ALL) {
+                    let Some((id, owner, spec)) = parse_server_item(item) else {
+                        if !logged_err {
+                            m.log("map objects: ignored malformed server prop in snapshot");
+                            logged_err = true;
+                        }
+                        continue;
+                    };
+                    if let Err(why) = stage_server_item(staged, id, owner, spec)
+                        && !logged_err
+                    {
+                        m.log(&format!("map objects: [{owner}] {why}"));
+                        logged_err = true;
+                    }
+                }
+            }
+            if done && let Some(staged) = p.server_snap.take() {
+                let keep: std::collections::HashSet<u64> = staged.keys().copied().collect();
+                p.retain_server_props(&keep, now);
+                for (id, (owner, spec)) in staged {
+                    if let Err(why) = p.set_server_prop(&owner, id, spec, now)
+                        && !logged_err
+                    {
+                        m.log(&format!("map objects: [{owner}] {why}"));
+                        logged_err = true;
+                    }
+                }
+            }
+        }
+        "set" => {
+            if let Some(items) = obj.get("items").and_then(|v| v.as_array()) {
+                for item in items.iter().take(SERVER_ALL) {
+                    let Some((id, owner, spec)) = parse_server_item(item) else {
+                        if !logged_err {
+                            m.log("map objects: ignored malformed server prop");
+                            logged_err = true;
+                        }
+                        continue;
+                    };
+                    let res = if let Some(staged) = p.server_snap.as_mut() {
+                        stage_server_item(staged, id, owner, spec)
+                    } else {
+                        p.set_server_prop(owner, id, spec, now)
+                    };
+                    if let Err(why) = res
+                        && !logged_err
+                    {
+                        m.log(&format!("map objects: [{owner}] {why}"));
+                        logged_err = true;
+                    }
+                }
+            }
+        }
+        "del" => {
+            if let Some(ids) = obj.get("ids").and_then(|v| v.as_array()) {
+                let mut gone = std::collections::HashSet::with_capacity(ids.len().min(SERVER_ALL));
+                for v in ids.iter().take(SERVER_ALL) {
+                    if let Some(id) = v.as_u64().filter(|&id| id > 0) {
+                        gone.insert(id);
+                    }
+                }
+                if let Some(staged) = p.server_snap.as_mut() {
+                    for id in gone {
+                        staged.remove(&id);
+                    }
+                } else {
+                    p.remove_server_props_batch(&gone, now);
+                }
+            }
+        }
+        _ => {}
+    });
+}
+
+/// Immediately removes every server-placed prop (disconnect / server switch),
+/// leaving `.map.json` and client `prop.set` entries untouched.
+pub fn clear_server_props(m: &Mod) {
+    let now = Instant::now();
+    let (shown, models): (Vec<Guid>, Vec<u64>) = with(|p| {
+        p.server_snap = None;
+        let mut guids = Vec::new();
+        let mut models = Vec::new();
+        let mut late = Vec::new();
+        let mut any = false;
+        p.entries.retain(|e| {
+            if !e.is_server_prop() {
+                return true;
+            }
+            any = true;
+            match e.state {
+                State::Shown { guid, .. } => guids.push(guid),
+                State::Asked { pos, .. } => {
+                    late.push((Spec { pos, ..e.spec }, now));
+                    models.push(e.spec.model);
+                }
+                State::Loading(_) => models.push(e.spec.model),
+                State::Away | State::Wait(_) | State::Refused => {}
+            }
+            false
+        });
+        if any {
+            p.grid_dirty = true;
+            p.live_dirty = true;
+            p.script_dirty = true;
+            p.server_dirty = true;
+            p.late.extend(late);
+            for &g in &guids {
+                record_deleting(&mut p.deleting, g, now);
+            }
+        }
+        models.sort_unstable();
+        models.dedup();
+        models.retain(|&model| !model_in_use(p, model, None));
+        (guids, models)
+    });
+    for g in shown {
+        world::delete_object(m, g);
+    }
+    for model in models {
+        unload(m, model);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn script_counts(owner: &str) -> (usize, usize) {
     with(|p| {
         let props = p
             .entries
             .iter()
-            .filter(|e| e.owner == owner && e.key.is_some())
+            .filter(|e| e.owner == owner && e.is_client_script())
             .count();
         let hides = p
             .hides
@@ -817,7 +1282,7 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
         let room = ALL.saturating_sub(
             p.entries
                 .iter()
-                .filter(|e| !(e.key.is_none() && leaves(&p.leaving, &e.owner, e.generation)))
+                .filter(|e| !e.map_leaving(&p.leaving))
                 .count(),
         );
         if specs.len() > room {
@@ -829,11 +1294,11 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
         }
         p.entries.extend(specs.into_iter().map(|spec| Entry {
             owner: owner.to_owned(),
-            generation,
-            key: None,
+            origin: Origin::MapFile { generation },
             spec,
             state: State::Away,
             transform_dirty: false,
+            solid_ready: false,
         }));
         p.grid_dirty = true;
     });
@@ -845,13 +1310,13 @@ fn leaves(leaving: &[(String, u64)], owner: &str, generation: u64) -> bool {
 }
 
 /// Every generation of `owner`'s map-file entries and hides now: what a stop or
-/// a restart retires, and nothing that comes after (leaves script props alone).
+/// a restart retires, and nothing that comes after (leaves client and server script props alone).
 fn retire(p: &mut Placer, owner: &str) {
     let mut gens: Vec<u64> = p
         .entries
         .iter()
-        .filter(|e| e.owner == owner && e.key.is_none())
-        .map(|e| e.generation)
+        .filter(|e| e.owner == owner)
+        .filter_map(Entry::map_generation)
         .chain(
             p.hides
                 .iter()
@@ -1220,7 +1685,9 @@ fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
 
 /// Applies queued script prop updates each frame, and looks at all entries
 /// every [`LOOK_EVERY`]: makes, finds, keeps and removes.
-pub fn tick(m: &Mod, now: Instant) {
+/// When `defer_server_spawns` is true (initial resource bundles with own models
+/// are still downloading), server-placed props stay in `Away` until bundles arrive.
+pub fn tick(m: &Mod, now: Instant, defer_server_spawns: bool) {
     with(|p| {
         flush_pending(m, p, now);
         if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY)
@@ -1233,11 +1700,11 @@ pub fn tick(m: &Mod, now: Instant) {
             return;
         }
         p.looked = Some(now);
-        look(m, p, now);
+        look(m, p, now, defer_server_spawns);
     });
 }
 
-fn look(m: &Mod, p: &mut Placer, now: Instant) {
+fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
     // Prune completed or expired deletes before checking sites or late spawns.
     if !p.deleting.is_empty() {
         p.deleting.retain(|(_, since)| now.duration_since(*since) < DELETE_FOR);
@@ -1300,7 +1767,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         let mut deleting = Vec::new();
         let mut models = Vec::new();
         p.entries.retain(|e| {
-            if !(e.key.is_none() && leaves(&leaving, &e.owner, e.generation)) {
+            if !e.map_leaving(&leaving) {
                 return true;
             }
             match e.state {
@@ -1327,6 +1794,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         p.grid_dirty = true;
         p.live_dirty = true;
         p.script_dirty = true;
+        p.server_dirty = true;
         for model in models {
             queue_unload(&mut p.unload_models, model);
         }
@@ -1335,7 +1803,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             .into_iter()
             .filter(|l| {
                 let l = std::slice::from_ref(l);
-                p.entries.iter().any(|e| e.key.is_none() && leaves(l, &e.owner, e.generation))
+                p.entries.iter().any(|e| e.map_leaving(l))
                     || p.hides.iter().any(|h| h.key.is_none() && leaves(l, &h.owner, h.generation))
             })
             .collect();
@@ -1472,6 +1940,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                         Site::Empty => {
                             ask(m, &spec);
                             asks += 1;
+                            p.entries[i].solid_ready = spec.solid;
                             p.entries[i].state = State::Asked { at: now, pos: spec.pos };
                             busy += 1;
                         }
@@ -1508,7 +1977,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         let wanted: Vec<(usize, f32)> = look
             .iter()
             .map(|&i| (i, &p.entries[i]))
-            .filter(|(_, e)| e.state == State::Away)
+            .filter(|(_, e)| e.state == State::Away && !(defer_server_spawns && e.is_server_prop()))
             .map(|(i, e)| (i, dist(e.spec.pos, me)))
             .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
             .collect();
@@ -1556,6 +2025,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             p.entries[i].state = State::Loading(now);
             if world::load_model(m, spec.model) {
                 ask(m, &spec);
+                p.entries[i].solid_ready = spec.solid;
                 p.entries[i].state = State::Asked { at: now, pos: spec.pos };
             }
         }
@@ -1658,7 +2128,7 @@ mod tests {
     #[test]
     fn a_restart_replaces_and_a_stop_removes_only_what_was_there() {
         let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
-        let entry = |owner: &str, generation| Entry { owner: owner.into(), generation, key: None, spec, state: State::Away, transform_dirty: false };
+        let entry = |owner: &str, generation| Entry { owner: owner.into(), origin: Origin::MapFile { generation }, spec, state: State::Away, transform_dirty: false, solid_ready: false };
         let mut p = Placer { entries: vec![entry("a", 1), entry("a", 2), entry("b", 1)], ..Default::default() };
         // Stopped: what "a" has now goes.
         retire(&mut p, "a");
@@ -1675,7 +2145,7 @@ mod tests {
     fn neighbours_of_one_model_go_in_turn() {
         let now = Instant::now();
         let spec = |x: f32, model: u64| Spec { model, pos: [x, 0.0, 0.0], rotation: [0.0; 3], solid: true, frozen: true, distance: 100.0 };
-        let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), generation: 1, key: None, spec: spec(x, model), state, transform_dirty: false };
+        let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), origin: Origin::MapFile { generation: 1 }, spec: spec(x, model), state, transform_dirty: false, solid_ready: false };
         // Two loading side by side: the first goes, the second waits for it.
         let e = vec![entry(0.0, 7, State::Loading(now)), entry(1.0, 7, State::Loading(now))];
         assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0));
@@ -1697,7 +2167,7 @@ mod tests {
         let mut p = Placer::default();
         // A 100 km line of entries 50 m apart: 2001 of them.
         for k in 0..=2000 {
-            p.entries.push(Entry { owner: "a".into(), generation: 1, key: None, spec: at(k as f32 * 50.0, 0.0), state: State::Away, transform_dirty: false });
+            p.entries.push(Entry { owner: "a".into(), origin: Origin::MapFile { generation: 1 }, spec: at(k as f32 * 50.0, 0.0), state: State::Away, transform_dirty: false, solid_ready: false });
         }
         // One shown far behind the player: still looked at, to be taken away.
         p.entries[2000].state = State::Shown { guid: Guid::default(), frozen: true, solid: true };
@@ -1732,6 +2202,7 @@ mod tests {
         assert_eq!(p.entries.len(), 1);
         let guid = Guid { low: 42, high: 7 };
         p.entries[0].state = State::Shown { guid, frozen: true, solid: true };
+        p.entries[0].solid_ready = true;
 
         // Identical values are a pure no-op: no transform_dirty, no dirty grid rebuild.
         p.set_script_prop("hq", IdRef::Text("gate"), s1, now).unwrap();
@@ -1804,7 +2275,7 @@ mod tests {
         let mut p = Placer::default();
         let map_spec = Spec::new(0xaaaa, [0.0; 3], [0.0; 3], true, true, 100.0).unwrap();
         let map_hide = HideSpec::new(0xbbbb, [0.0; 3], 2.0).unwrap();
-        p.entries.push(Entry { owner: "hq".into(), generation: 1, key: None, spec: map_spec, state: State::Away, transform_dirty: false });
+        p.entries.push(Entry { owner: "hq".into(), origin: Origin::MapFile { generation: 1 }, spec: map_spec, state: State::Away, transform_dirty: false, solid_ready: false });
         p.hides.push(Hide { owner: "hq".into(), generation: 1, key: None, spec: map_hide, made: Some(now) });
 
         // Adding a script prop and script hide on the same resource.
@@ -1830,7 +2301,7 @@ mod tests {
         // Releasing script state clears only script props/hides, keeping map-file entries intact.
         p.release_script("hq", now);
         assert_eq!(p.entries.len(), 1);
-        assert!(p.entries[0].key.is_none());
+        assert!(p.entries[0].is_map_file());
         assert_eq!(p.hides.len(), 1);
         assert!(p.hides[0].key.is_none());
 
@@ -1915,7 +2386,7 @@ mod tests {
         let mut p = Placer::default();
         let s = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], true, true, 100.0).unwrap();
         // Mix map entries and script props so swap_remove moves a live script entry into the hole.
-        p.entries.push(Entry { owner: "map".into(), generation: 1, key: None, spec: s, state: State::Away, transform_dirty: false });
+        p.entries.push(Entry { owner: "map".into(), origin: Origin::MapFile { generation: 1 }, spec: s, state: State::Away, transform_dirty: false, solid_ready: false });
         p.set_script_prop("hq", IdRef::Text("first"), s, now).unwrap();
         p.set_script_prop("hq", IdRef::Text("second"), s, now).unwrap();
         let g1 = Guid { low: 1, high: 0 };
@@ -1929,7 +2400,7 @@ mod tests {
         assert!(!p.live_dirty, "single clear must keep live indices consistent in place");
         assert_eq!(p.script_idx, vec![1]);
         assert_eq!(p.live, vec![1]);
-        assert_eq!(p.entries[1].key.as_ref().map(|k| IdRef::Text("second").is(k)), Some(true));
+        assert_eq!(p.entries[1].client_key().map(|k| IdRef::Text("second").is(k)), Some(true));
         assert_eq!(p.delete_guids, vec![g1]);
 
         // Clearing the relocated entry succeeds via the updated script_idx.
@@ -1997,10 +2468,132 @@ mod tests {
         // Fill ALL with map-file entries: script prop must be rejected without rescanning when leaving is empty.
         p.entries.reserve(ALL);
         for _ in 0..ALL {
-            p.entries.push(Entry { owner: "m".into(), generation: 1, key: None, spec: map_spec, state: State::Away, transform_dirty: false });
+            p.entries.push(Entry { owner: "m".into(), origin: Origin::MapFile { generation: 1 }, spec: map_spec, state: State::Away, transform_dirty: false, solid_ready: false });
         }
         assert!(p.set_script_prop("s", IdRef::Text("p"), map_spec, now).is_err());
         p.entries.pop();
         assert!(p.set_script_prop("s", IdRef::Text("p"), map_spec, now).is_ok());
+    }
+
+    #[test]
+    fn server_props_stay_isolated_from_client_and_map_entries_across_swap_remove_and_snapshots() {
+        let now = Instant::now();
+        let mut p = Placer::default();
+        let s1 = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], true, true, 150.0).unwrap();
+        let s2 = Spec::new(0x2222, [4.0, 5.0, 6.0], [0.0, 0.0, 45.0], true, true, 150.0).unwrap();
+
+        p.entries.push(Entry {
+            owner: "hq".into(),
+            origin: Origin::MapFile { generation: 1 },
+            spec: s1,
+            state: State::Away,
+            transform_dirty: false,
+            solid_ready: false,
+        });
+        p.set_script_prop("hq", IdRef::Number(1), s1, now).unwrap();
+        p.set_server_prop("hq", 1, s1, now).unwrap();
+        p.set_server_prop("hq", 2, s2, now).unwrap();
+        let g_srv1 = Guid { low: 10, high: 0 };
+        let g_srv2 = Guid { low: 20, high: 0 };
+        p.entries[2].state = State::Shown { guid: g_srv1, frozen: true, solid: true };
+        p.entries[3].state = State::Shown { guid: g_srv2, frozen: true, solid: true };
+        index(&mut p);
+
+        // Removing a client script prop never touches the server prop with numeric id 1 (and patches server_idx!).
+        assert!(p.clear_script_prop("hq", IdRef::Number(1), now));
+        assert!(!p.server_dirty);
+        assert_eq!(p.server_idx.len(), 2);
+        assert_eq!(p.entries[p.server_idx[0]].server_id(), Some(1));
+        assert_eq!(p.entries[p.server_idx[1]].server_id(), Some(2));
+
+        // Client release_script and map retire never touch server props.
+        p.set_script_prop("hq", IdRef::Number(7), s1, now).unwrap();
+        p.release_script("hq", now);
+        retire(&mut p, "hq");
+        assert_eq!(p.entries.iter().filter(|e| e.is_server_prop()).count(), 2);
+
+        // Snapshot retain prunes missing server prop #1 without flickering kept #2.
+        let keep = std::collections::HashSet::from([2u64]);
+        assert!(p.retain_server_props(&keep, now));
+        assert_eq!(p.delete_guids, vec![g_srv1]);
+        assert_eq!(p.entries.iter().filter(|e| e.is_server_prop()).count(), 1);
+        assert_eq!(
+            p.entries.iter().find(|e| e.is_server_prop()).and_then(Entry::server_id),
+            Some(2)
+        );
+
+        // Removing the last server prop retires its guid cleanly.
+        assert!(p.remove_server_prop(2, now));
+        assert_eq!(p.delete_guids, vec![g_srv1, g_srv2]);
+        assert_eq!(p.entries.iter().filter(|e| e.is_server_prop()).count(), 0);
+        // Map file entry stays untouched.
+        assert_eq!(p.entries.iter().filter(|e| e.is_map_file()).count(), 1);
+    }
+
+    #[test]
+    fn server_props_enforce_separate_caps_from_client_props_and_validate_wire_items() {
+        let now = Instant::now();
+        let mut p = Placer::default();
+        let s = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], true, true, 150.0).unwrap();
+        for i in 1..=(SERVER_PER_RESOURCE as u64) {
+            p.set_server_prop("roadblocks", i, s, now).unwrap();
+        }
+        assert!(p.set_server_prop("roadblocks", 9999, s, now).is_err());
+        // Client script on the same resource still has its own 512-prop quota.
+        assert!(p.set_script_prop("roadblocks", IdRef::Number(1), s, now).is_ok());
+
+        let good = serde_json::json!({
+            "id": 5, "r": "cones", "m": "0x00000000000000b2",
+            "p": [1.0, 2.0, 3.0], "rot": [0.0, 0.0, 90.0],
+            "s": true, "f": true, "d": 150.0
+        });
+        assert!(parse_server_item(&good).is_some());
+        for bad in [
+            serde_json::json!({"id": 0, "r": "cones", "m": "0x00000000000000b2", "p": [0,0,0], "rot": [0,0,0], "s": true, "f": true, "d": 150}),
+            serde_json::json!({"id": 1, "r": "", "m": "0x00000000000000b2", "p": [0,0,0], "rot": [0,0,0], "s": true, "f": true, "d": 150}),
+            serde_json::json!({"id": 1, "r": "bad\nname", "m": "0x00000000000000b2", "p": [0,0,0], "rot": [0,0,0], "s": true, "f": true, "d": 150}),
+            serde_json::json!({"id": 1, "r": "cones", "m": "0x0000000000000000", "p": [0,0,0], "rot": [0,0,0], "s": true, "f": true, "d": 150}),
+            serde_json::json!({"id": 1, "r": "cones", "m": "0x00000000000000b2", "p": [200000,0,0], "rot": [0,0,0], "s": true, "f": true, "d": 150}),
+        ] {
+            assert!(parse_server_item(&bad).is_none(), "{bad}");
+        }
+        // Reassigning an existing server prop's owner cannot bypass SERVER_PER_RESOURCE.
+        p.set_server_prop("other", 5000, s, now).unwrap();
+        assert!(p.set_server_prop("roadblocks", 5000, s, now).is_err());
+    }
+
+    #[test]
+    fn staged_full_cap_snapshot_prunes_before_inserting_and_solid_false_to_true_recreates() {
+        let now = Instant::now();
+        let mut p = Placer::default();
+        let s = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], true, true, 150.0).unwrap();
+        // Fill resource to full 512 cap with IDs 1..=512.
+        for i in 1..=(SERVER_PER_RESOURCE as u64) {
+            p.set_server_prop("roadblocks", i, s, now).unwrap();
+        }
+        // Stage a replacement snapshot with brand-new IDs 1001..=1512 (full cap replacement).
+        let mut staged = std::collections::BTreeMap::new();
+        for i in 1001..=(1000 + SERVER_PER_RESOURCE as u64) {
+            stage_server_item(&mut staged, i, "roadblocks", s).unwrap();
+        }
+        // Prune first, then upsert — must end with all 512 new props (never 0!).
+        let keep: std::collections::HashSet<u64> = staged.keys().copied().collect();
+        p.retain_server_props(&keep, now);
+        for (id, (owner, spec)) in staged {
+            p.set_server_prop(&owner, id, spec, now).unwrap();
+        }
+        assert_eq!(p.entries.iter().filter(|e| e.is_server_prop()).count(), SERVER_PER_RESOURCE);
+        assert!(p.entries.iter().all(|e| e.server_id().is_some_and(|id| id >= 1001)));
+
+        // Non-solid spawn (solid_ready == false) flipped to solid == true retires old guid so ask() installs collision.
+        let mut p2 = Placer::default();
+        let ghost = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], false, true, 150.0).unwrap();
+        p2.set_script_prop("hq", IdRef::Text("wall"), ghost, now).unwrap();
+        let g = Guid { low: 77, high: 0 };
+        p2.entries[0].state = State::Shown { guid: g, frozen: true, solid: false };
+        p2.entries[0].solid_ready = false;
+        p2.set_script_prop("hq", IdRef::Text("wall"), s, now).unwrap();
+        assert_eq!(p2.entries[0].state, State::Away);
+        assert_eq!(p2.delete_guids, vec![g]);
     }
 }

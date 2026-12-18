@@ -2089,6 +2089,9 @@ struct Runtime {
     calls: sixm_script::Calls,
     /// Resources asked for: name -> the hash expected.
     wanted: BTreeMap<String, String>,
+    /// Per-resource fetch start time, to bound deferring server-prop spawns while
+    /// newly started resource bundles (carrying `#668` own models) arrive.
+    wanted_at: BTreeMap<String, std::time::Instant>,
     /// The network's events for resources, until the next tick.
     queue: Vec<Event>,
     /// The server the resources came from: its certificate fingerprint,
@@ -2361,7 +2364,12 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
     // Clothes a script put on go on, or back, with or without a connection.
     crate::outfit::script_tick(m, client.is_some());
     with_rt(|rt| {
-        rt.finish_change(|rt, name| rt.stop(m, name));
+        if rt.finish_change(|rt, name| rt.stop(m, name)) {
+            crate::map_objects::clear(m);
+            crate::map_parts::clear(m);
+            #[cfg(windows)]
+            crate::own_models::release(None);
+        }
         {
             let mut s = rt.shared.borrow_mut();
             // The saved name is a file: read it on a new id or a new name,
@@ -2391,18 +2399,19 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             rt.hud_visible = Some(visible);
         }
         // No connection (disconnected, joining another): nothing of the last
-        // server's runs.
-        if client.is_none() && !rt.running.is_empty() {
+        // server's runs (including server-placed props when no client resource ran).
+        if client.is_none() && (!rt.running.is_empty() || crate::map_objects::has_any()) {
             let names: Vec<String> = rt.running.keys().cloned().collect();
             for n in names {
                 rt.stop(m, &n);
             }
             rt.wanted.clear();
+            rt.wanted_at.clear();
             // The map tick runs only while connected: the map's objects and hides go now.
             crate::map_objects::clear(m);
-        crate::map_parts::clear(m);
-        #[cfg(windows)]
-        crate::own_models::release(None);
+            crate::map_parts::clear(m);
+            #[cfg(windows)]
+            crate::own_models::release(None);
         }
         let local_wanted = drain_local_wanted();
         if client.is_some() {
@@ -2520,7 +2529,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         rt.god.also(asked.invincible);
         rt.god.tick(m);
         crate::car_tune::tick(m, rt.shared.borrow().view.as_deref(), std::time::Instant::now());
-        crate::map_objects::tick(m, std::time::Instant::now());
+        let defer_server_spawns = rt
+            .wanted_at
+            .values()
+            .any(|since| since.elapsed() < std::time::Duration::from_secs(5));
+        crate::map_objects::tick(m, std::time::Instant::now(), defer_server_spawns);
         rt.ped_flags.tick(m, &asked);
         // The keys changed hands: the left shows the panel of the one on top.
         apply_all(m, &mut rt.shared.borrow_mut());
@@ -2942,12 +2955,13 @@ impl Runtime {
         self.changing_server = true;
     }
 
-    fn finish_change(&mut self, mut stop: impl FnMut(&mut Self, &str)) {
-        if !std::mem::take(&mut self.changing_server) { return; }
+    fn finish_change(&mut self, mut stop: impl FnMut(&mut Self, &str)) -> bool {
+        if !std::mem::take(&mut self.changing_server) { return false; }
         for name in self.running.keys().cloned().collect::<Vec<_>>() {
             stop(self, &name);
         }
         self.wanted.clear();
+        self.wanted_at.clear();
         // Stop handlers and commands queued before the switch belong to
         // the previous server. Keep the incoming receiver's events.
         let mut s = self.shared.borrow_mut();
@@ -2957,6 +2971,7 @@ impl Runtime {
         // next server's resources must never read it. The old receiver's
         // disconnect event is dropped on a switch, so it can't do this.
         s.player_data.clear();
+        true
     }
 
     fn event(&mut self, m: &Mod, client: Option<&Client>, e: Event) {
@@ -2972,6 +2987,7 @@ impl Runtime {
                     self.stop(m, &n);
                 }
                 self.wanted.clear();
+                self.wanted_at.clear();
                 let _ = drain_local_wanted();
                 crate::map_objects::clear(m);
                 crate::map_parts::clear(m);
@@ -2988,6 +3004,7 @@ impl Runtime {
                     self.stop(m, &n);
                 }
                 self.wanted.clear();
+                self.wanted_at.clear();
                 for r in list {
                     self.want(m, client, r);
                 }
@@ -2995,6 +3012,7 @@ impl Runtime {
             Event::Started(r) => self.want(m, client, r),
             Event::Stopped(name) => {
                 self.wanted.remove(&name);
+                self.wanted_at.remove(&name);
                 self.stop(m, &name);
             }
             Event::Bundle(b) => {
@@ -3003,10 +3021,13 @@ impl Runtime {
                     return;
                 }
                 if !b.is_whole() {
+                    self.wanted.remove(&b.name);
+                    self.wanted_at.remove(&b.name);
                     say(m, &format!("resource {}: its files don't match their hash; not run", b.name), Tone::Warn);
                     return;
                 }
                 self.wanted.remove(&b.name);
+                self.wanted_at.remove(&b.name);
                 keep(m, &b);
                 self.start(m, b);
             }
@@ -3015,6 +3036,12 @@ impl Runtime {
                 let changes = self.shared.borrow_mut().player_data.apply(&args);
                 for (id, key, value) in changes {
                     self.fire_all(m, "player_data", &[Json::from(id), Json::from(key), value]);
+                }
+            }
+            // The server's own: server-placed map objects (`prop.place` / `prop.remove`).
+            Event::Script { name, args } if name == crate::map_objects::SERVER_EVENT => {
+                if crate::map_objects::supported(m) {
+                    crate::map_objects::apply_server_event(m, &args);
                 }
             }
             Event::Script { name, args } if name == "moderation:move" => {
@@ -3107,6 +3134,7 @@ impl Runtime {
             Some(b) => self.start(m, b),
             None => {
                 self.wanted.insert(r.name.clone(), r.hash.clone());
+                self.wanted_at.insert(r.name.clone(), std::time::Instant::now());
                 if let Some(c) = client {
                     c.fetch(&r.name);
                 }
