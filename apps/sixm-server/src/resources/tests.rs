@@ -3872,7 +3872,27 @@ fn server_props_resolve_named_own_models_from_resource() {
     assert_eq!(given.len(), 1);
     let expected_hash = format!("0x{:016x}", given[0].1);
 
-    let alice = Client::connect_game(&server.addr.to_string(), "alice", Identity::generate().unwrap(), None, Some(larp_net::BUILD), false, root.join("cache-alice")).unwrap();
+    let alice = Client::connect_game_with_model_keys(
+        &server.addr.to_string(),
+        "alice",
+        Identity::generate().unwrap(),
+        None,
+        Some(larp_net::BUILD),
+        false,
+        root.join("cache-alice"),
+        true,
+    )
+    .unwrap();
+    let bob_unkeyed = Client::connect_game(
+        &server.addr.to_string(),
+        "bob",
+        Identity::generate().unwrap(),
+        None,
+        Some(larp_net::BUILD),
+        false,
+        root.join("cache-bob"),
+    )
+    .unwrap();
     let mut found = None;
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
@@ -3891,11 +3911,18 @@ fn server_props_resolve_named_own_models_from_resource() {
         }
     }
     let snap = found.expect("named model snapshot");
-    assert_eq!(snap["items"][0]["m"], expected_hash, "named model resolved to donor hash");
+    assert_eq!(snap["items"][0]["m"], expected_hash, "named model resolved to dedicated key");
     assert_eq!(snap["items"][0]["s"], true, "solid defaults true so #668 collision applies");
+    // A game without KEYED_MODELS receives no named-model props.
+    let bob_events = wait(&bob_unkeyed, 200);
+    assert!(
+        !bob_events.iter().any(|e| matches!(e, Event::Script { name, .. } if name == "sixm:props1")),
+        "game without KEYED_MODELS must not receive named-model props: {bob_events:?}"
+    );
 
     host.console("stop cones_named_test");
     alice.close();
+    bob_unkeyed.close();
     drop(host);
     let _ = std::fs::remove_dir_all(root);
 }

@@ -595,6 +595,8 @@ fn main(m: Mod, provider: *const ()) {
         }
         leftovers::save(&unloader);
     });
+    let map_unloader = m.clone();
+    m.on_unload(move || map_objects::unload(&map_unloader));
     leftovers::load(&m);
     map_objects::load_leftovers(&m);
     net::rejoin(&m);

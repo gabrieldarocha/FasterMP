@@ -28,9 +28,8 @@ Every player's game places the `objects` itself, with no script needed:
 
 - An object is made when the player comes within its `distance` (metres, from
   the player to `pos`) and removed when they are 25 m beyond it. Keep
-  `distance` to what can be seen: the nearest 400 objects of all map files,
-  server [`prop.place`](reference.md), and client [`prop.set`](reference.md)
-  calls are in a game at once, and up to 4 are
+  `distance` to what can be seen: the nearest 400 objects of all map files and
+  server [`prop.place`](reference.md) calls are in a game at once, and up to 4 are
   made per fifth of a second. A map may hold a whole city's objects: the game
   only goes through those near the player.
 - `pos` is where the object's own origin goes, exactly (no offset to the
@@ -61,8 +60,7 @@ the sphere goes, so keep `radius` small where the same model stands nearby.
   keeps it up while they are within 500 m of the sphere. It is made again
   every 2 s, so a part that streams in may show for up to 2 s.
 - Stopping the resource or leaving the server brings the parts back.
-- At most 1024 hides in a game at once (shared with client [`prop.hide`](reference.md)
-  calls; map-file hides also count toward the 32768 entries a resource may have).
+- At most 1024 hides in a game at once (of the 32768 entries a resource may have).
 
 ### Finding a part's model key
 
@@ -77,7 +75,7 @@ Only the game's own models can be placed. A model that is not in the game
 (new shapes, buildings of your own) is the next step.
 
 Up to 16 maps, 4 MiB total, 32768 entries total per resource (a game takes
-131072 objects of all resources across map files, server `prop.place`, and client `prop.set`; games
+131072 objects of all resources across map files and server `prop.place`; games
 before this limit take 2048 per resource and 512 KiB, and use no map of a
 resource over that). Each map needs
 at least one entry; unused arrays can be omitted. Hashes are nonzero strings

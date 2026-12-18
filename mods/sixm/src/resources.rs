@@ -1230,157 +1230,6 @@ fn light_calls(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
         light_id(&id, |id| Ok(shared.borrow_mut().lights.clear(&owner, id)))
     })
 }
-
-/// A prop's id as a script gave it: a string (1 to 64 bytes), or a whole number.
-fn prop_id<R>(
-    id: &Value,
-    then: impl FnOnce(crate::labels::IdRef) -> mlua::Result<R>,
-) -> mlua::Result<R> {
-    use crate::labels::{IdRef, MAX_ID_BYTES};
-    let bad = || {
-        mlua::Error::runtime(format!(
-            "prop: an id is a string of 1 to {MAX_ID_BYTES} bytes or a whole number"
-        ))
-    };
-    match id {
-        Value::String(s) => {
-            let bytes = s.as_bytes();
-            if bytes.is_empty() || bytes.len() > MAX_ID_BYTES {
-                return Err(bad());
-            }
-            let text = std::str::from_utf8(&bytes).map_err(|_| bad())?;
-            then(IdRef::Text(text))
-        }
-        Value::Integer(n) => then(IdRef::Number(i64::from(*n))),
-        Value::Number(n) => then(IdRef::Number(
-            crate::world_markers::whole(*n).ok_or_else(bad)?,
-        )),
-        _ => Err(bad()),
-    }
-}
-
-fn prop_number(t: &Table, caller: &str, key: &str, none: Option<f64>) -> mlua::Result<f64> {
-    match t.get::<Value>(key)? {
-        Value::Integer(n) => Ok(n as f64),
-        Value::Number(n) => Ok(n),
-        Value::Nil => {
-            none.ok_or_else(|| mlua::Error::runtime(format!("{caller}: {key} is missing")))
-        }
-        _ => Err(mlua::Error::runtime(format!("{caller}: {key} is a number"))),
-    }
-}
-
-fn prop_bool(t: &Table, caller: &str, key: &str, default: bool) -> mlua::Result<bool> {
-    match t.get::<Value>(key)? {
-        Value::Boolean(b) => Ok(b),
-        Value::Nil => Ok(default),
-        _ => Err(mlua::Error::runtime(format!("{caller}: {key} is a boolean"))),
-    }
-}
-
-fn prop_model(t: &Table, caller: &str) -> mlua::Result<u64> {
-    let bad = || {
-        mlua::Error::runtime(format!(
-            "{caller}: model is a non-zero 16-hex-digit hash string"
-        ))
-    };
-    match t.get::<Value>("model")? {
-        Value::String(s) => {
-            let bytes = s.as_bytes();
-            if !(16..=18).contains(&bytes.len()) {
-                return Err(bad());
-            }
-            let raw = std::str::from_utf8(&bytes).map_err(|_| bad())?;
-            crate::map_objects::parse_script_model(raw).ok_or_else(bad)
-        }
-        Value::Nil => Err(mlua::Error::runtime(format!("{caller}: model is missing"))),
-        _ => Err(bad()),
-    }
-}
-
-fn prop_spec(t: &Table) -> mlua::Result<crate::map_objects::Spec> {
-    use crate::map_objects::{DEFAULT_DISTANCE, Spec};
-    let c = "prop.set";
-    let model = prop_model(t, c)?;
-    let pos = [
-        prop_number(t, c, "x", None)?,
-        prop_number(t, c, "y", None)?,
-        prop_number(t, c, "z", None)?,
-    ];
-    let rotation = [
-        prop_number(t, c, "rx", Some(0.0))?,
-        prop_number(t, c, "ry", Some(0.0))?,
-        prop_number(t, c, "rz", Some(0.0))?,
-    ];
-    let solid = prop_bool(t, c, "solid", true)?;
-    let frozen = prop_bool(t, c, "frozen", true)?;
-    let distance = prop_number(t, c, "distance", Some(DEFAULT_DISTANCE))?;
-    Spec::new(model, pos, rotation, solid, frozen, distance).map_err(mlua::Error::runtime)
-}
-
-fn prop_hide_spec(t: &Table) -> mlua::Result<crate::map_objects::HideSpec> {
-    let c = "prop.hide";
-    let model = prop_model(t, c)?;
-    let pos = [
-        prop_number(t, c, "x", None)?,
-        prop_number(t, c, "y", None)?,
-        prop_number(t, c, "z", None)?,
-    ];
-    let radius = prop_number(t, c, "radius", None)?;
-    crate::map_objects::HideSpec::new(model, pos, radius).map_err(mlua::Error::runtime)
-}
-
-/// `prop.set(id, spec)`, `prop.clear(id?)`, `prop.hide(id, spec)` and
-/// `prop.unhide(id?)`: keyed props and stock-part hides this resource keeps
-/// through [`crate::map_objects`], in this player's game only. Same values
-/// again do nothing so scripts may call them every frame; changing position,
-/// rotation, `solid` or `frozen` with the same model moves the live object in
-/// place. All go when the resource stops, fails to start or the player leaves.
-fn prop_calls(vm: &Vm, supported: bool, hide_supported: bool) -> Result<(), String> {
-    let owner = vm.name().to_owned();
-    vm.function("prop", "set", move |_, (id, t): (Value, Table)| {
-        let spec = prop_spec(&t)?;
-        prop_id(&id, |id| {
-            if !supported {
-                return Ok(false);
-            }
-            crate::map_objects::set_script_prop(&owner, id, spec)
-                .map(|()| true)
-                .map_err(mlua::Error::runtime)
-        })
-    })?;
-    let owner = vm.name().to_owned();
-    vm.function("prop", "clear", move |_, id: Value| {
-        if matches!(id, Value::Nil) {
-            return Ok(crate::map_objects::clear_script_prop(&owner, None));
-        }
-        prop_id(&id, |id| {
-            Ok(crate::map_objects::clear_script_prop(&owner, Some(id)))
-        })
-    })?;
-    let owner = vm.name().to_owned();
-    vm.function("prop", "hide", move |_, (id, t): (Value, Table)| {
-        let spec = prop_hide_spec(&t)?;
-        prop_id(&id, |id| {
-            if !hide_supported {
-                return Ok(false);
-            }
-            crate::map_objects::set_script_hide(&owner, id, spec)
-                .map(|()| true)
-                .map_err(mlua::Error::runtime)
-        })
-    })?;
-    let owner = vm.name().to_owned();
-    vm.function("prop", "unhide", move |_, id: Value| {
-        if matches!(id, Value::Nil) {
-            return Ok(crate::map_objects::clear_script_hide(&owner, None));
-        }
-        prop_id(&id, |id| {
-            Ok(crate::map_objects::clear_script_hide(&owner, Some(id)))
-        })
-    })
-}
-
 /// `screen.fade`'s numbers: how dark (0 clear to 1 black) and how long.
 fn fade_args(to: f64, ms: f64) -> Result<(f32, f64), String> {
     use crate::ui::fade::MAX_MS;
@@ -2032,7 +1881,6 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_text::release(name);
     crate::script_cam::release(name);
     crate::ped_hide::release(name);
-    crate::map_objects::release_script(name);
     errors
 }
 
@@ -2065,7 +1913,6 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::ped_hide::release(name);
     crate::car_tune::release(name);
     crate::map_objects::release(name);
-    crate::map_objects::release_script(name);
     crate::stream_sounds::release(name);
     #[cfg(windows)]
     crate::own_models::release(Some(name));
@@ -3132,7 +2979,7 @@ impl Runtime {
                     self.fire_all(m, "player_data", &[Json::from(id), Json::from(key), value]);
                 }
             }
-            // The server's own: server-placed map objects (`prop.place` / `prop.remove`).
+            // The server's own: server-placed map objects (`prop.place` / `prop.remove` / `prop.clear`).
             Event::Script { name, args } if name == crate::map_objects::SERVER_EVENT => {
                 if crate::map_objects::supported(m) {
                     crate::map_objects::apply_server_event(m, &args);
@@ -4159,11 +4006,6 @@ impl Runtime {
 
         ground_markers(vm, &self.shared, crate::script_markers::supported(m))?;
         light_calls(vm, &self.shared, crate::script_lights::supported(m))?;
-        prop_calls(
-            vm,
-            crate::map_objects::supported(m),
-            crate::map_objects::hide_supported(m),
-        )?;
         health_calls(vm, m)?;
         outfit_calls(vm, m)?;
         ped_calls(vm, m)?;
@@ -6244,7 +6086,6 @@ mod input_tests {
 
     #[test]
     fn ending_the_connection_lets_go_of_every_look_a_resource_dressed() {
-        let _placer = prop_placer_turn();
         let m = larp_mod_api::Mod::new(&bare_host::API, "outfit-leave-test").unwrap();
         let mut rt = super::Runtime::default();
         let _turn = dressing_resource("outfit-leave");
@@ -6786,7 +6627,6 @@ mod input_tests {
         assert_eq!(crate::labels::count("label-test-stop-a"), 0);
         assert_eq!(crate::labels::count("label-test-stop-b"), 1);
         // The player leaves the server: what is running stops.
-        let _placer = prop_placer_turn();
         rt.event(&m, None, larp_net::Event::Disconnected("gone".into()));
         assert_eq!(crate::labels::count("label-test-stop-b"), 0);
         assert_eq!(crate::labels::count("label-test-stop-c"), 0);
@@ -7744,151 +7584,6 @@ mod input_tests {
         // A bad call is still refused.
         assert!(vm.load("t", "light.set('a', {x=1})").is_err());
     }
-
-    fn prop_placer_turn() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn prop_vm(name: &str, supported: bool, hide_supported: bool) -> Vm {
-        let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
-        super::prop_calls(&vm, supported, hide_supported).unwrap();
-        vm
-    }
-
-    #[test]
-    fn prop_set_clear_hide_unhide_validate_and_clean_up() {
-        let _turn = prop_placer_turn();
-        let owner = "prop-test-basic";
-        let vm = prop_vm(owner, true, true);
-        vm.load(
-            "ok",
-            r#"
-            assert(prop.set("gate", {model = "0x29d36e3922988b3d", x = 10, y = 20, z = 30}))
-            assert(prop.set("gate", {model = "29d36e3922988b3d", x = 10, y = 20, z = 30, rz = 90, solid = false, frozen = true, distance = 200}))
-            assert(prop.set(1, {model = "0x29d36e3922988b3d", x = 1, y = 2, z = 3}))
-            assert(prop.set("1", {model = "0x29d36e3922988b3d", x = 4, y = 5, z = 6}))
-            assert(prop.hide("lamp", {model = "2222222222222222", x = 10, y = 20, z = 30, radius = 2.5}))
-            "#,
-        )
-        .unwrap();
-        assert_eq!(crate::map_objects::script_counts(owner), (3, 1));
-
-        // Clear one by id (1 and "1" are distinct), then clear all with nil.
-        vm.load(
-            "clear",
-            r#"
-            assert(prop.clear(1) == true)
-            assert(prop.clear(1) == false)
-            assert(prop.clear("1") == true)
-            assert(prop.clear() == true)
-            assert(prop.clear() == false)
-            assert(prop.unhide("lamp") == true)
-            assert(prop.unhide("lamp") == false)
-            assert(prop.unhide() == false)
-            "#,
-        )
-        .unwrap();
-        assert_eq!(crate::map_objects::script_counts(owner), (0, 0));
-
-        // Invalid arguments raise cleanly (including NaN, inf, non-UTF-8, 65-byte id, f64 edge).
-        for (bad, prefix) in [
-            (r#"prop.set("", {model="0x29d36e3922988b3d", x=0, y=0, z=0})"#, "prop:"),
-            (r#"prop.set(string.rep("a", 65), {model="0x29d36e3922988b3d", x=0, y=0, z=0})"#, "prop:"),
-            (r#"prop.set("\255\254", {model="0x29d36e3922988b3d", x=0, y=0, z=0})"#, "prop:"),
-            (r#"prop.set(1.5, {model="0x29d36e3922988b3d", x=0, y=0, z=0})"#, "prop:"),
-            (r#"prop.set("a", {model="0x0000000000000000", x=0, y=0, z=0})"#, "prop.set:"),
-            (r#"prop.set("a", {model="\255\255\255\255\255\255\255\255\255\255\255\255\255\255\255\255", x=0, y=0, z=0})"#, "prop.set:"),
-            (r#"prop.set("a", {model=12345, x=0, y=0, z=0})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=200000, y=0, z=0})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=100000.003, y=0, z=0})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=0/0, y=0, z=0})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=1/0, y=0, z=0})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=0, y=0, z=0, rz=400})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=0, y=0, z=0, rz=360.00001})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=0, y=0, z=0, distance=0.5})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=0, y=0, z=0, distance=0.99999998})"#, "prop.set:"),
-            (r#"prop.set("a", {model="0x29d36e3922988b3d", x=0, y=0, z=0, solid=1})"#, "prop.set:"),
-            (r#"prop.hide("h", {model="0x2222222222222222", x=0, y=0, z=0, radius=30})"#, "prop.hide:"),
-            (r#"prop.hide("h", {model="0x2222222222222222", x=0, y=0, z=0, radius=25.0000009})"#, "prop.hide:"),
-            (r#"prop.hide("h", {model="0x2222222222222222", x=0, y=0, z=0})"#, "prop.hide:"),
-            (r#"prop.clear(true)"#, "prop:"),
-            (r#"prop.clear("\255")"#, "prop:"),
-            (r#"prop.unhide({})"#, "prop:"),
-        ] {
-            let err = vm.load("bad", bad).expect_err(bad);
-            assert!(err.contains(prefix), "{bad} -> {err}");
-        }
-        assert_eq!(crate::map_objects::script_counts(owner), (0, 0));
-        crate::map_objects::release_script(owner);
-    }
-
-    #[test]
-    fn prop_set_without_support_keeps_nothing_and_still_checks_args() {
-        let _turn = prop_placer_turn();
-        let owner = "prop-test-unsup";
-        let vm = prop_vm(owner, false, false);
-        vm.load(
-            "t",
-            r#"
-            assert(prop.set("a", {model="0x29d36e3922988b3d", x=1, y=2, z=3}) == false)
-            assert(prop.hide("h", {model="0x2222222222222222", x=1, y=2, z=3, radius=1}) == false)
-            "#,
-        )
-        .unwrap();
-        assert_eq!(crate::map_objects::script_counts(owner), (0, 0));
-        assert!(vm.load("bad", r#"prop.set("a", {x=1})"#).is_err());
-        assert!(vm.load("bad", r#"prop.hide("h", {x=1})"#).is_err());
-    }
-
-    #[test]
-    fn stopping_a_resource_releases_only_its_own_script_props() {
-        let _turn = prop_placer_turn();
-        let m = larp_mod_api::Mod::new(&bare_host::API, "stop-prop-test").unwrap();
-        use super::{Running, Runtime};
-        let mut rt = Runtime::default();
-        for name in ["prop-stop-a", "prop-stop-b"] {
-            let vm = prop_vm(name, true, true);
-            vm.load(
-                "init",
-                r#"
-                assert(prop.set("box", {model="0x29d36e3922988b3d", x=1, y=2, z=3}))
-                assert(prop.hide("h", {model="0x2222222222222222", x=1, y=2, z=3, radius=1}))
-                on("resource_stopping", function()
-                    prop.set("late_prop", {model="0x29d36e3922988b3d", x=4, y=5, z=6})
-                    prop.hide("late_hide", {model="0x2222222222222222", x=4, y=5, z=6, radius=1})
-                end)
-                "#,
-            )
-            .unwrap();
-            rt.running.insert(name.into(), Running { vm: vm.into(), hash: "same".into() });
-        }
-        // Stopping releases props created before AND during `resource_stopping`, leaving others intact.
-        rt.stop(&m, "prop-stop-a");
-        assert_eq!(crate::map_objects::script_counts("prop-stop-a"), (0, 0));
-        assert_eq!(crate::map_objects::script_counts("prop-stop-b"), (1, 1));
-
-        // A failed start releases partial claims via `drop_claims`, leaving running resources intact.
-        let failing = prop_vm("prop-failed", true, true);
-        failing
-            .load(
-                "part1",
-                r#"
-                assert(prop.set("p", {model="0x29d36e3922988b3d", x=7, y=8, z=9}))
-                assert(prop.hide("h", {model="0x2222222222222222", x=7, y=8, z=9, radius=1}))
-                "#,
-            )
-            .unwrap();
-        assert_eq!(crate::map_objects::script_counts("prop-failed"), (1, 1));
-        super::drop_claims(&rt.shared, "prop-failed");
-        assert_eq!(crate::map_objects::script_counts("prop-failed"), (0, 0));
-        assert_eq!(crate::map_objects::script_counts("prop-stop-b"), (1, 1));
-
-        // Disconnecting clears everything.
-        rt.event(&m, None, larp_net::Event::Disconnected("left".into()));
-        assert_eq!(crate::map_objects::script_counts("prop-stop-b"), (0, 0));
-    }
-
     #[test]
     fn stopping_a_resource_lets_go_of_its_car_tune() {
         // The tune list is one for the whole client: the names are this
