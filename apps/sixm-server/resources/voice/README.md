@@ -18,16 +18,6 @@ FiveM script or a TeamSpeak plugin. No extra client install or voice port.
 - The default ranges are 8, 30 and 60 metres. Edit the [voice] table and
   restart the resource to configure them. Each new session starts in normal mode.
 
-Players see who is around them and inside their range with F11 (or the key
-they choose in Settings) or /voicemap: a small map in the corner that turns
-with them, lights whoever is talking, and lists the nearest. It only draws;
-it takes no focus and no input. The server tells each player their range when
-they change it, or when the map asks. It needs FasterMP's browser UI (WebView2). On
-an older client it opens only with /voicemap, keeps north up and does not
-show who is talking. An existing
-server gets it only once this whole folder is copied over the old one: `init`
-leaves files that are already there.
-
 Players mute someone with the microphone next to their name in the player list
 (needs the `roster` resource), or with `voice mute <id>` in F9. It is theirs
 alone: the one muted is not told, and it ends with the session.
@@ -79,9 +69,6 @@ shares a key with the talk key or with each other.
   people standing next to you, and people next to you can crowd out a far
   channel member.
 - Someone in range who is also on the channel hears each frame once.
-- The range map (F11) shows only people near you, so someone heard over a
-  channel from further away is not drawn on it, and never counts as inside
-  your range.
 - A channel does not cross zones, and a player is on at most 8 channels.
 - Anyone whose position the server does not know yet neither reaches nor
   hears anyone, channel or not.

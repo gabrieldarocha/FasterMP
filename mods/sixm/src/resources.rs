@@ -2544,6 +2544,7 @@ pub fn stop_all(m: &Mod) {
         rt.shared.borrow_mut().ped_asks.clear();
         rt.ped_flags.clear(m);
         rt.god.clear_all(m);
+        crate::wanted::cancel();
         crate::car_tune::clear(m);
         crate::map_objects::clear(m);
         crate::map_parts::clear(m);
@@ -3049,7 +3050,7 @@ impl Runtime {
             crate::race::set_lock(None);
         }
         if name == "car-tools" { s.car_tool = None; s.repair = None; }
-        if name == crate::god::RESOURCE { s.god = None; self.god.clear(m); }
+        if name == crate::god::RESOURCE { s.god = None; self.god.clear(m); crate::wanted::cancel(); }
         // What it asked of the character is given back by the next tick.
         s.ped_asks.forget(name);
         // Its notices go with it: one asked for a long time (a tip held
@@ -3537,9 +3538,9 @@ impl Runtime {
                 crate::menu::open_rebinds(&settings, false);
                 Ok(())
             })?;
-            // Who talked a moment ago, for the range map: player `id`, or
-            // this one with none. Only what the Players list already shows;
-            // someone this player muted is not lit, as there.
+            // Who talked a moment ago: player `id`, or this one with none. Kept
+            // for voice scripts after the range map went (documented API). Only
+            // what the Players list already shows; someone muted is not lit.
             vm.function("voice", "talking", |_, id: Option<u32>| {
                 Ok(voice_running()
                     && crate::voice::talking(id)
@@ -3605,6 +3606,14 @@ impl Runtime {
         // Whether this player wants IDs by names in text chat (the settings).
         if name == crate::chat_ids::RESOURCE {
             vm.function("chat", "show_ids", |_, ()| Ok(crate::chat_ids::shown()))?;
+            // Whether this player wants swearing starred out, and a line
+            // with it starred out.
+            vm.function("chat", "filter_swearing", |_, ()| {
+                Ok(crate::chat_filter::on())
+            })?;
+            vm.function("chat", "masked", |_, text: String| {
+                Ok(larp_net::names::masked(&text).into_owned())
+            })?;
             // Admins' tags, for their nameplates.
             vm.function("chat", "set_tags", |_, list: Table| {
                 crate::nameplates::set_tags(&list);
@@ -4187,16 +4196,24 @@ impl Runtime {
         // Going to a place (`crate::tp`, in stages when it is far).
         let from = b.name.clone();
         type To = (f32, f32, f32, Option<bool>, Option<Table>);
+        let tm = m.clone();
         vm.function("teleport", "to", move |_, (x, y, z, ground, opts): To| {
             if ![x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
                 return Err(mlua::Error::runtime("not a place"));
             }
             // No sky camera, and no longer than finding the ground takes.
-            let direct = match opts {
+            let direct = match &opts {
                 Some(o) => o.get::<Option<bool>>("direct")?.unwrap_or(false),
                 None => false,
             };
-            if ground == Some(true) {
+            // Exactly there at once: no trip at all (`/tp x y z`).
+            let exact = match &opts {
+                Some(o) => o.get::<Option<bool>>("exact")?.unwrap_or(false),
+                None => false,
+            };
+            if exact {
+                crate::tp::ask_exact(&tm, x, y, z, &from);
+            } else if ground == Some(true) {
                 crate::tp::ask_ground(x, y, direct, &from);
             } else {
                 crate::tp::ask_at(x, y, z, direct, &from);
@@ -4260,6 +4277,15 @@ impl Runtime {
             // Whether it is on as the game has done it: nil while a change
             // is still pending (an off whose undo fails stays nil).
             vm.function("", "god_state", move |_, ()| Ok(crate::god::state()))?;
+            // `/clearwanted`: our stars and the chase, on the next tick;
+            // false outside free roam or without a character.
+            let m = m.clone();
+            vm.function("", "clear_wanted", move |_, ()| Ok(crate::wanted::ask_clear(&m)))?;
+            // `/neverwanted`: stars held at 0 in free roam until it is off.
+            vm.function("", "never_wanted", |_, on: bool| {
+                crate::wanted::set_never(on);
+                Ok(true)
+            })?;
         }
         let files = b.files.clone();
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;

@@ -414,9 +414,8 @@ const FRESH: Duration = Duration::from_millis(1000);
 const FIND_RADIUS: f32 = 4.0;
 /// How long a puppet's own reaction to an impact plays before it is steered again.
 const IMPACT_HOLD: Duration = Duration::from_millis(1200);
-/// Within this (m) of our player a puppet reacts to events (to being hit:
-/// the game's own reaction); farther, it ignores them, so the game's AI
-/// does not take it over (fleeing, cowering).
+/// Within this distance (m) we watch player copies for contact and let
+/// shared NPCs react to the world.
 const REACT_RANGE: f32 = 8.0;
 /// Farther than this (m) from a puppet, damage we did it was a shot.
 const MELEE_RANGE: f32 = 6.0;
@@ -1629,8 +1628,37 @@ pub(crate) fn shove_pose(id:u32, ped:Guid, contact:u32, first:u32, shown:u32) {
 
 pub fn pose_body(id: u32, at: Instant) -> Option<Guid> {
     let all = puppets();
-    if all.pose_since.get(&id).is_some_and(|since| at <= *since) { return None; }
-    all.by_player.get(&id)?.ped.guid()
+    all.by_player.get(&id)?.pose_body(at, all.pose_since.get(&id).copied())
+}
+
+impl Puppet {
+    // Both an owner-confirmed death and a locally killed copy belong to
+    // the local physics simulation. A living ragdoll still uses its poses.
+    fn alive_for_pose(&self) -> bool {
+        !self.dead && self.died_at.is_none()
+    }
+
+    fn pose_body(&self, at: Instant, since: Option<Instant>) -> Option<Guid> {
+        if !self.alive_for_pose() || since.is_some_and(|cut| at <= cut) { return None; }
+        self.ped.guid()
+    }
+}
+
+#[test]
+fn dead_player_bodies_ignore_even_new_poses_until_the_next_life() {
+    let t = Instant::now();
+    let next = t + Duration::from_millis(50);
+    let ped = Guid { low: 87, high: 1 };
+    let mut p = Puppet::new();
+    p.ped = Slot::Have { guid: ped, model: 1 };
+    p.dead = true;
+    assert_eq!(p.pose_body(next, None), None);
+    p.dead = false;
+    p.died_at = Some(t);
+    assert_eq!(p.pose_body(next, None), None);
+    p.died_at = None;
+    assert_eq!(p.pose_body(t, Some(t)), None);
+    assert_eq!(p.pose_body(next, Some(t)), Some(ped));
 }
 
 fn forget_pending(players: &mut BTreeMap<u32, Puppet>, id: u32) {
@@ -1655,6 +1683,34 @@ pub fn clone_of(object: u32) -> Option<Guid> {
 
 pub fn ped_of(player: u32) -> Option<Guid> {
     puppets().by_player.get(&player).and_then(|p| p.ped.guid())
+}
+
+pub(crate) use fight_contacts::owner_weight as grab_owner_weight;
+
+pub(crate) fn grabbed_by(me: Guid) -> Option<(u32, Guid, Option<Duration>)> {
+    let now = Instant::now();
+    // A real grip always wins over a prior pair still separating.
+    puppets().by_player.iter().filter_map(|(&id, p)| {
+        let ped = p.ped.guid()?;
+        (p.alive_for_pose() && p.fall.playing_grab(me, ped, now))
+            .then(|| (id, ped, p.fall.breakaway_age(me, ped, now)))
+    }).min_by_key(|r| r.2)
+}
+
+fn flinch_age(p: &Puppet, me: Guid, ped: Guid, now: Instant) -> Option<Duration> {
+    if !p.alive_for_pose() || p.felled.is_some() || !crate::combat::reactions() {
+        return None;
+    }
+    p.fall.flinch_age(me, ped, now)
+}
+
+pub(crate) fn hit_by(me: Guid) -> Option<(u32, Guid)> {
+    let now = Instant::now();
+    puppets().by_player.iter().filter_map(|(&id, p)| {
+        let ped = p.ped.guid()?;
+        let age = flinch_age(p, me, ped, now)?;
+        p.fall.sending_flinch(age).then_some((age, id, ped))
+    }).min_by_key(|r| r.0).map(|(_, id, ped)| (id, ped))
 }
 
 /// What is kept from tick to tick for a copy of someone's vehicle (a shared
@@ -2564,6 +2620,11 @@ const SLEW: f64 = 0.001;
 
 fn sample_body(view: &View, npc: bool, id: u32, history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Duration, trim: f64) -> Option<PlayerState> {
     let newest = &history.back()?.0;
+    // Death is a discrete handoff even if there is no stamped pose stream.
+    if !npc && foot_sample(newest) && newest.flags & flags::DEAD != 0 {
+        crate::pose::playback::reset(false, id);
+        return Some(*newest);
+    }
     let stamped = newest.vehicle == 0 && view.pose_windows.get(&(npc, id)).and_then(|q| q.back())
         .is_some_and(|p| crate::pose::playback::read(&p.1).is_some());
     // A distant player can arrive by /tp before their first pose. A spawn
@@ -2603,6 +2664,17 @@ fn sample_body(view: &View, npc: bool, id: u32, history: &VecDeque<(PlayerState,
         },
         None => sample_at(history, now, lead, trim),
     }
+}
+
+#[test]
+fn dead_player_state_cuts_off_the_last_walk_without_a_pose_clock() {
+    let now = Instant::now();
+    let live = PlayerState { time: 1000, health: 80, ..Default::default() };
+    let dead = PlayerState { time: 1050, health: 0, flags: flags::DEAD, ..live };
+    let history = VecDeque::from([(live, now - Duration::from_millis(50)), (dead, now)]);
+    let sample = |npc| sample_body(&View::default(), npc, 19300, &history, now, Duration::ZERO, 0.).unwrap();
+    assert_eq!(sample(false).flags & flags::DEAD, flags::DEAD);
+    assert_eq!(sample(true).flags & flags::DEAD, 0);
 }
 
 fn sample_at(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Duration, trim: f64) -> Option<PlayerState> {
@@ -2856,12 +2928,16 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let mut all = puppets();
         all.pose_since.retain(|id, _| view.players.contains_key(id));
         peer_delay::forget_gone(&mut all.delays, |id| view.players.contains_key(&id));
-        all.contacts.retain(|id, contact| {
+        let Puppets { contacts, by_player, .. } = &mut *all;
+        contacts.retain(|id, contact| {
             if !view.players.contains_key(id) { return false; }
             let hp = view.states.get(id).map_or(i32::MAX, |(s, _)| {
                 if s.flags & flags::DEAD != 0 { 0 } else { i32::from(s.health).max(1) }
             });
             contact.finish_frame(now, action, hp, hits);
+            if let Some(p) = by_player.get_mut(id) && let Some(hit) = p.hit_visual {
+                p.fall.track(hit, contact, now);
+            }
             hp > 0
         });
     };
@@ -2889,6 +2965,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         remove_player(m, id, &mut p);
     }
     let local_frame = game::player_ped(m);
+    let pair_frame = local_frame.filter(|_| !crate::combat::dead());
     let here = local_frame.and_then(|me| game::coords(m, me));
     // Use the same local intent for the existing batch and any new bodies.
     // Sample lazily when the first occupant streams in, not every idle frame.
@@ -2952,6 +3029,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let compensation = puppets().by_player.get_mut(id)
             .map_or(desired, |p| steady_lead(&mut p.motion_lead, desired, now));
         let Some(s) = sample_body(view, false, *id, history, now, compensation, trim) else { continue };
+        let contact = crate::pose::grapple::position(m, pair_frame, view, *id);
         if driving {
             // The same measurement as a shared car's (vehtrace), for the car
             // a player's puppet drives here.
@@ -3026,8 +3104,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         p.air.ingest_history(history);
         p.owner_walking_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
             && owner_walking(newest);
-        p.owner_grounded_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
-            && grounded_owner(newest);
+        contact_state(&mut p, newest, now.saturating_duration_since(*received));
         p.last_rtt_ms = rtt.map_or(-1.0, |r| r.as_secs_f32() * 1000.0);
         p.window.frame(*id, history, now, (DELAY + later).saturating_sub(compensation), rtt);
         let Some((model, invalid_advertised)) = model_swap::resolve_remote_model(m, &mut p, *id, s.model) else {
@@ -3075,7 +3152,27 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let relation = if s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0 {
             *occupant_intent.get_or_insert_with(|| read_occupant_intent(m, local_frame))
         } else { occupant_intent.unwrap_or_default() };
-        step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now), relation);
+        let was_alive = p.alive_for_pose();
+        // Observe the active reaction before step can reclaim the task.
+        // Only a confirmed standing hit on this pair can reach the read.
+        if view.mod_bits & larp_net::world::GRAPPLE != 0
+            && let Some((me, ped)) = pair_frame.zip(p.ped.guid())
+            && flinch_age(&p, me, ped, now).is_some_and(|age| p.fall.sending_flinch(age))
+        {
+            let busy = p.owner_walking_now || swing_owns_tasks(&p, now);
+            p.fall.follow_flinch(me, ped, now, || {
+                if busy || crate::combat::fall::counter(me, *id, ped, now) { return Some(false); }
+                if !world::exists(m, ped) || world::melee_level(m, ped) != Some(true) { return None; }
+                crate::combat::reacting(ped)
+            });
+        }
+        step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now), relation, contact);
+        // A death or revival can be observed before the reliable event.
+        // Never feed samples from the dead body into the replacement.
+        if was_alive != p.alive_for_pose() {
+            crate::pose::forget_player(*id);
+            puppets().pose_since.insert(*id, Instant::now());
+        }
         pvp_trace(m, view, *id, &p, &s, newest, *received, here, compensation);
         if p.ped.guid().is_some() { crate::low_fps::shown(); }
         if p.ped.guid().is_some() && let Some(wanted) = p.wanted.take() { shown(m, *id, wanted, p.asked.take(), now); }
@@ -3095,7 +3192,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
                 if !c.seen { c.missing(); }
             } else if p.fall.shove.finish(*id, p.impact, &mut hits)
                 && let Some(actor) = local_frame {
-                // confirm_throw consumes only an existing held edge.
+                // This shove has both a native marker and a confirmed target.
                 throws.push((actor,*id));
             }
             if let Some(i) = p.impact.take()
@@ -3106,6 +3203,9 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
                     && c.own_blow(action, i, *id)
                 {
                     throws.push((actor, *id));
+                    if !i.ragdoll && let Some(ped) = p.ped.guid() {
+                        start_flinch(&mut p, actor, ped, now);
+                    }
                 }
                 begin_melee(&mut p, now);
             }
@@ -3570,7 +3670,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             crate::vehtrace::note(*id, crate::vehtrace::Role::Npc, car, history, cursor, at, s.pos, rtt, here);
         }
         p.air.ingest_history(history);
-        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry);
+        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
         if let Some(i) = p.impact.take() {
             hits.push(i);
         }
@@ -3580,6 +3680,31 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
     pop.finish(now);
     puppets().pop = Some(pop);
     hits
+}
+
+fn contact_tick(p: &Puppet, now: Instant, blame: Option<Option<bool>>) -> bool {
+    p.owner.is_some() && blame == Some(Some(false)) && p.action.is_some()
+        && p.firing.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(400))
+}
+
+#[test]
+fn a_new_blow_precedes_task_reclaim_on_the_damage_tick() {
+    let mut p = Puppet::new();
+    p.owner = Some(2);
+    p.action = Some(1);
+    let now = Instant::now();
+    p.handback = Handback::Pending;
+    for blame in [None, Some(None), Some(Some(true))] {
+        assert!(!contact_tick(&p, now, blame));
+    }
+    let ours = Some(Some(false));
+    let active = contact_tick(&p, now, ours);
+    assert!(!advance_melee(&mut p, now, true, active));
+    p.firing = Some(now);
+    assert!(!contact_tick(&p, now, ours));
+    p.firing = None;
+    p.action = None;
+    assert!(!contact_tick(&p, now, ours));
 }
 
 /// Keeps a puppet's health at its player's and counts what the player took
@@ -3597,6 +3722,7 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         p.cancel_swing();
         if !p.dead {
             m.log("puppet: its player died");
+            if !npc { p.died_at = None; }
             world::set_health(m, ped, 0);
             p.dead = true;
         }
@@ -3657,32 +3783,52 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // clearing a ped's tasks at once mid-melee with the player crashed the
     // game in the player's melee update (title+0x8119FD, 2026-12-07).
     let me = if on_foot { local } else { None };
-    let near = on_foot && me.and_then(|me| game::coords(m, me)).zip(game::coords(m, ped)).is_some_and(|(a, b)| a.distance(b) < REACT_RANGE);
+    let apart = me.and_then(|me| game::coords(m, me).zip(game::coords(m, ped)))
+        .map(|(a, b)| a.distance(b));
+    let near = apart.is_some_and(|d| d < REACT_RANGE);
     let now = Instant::now();
     let grounded = on_foot && grounded_owner(s) && p.owner_grounded_now && !p.air.is_active();
-    let active = reaction(p, ped);
+    // Keep counting damage during a grab, but leave the pair's tasks alone.
+    let can_finish = apart.is_some_and(|d| d <= 3.0)
+        && p.aim.is_none_or(|(_, target)| target == ped);
+    if !npc && !near { p.fall.end_contact(); }
+    let pair = me.filter(|&me| near && (p.owner_grounded_now || p.fall.playing_grab(me, ped, now)));
+    if let Some((me, id)) = pair.zip(p.owner)
+        && p.fall.playing_grab(me, ped, now)
+        && crate::combat::fall::counter(me, id, ped, now)
+    {
+        p.fall.interrupt(me, ped, now);
+        m.log("fight: confirmed counter ended grip");
+    }
+    // Passing no actor clears a confirmed hit. A vertical speed spike can
+    // prevent a new grab without ending the reaction already in progress.
+    let grabbed = !npc && pair.is_some() && p.fall.check_grab(m, pair, ped, can_finish);
+    // The contact window opens after step. On the damage tick a task clear
+    // would otherwise happen before we even read the loss that proves the hit.
+    let read = p.base.and_then(|_| world::health(m, ped));
+    let blame = read.zip(p.base).filter(|(hp, base)| hp < base).map(|_| local_source(m, ped, local));
+    let struck_now = near && grounded && contact_tick(p, now, blame);
+    let active = grabbed || struck_now || reaction(p, ped);
     let reclaim = advance_melee(p, now, grounded, active);
     if on_foot {
         // Give steering this tick; a still-valid counter can run next tick.
-        if !reclaim { throw_queued(m, p, ped, me); }
+        if !reclaim && !active { throw_queued(m, p, ped, me); }
     } else if p.swing_queued.take().is_some() {
         p.swing_dropped += 1;
     }
     let swinging = swing_owns_tasks(p, Instant::now());
-    // Near our player it reacts to events, so a hit plays the game's own
-    // reaction on it; farther, it ignores them.
-    // A nearby occupant must not react independently to a local threat.
-    let (near, rise) = fight_reactions(p, now, near, ped, me,
+    // Sample contact independently of whether local AI can react.
+    let (near, rise) = fight_reactions(p, now, near && !grabbed, ped, me,
         |block| world::block_events(m, ped, block),
         || if npc { None } else { world::melee_level(m, ped) });
     if rise && p.struck_at.is_none() && p.action.is_some() {
         begin_melee(p, now);
     }
-    let reacting = reaction(p, ped);
+    let reacting = struck_now || reaction(p, ped);
     finish_hit(p, reacting, Instant::now());
     // One gentle clear even for a non-combat stumble. Never interrupt
     // the owner's knockdown, or a real seat/air task for this handback.
-    let ordinary = on_foot && !swinging && !reacting && p.handback != Handback::Pending
+    let ordinary = on_foot && !grabbed && !swinging && !reacting && p.handback != Handback::Pending
         && (npc || s.flags & flags::RAGDOLL == 0)
         && p.fight_cleared_at.is_none_or(|at| at.elapsed() >= FIGHT_CLEAR_EVERY);
     if reclaim || (ordinary && world::in_combat(m, ped)) {
@@ -3731,7 +3877,6 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         }
         return true;
     };
-    let read = world::health(m, ped);
     p.observed = read.is_some();
     let health = read.unwrap_or(base);
     if !npc {
@@ -3743,10 +3888,9 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
             p.fall.shove.observe(m,now,actor,ped,id,p.action,p.aim);
             p.fall.shove.bind(p.struck_at.filter(|_| p.melee_reaction));
         } else {
-            p.fall.shove = Default::default();
+            p.fall.shove.stop(now);
         }
     }
-    let blame = (health < base).then(|| local_source(m, ped, local));
     let eligible = crate::combat::falls() && !npc && on_foot && !p.distant
         && p.firing.is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
         && s.flags & (flags::RAGDOLL | flags::DEAD) == 0;
@@ -3766,6 +3910,9 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     let watched = ours || p.felled.is_some() || p.blow_at.is_some_and(|at| now.saturating_duration_since(at) <= FELLED_AFTER);
     let down = eligible && watched && (world::is_ragdoll(m, ped) || world::getting_up(m, ped));
     p.felled = felled(p.felled, down, p.blow_at, now);
+    if down && me.is_some_and(|me| p.fall.flinch_age(me, ped, now).is_some()) {
+        p.fall.end_contact();
+    }
     if ours {
         p.blow_at = Some(now);
     }
@@ -4388,7 +4535,7 @@ fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
     }
 }
 
-fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>, relation: world::OccupantRelation) {
+fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>, relation: world::OccupantRelation, contact: Option<crate::pose::grapple::Contact<'_>>) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
     let player_replica = matches!(entity, EntityRef::Player(_));
@@ -4519,6 +4666,40 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         return;
     }
     struck(m, p, ped, entity);
+    if player_replica && on_foot && let Some(me) = p.local_frame {
+        let now = Instant::now();
+        let local = p.fall.playing_grab(me, ped, now).then(|| p.fall.grabbed(me, ped, now));
+        p.fall.facing.finish(m, me, ped, s, local, contact.as_ref());
+        if local.is_some() {
+            p.fall.placement = Default::default();
+            p.walk.forget();
+            p.doing = "grappled";
+            return;
+        }
+    } else {
+        p.fall.facing = Default::default();
+    }
+    // On the held player's screen only the paired motion places the
+    // attacker. A walk order here would push against the held player.
+    if let Some(pair) = contact
+        && on_foot
+        && grab_on_foot(s, Duration::ZERO)
+        && p.fall.placement.drive(m, ped, s, pair).is_some()
+    {
+        p.walk.reset(m, Some(ped));
+        p.aiming = None;
+        p.doing = "paired grab";
+        return;
+    }
+    p.fall.placement = Default::default();
+    // Preserve this first sample until Contacts decides whether the loss
+    // starts a new reaction. The next tick uses the normal contact window.
+    if player_replica && on_foot && p.owner_grounded_now && p.action.is_some()
+        && p.impact.is_some_and(|i| i.kind == ImpactKind::Melee && i.damage > 0 && !i.ragdoll)
+    {
+        p.doing = "reacting";
+        return;
+    }
     if !in_vehicle && !foot_sample(s) {
         p.doing = "waiting for consistent seat state";
         return;
@@ -4803,7 +4984,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         world::shoot(m, ped, v3(s.aim), s.weapon);
     }
     // Crouching only while standing: a crouch task would end a walk.
-    if crouch_requested(s) {
+    if crouch_requested(s) && !swing_owns_tasks(p, Instant::now()) && !reaction(p, ped) {
         if p.ducked_at.is_none_or(|at| at.elapsed() >= DUCK_FOR) {
             p.ducked_at = Some(Instant::now());
             world::duck(m, ped, DUCK_FOR.as_millis() as i32 + 250);
@@ -4935,6 +5116,66 @@ fn grounded_owner(s: &PlayerState) -> bool {
         && !player_airborne(s.flags, s.velocity[2])
 }
 
+// A vertical velocity sample alone should not interrupt an established
+// pair. Require grounded_owner for entry and stop on real activity changes.
+fn grab_on_foot(s: &PlayerState, age: Duration) -> bool {
+    age < Duration::from_millis(500) && s.health > 0 && foot_sample(s)
+        && s.flags & flags::DEAD == 0 && s.velocity[2].is_finite()
+        && !player_airborne(s.flags, 0.)
+}
+
+fn contact_state(p: &mut Puppet, s: &PlayerState, age: Duration) {
+    p.owner_grounded_now = age < Duration::from_millis(500) && grounded_owner(s);
+    if !grab_on_foot(s, age) {
+        p.fall.end_contact();
+    }
+}
+
+fn start_flinch(p: &mut Puppet, me: Guid, ped: Guid, now: Instant) {
+    if p.owner_grounded_now && !p.dead && p.felled.is_none() {
+        p.fall.contact(me, ped, now);
+    }
+}
+
+#[test]
+fn a_standing_hit_survives_vertical_jitter_without_starting_or_reviving_one() {
+    let t = Instant::now();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let mut p = Puppet::new();
+    let still = PlayerState { health: 200, ..Default::default() };
+    let bump = PlayerState { velocity: [0., 0., 1.], ..still };
+    contact_state(&mut p, &still, Duration::ZERO);
+    start_flinch(&mut p, me, ped, t);
+    for (ms, s) in [(300, &still), (350, &bump), (400, &still)] {
+        contact_state(&mut p, s, Duration::ZERO);
+        let age = Duration::from_millis(ms);
+        assert_eq!(flinch_age(&p, me, ped, t + age), Some(age));
+    }
+    for (flag, age) in [(flags::JUMPING, 0), (flags::RAGDOLL, 0), (flags::IN_VEHICLE, 0), (0, 500)] {
+        start_flinch(&mut p, me, ped, t);
+        contact_state(&mut p, &PlayerState { flags: flag, ..still }, Duration::from_millis(age));
+        contact_state(&mut p, &still, Duration::ZERO);
+        assert_eq!(flinch_age(&p, me, ped, t + Duration::from_millis(500)), None);
+    }
+    contact_state(&mut p, &bump, Duration::ZERO);
+    start_flinch(&mut p, me, ped, t);
+    contact_state(&mut p, &still, Duration::ZERO);
+    assert_eq!(flinch_age(&p, me, ped, t), None);
+}
+
+#[test]
+fn a_grip_can_survive_a_vertical_sample_but_not_a_jump_or_stale_owner() {
+    let mut s = PlayerState { health: 200, velocity: [0., 0., 1.], ..Default::default() };
+    assert!(!grounded_owner(&s));
+    assert!(grab_on_foot(&s, Duration::ZERO));
+    assert!(!grab_on_foot(&s, Duration::from_millis(500)));
+    for flag in [flags::JUMPING, flags::IN_AIR, flags::RAGDOLL, flags::DEAD, flags::IN_VEHICLE] {
+        s.flags = flag;
+        assert!(!grab_on_foot(&s, Duration::ZERO));
+    }
+}
+
 fn owner_walking(s: &PlayerState) -> bool {
     s.health > 0 && s.flags & (flags::DEAD | flags::RAGDOLL | flags::IN_VEHICLE | flags::JUMPING | flags::CLIMBING | flags::VAULTING | flags::IN_AIR) == 0
         && s.vehicle == 0 && s.speed > 0.35 && s.velocity[2].abs() < 1.5
@@ -5042,8 +5283,7 @@ impl Handback {
 
 fn swing_owns_tasks(p: &Puppet, now: Instant) -> bool {
     // A retry waiting for its target isn't a running task.
-    (p.swing_queued.is_some() && !p.handback.guarding(now))
-        || p.swung_at.is_some_and(|at| now.saturating_duration_since(at) < SWING_HOLD)
+    p.swung_at.is_some_and(|at| now.saturating_duration_since(at) < SWING_HOLD)
 }
 
 fn advance_melee(p: &mut Puppet, now: Instant, grounded: bool, active: bool) -> bool {
@@ -5061,11 +5301,15 @@ fn begin_melee(p: &mut Puppet, now: Instant) {
 }
 
 fn reaction(p: &Puppet, ped: Guid) -> bool {
+    if let Some(me) = p.local_frame
+        && flinch_age(p, me, ped, Instant::now()).is_some_and(|age| p.fall.holding_flinch(age))
+    { return true; }
     let Some(hit) = p.struck_at else { return false };
     let enabled = p.owner.is_some() && crate::combat::reactions();
     if p.melee_reaction {
         if enabled && p.fall.shove.holding(hit,Instant::now()) { return true; }
-        return hold_reaction(enabled && p.owner.is_some_and(|id| crate::pose::sends(id,ped)), hit.elapsed());
+        let theirs = enabled && p.owner.is_some_and(|id| crate::pose::sends(id,ped));
+        return hold_reaction(theirs, if theirs { p.fall.age(hit, Instant::now()) } else { hit.elapsed() });
     }
     let age = hit.elapsed();
     if enabled {
@@ -5078,10 +5322,10 @@ fn hold_reaction(theirs: bool, age: Duration) -> bool {
 }
 
 /// Whether player `id`'s copy is showing a hit of ours.
-// Task ownership ends before the pose mix reaches full weight.
+// For an unconfirmed stumble the visual can still outlast the task.
 fn finish_hit(p: &mut Puppet, reacting: bool, now: Instant) {
     if !reacting { p.struck_at = None; }
-    if p.hit_visual.is_some_and(|at| blend_hit(p.fall.shove.age(at,now)) >= 1.) {
+    if p.hit_visual.is_some_and(|at| blend_hit(p.fall.age(at,now)) >= 1.) {
         p.hit_visual = None;
     }
 }
@@ -5100,9 +5344,24 @@ fn visual_outlives_task() {
 fn blend_hit(age: Duration) -> f32 {
     (age.saturating_sub(REACT_LOCAL).as_secs_f32() / 0.080).min(1.)
 }
-pub(crate) fn hit_weight(id: u32) -> f32 {
+pub(crate) fn hit_weight(id: u32, source: Instant) -> f32 {
+    let mut all = puppets();
+    let Some(p) = all.by_player.get_mut(&id) else { return 1. };
+    let now = Instant::now();
+    if let Some((me, ped)) = p.local_frame.zip(p.ped.guid())
+        && let Some(weight) = p.fall.grab_weight(me, ped, now)
+    {
+        return weight;
+    }
+    if let Some((me, ped)) = p.local_frame.zip(p.ped.guid())
+        && let Some(age) = flinch_age(p, me, ped, now)
+        && let Some(weight) = p.fall.blend_flinch(age, now.saturating_duration_since(source))
+    {
+        return weight;
+    }
     if !crate::combat::reactions() { return 1. }
-    puppets().by_player.get(&id).filter(|p| p.melee_reaction).and_then(|p| p.hit_visual.map(|at| p.fall.shove.age(at,Instant::now()))).map_or(1., blend_hit)
+    if !p.melee_reaction { return 1. }
+    p.hit_visual.map_or(1., |at| blend_hit(p.fall.age(at, now)))
 }
 
 #[test]
@@ -5189,9 +5448,13 @@ fn fight_reactions(p: &mut Puppet, now: Instant, near: bool, ped: Guid, me: Opti
         p.fought_at = None;
     }
     let near = near && !p.handback.guarding(now) && p.fought_at.is_none();
-    if near != p.events_open {
-        set_blocked(!near);
-        p.events_open = near;
+    // Opening events lets the game pick a fight before the next task clear.
+    // Player copies stay as make_obedient left them. Their swings come
+    // through pose playback or throw_queued, even at point blank range.
+    let open = near && p.owner.is_none();
+    if open != p.events_open {
+        set_blocked(!open);
+        p.events_open = open;
     }
     // A hit's reaction is the game's melee playing on it: left alone.
     // A shove takes no health: the copy stumbling by itself is its only sign.
@@ -5249,6 +5512,31 @@ fn swing_holds_interrupt_an_obstacle_wait_before_the_first_free_tick() {
     assert!(!tick(free, Continue));
     assert!(!tick(free + Duration::from_millis(799), Continue));
     assert!(tick(free + CAUGHT_FOR, Continue));
+}
+
+#[test]
+fn a_nearby_player_can_take_a_hit_without_enabling_local_ai() {
+    let mut p = Puppet::new();
+    p.owner = Some(7);
+    let me = Guid { low: 1, high: 0 };
+    let ped = Guid { low: 2, high: 0 };
+    let mut changes = Vec::new();
+    let now = Instant::now();
+    for hit in [false, true] {
+        if hit {
+            p.aim = Some((me, ped));
+            p.action = Some(1);
+        }
+        let result = fight_reactions(&mut p, now, true, ped, Some(me),
+            |blocked| changes.push(blocked), || Some(hit));
+        assert_eq!(result, (true, hit));
+    }
+    assert!(changes.is_empty());
+    assert!(!p.events_open);
+    // An explicit swing still owns the copy while local events are blocked.
+    swung(&mut p);
+    assert!(swing_owns_tasks(&p, Instant::now()));
+    assert_eq!(p.swings, 1);
 }
 
 #[test]
@@ -5465,7 +5753,8 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     // facing win.
     // It goes on for a few seconds after the game says the fight is over (it
     // still circled and turned, 2026-12-15), so the hold outlasts it.
-    let watched = p.events_open || p.handback != Handback::Idle || p.fought_at.is_some();
+    let watched = p.fight_cleared_at.is_some_and(|at| now.saturating_duration_since(at) < FIGHT_CLEAR_EVERY)
+        || p.handback != Handback::Idle || p.fought_at.is_some();
     if player_replica && watched && !reacting && world::in_combat(m, ped) {
         p.fought_at = Some(now);
     }

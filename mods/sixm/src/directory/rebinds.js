@@ -63,6 +63,7 @@ function general(){
     $('genFluxerNote').textContent=f?.failed?'Sign-in failed: '+f.failed:'Some servers need it. Only servers you join with Fluxer get your account.';
   }
   $('genTags').checked=!!g.nameplates;
+  $('genChatFilter').checked=!!g.chatFilter;
   const [min,max,step,def]=g.ranges||[10,500,10,120],range=$('genRange');
   Object.assign(range,{min,max,step});
   if(document.activeElement!==range)range.value=g.range;
@@ -92,7 +93,7 @@ function chooseMode(story){
   if(askMode!=null)$('genModeNo').focus();
 }
 function text(message){status.textContent=message;}
-const generalFields=['genRename','genTags','genRange','genAutojoin','genDiscord','genDiscordServers','genOnline','genStory','genUpdates','genCheck','genCommunity','genClassic'];
+const generalFields=['genRename','genTags','genRange','genChatFilter','genAutojoin','genDiscord','genDiscordServers','genOnline','genStory','genUpdates','genCheck','genCommunity','genClassic'];
 function buttons(){ for(const id of generalFields)$(id).disabled=pending||!model?.general;
   $('genRange').disabled ||= !$('genTags').checked;$('genCheck').disabled ||= !$('genUpdates').checked;
   $('genOnline').disabled ||= !!model?.general?.switching;$('genStory').disabled ||= !!model?.general?.switching;
@@ -214,7 +215,7 @@ $('bindCancel').onclick=close;$('settingsClose').onclick=close;
 for(const key of SECTIONS)$(key+'Tab').onclick=()=>selectSection(key);
 $('genRename').onclick=()=>void request('rename');
 $('genCommunity').onclick=()=>void say('fluxer-community');
-for(const [id,route] of [['genTags','nameplates'],['genAutojoin','autojoin'],['genPings','pings'],['genDiscord','discord'],['genDiscordServers','discord-servers'],['genUpdates','updates']])
+for(const [id,route] of [['genTags','nameplates'],['genChatFilter','chat-filter'],['genAutojoin','autojoin'],['genPings','pings'],['genDiscord','discord'],['genDiscordServers','discord-servers'],['genUpdates','updates']])
   $(id).onchange=()=>void say(route,{on:$(id).checked});
 $('genRange').oninput=()=>{$('genRangeOut').textContent=$('genRange').value+' m';};
 $('genRange').onchange=()=>void say('nameplate-range',{metres:Number($('genRange').value)});

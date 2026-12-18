@@ -1318,8 +1318,8 @@ mod tests {
         fn joined(&self, p: &PlayerInfo) {
             self.0.lock().unwrap().push(format!("joined {}", p.name));
         }
-        fn left(&self, p: &PlayerInfo) {
-            self.0.lock().unwrap().push(format!("left {}", p.name));
+        fn left(&self, p: &PlayerInfo, reason: &'static str) {
+            self.0.lock().unwrap().push(format!("left {} {reason}", p.name));
         }
         fn event(&self, from: u32, name: String, args: Vec<serde_json::Value>) {
             self.0.lock().unwrap().push(format!("event {from} {name} {}", serde_json::Value::Array(args)));
@@ -1433,8 +1433,20 @@ mod tests {
 
         a.close();
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left alice"));
-        drop(server);
+        assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left alice quit"));
+
+        // Scripts hear why: kicked, or the server stopping.
+        let b = Client::connect(&server.addr.to_string(), "bob", Identity::generate().unwrap()).unwrap();
+        let ib = wait_for(&b, |v| v.id.is_some()).id.unwrap();
+        assert!(handle.kick(ib, "test"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left bob kicked"));
+        let c = Client::connect(&server.addr.to_string(), "carol", Identity::generate().unwrap()).unwrap();
+        wait_for(&c, |v| v.id.is_some());
+        let mut server = server;
+        assert!(rt.block_on(server.goodbye()));
+        assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left carol stopped"));
+        drop((b, c, server));
     }
 
     /// A player whose game crashed or reloaded sixm comes back with the same
@@ -1613,13 +1625,29 @@ mod tests {
     }
 
     #[test]
+    fn grapple_playback_requires_more_than_a_build_or_file_downloads() {
+        let (_rt, _server, addr) = serve();
+        let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
+        let cache = std::env::temp_dir().join("sixm-grapple-streams");
+        let files = Client::connect_streaming(&addr, "files", Identity::generate().unwrap(), None, Some(BUILD), false, cache).unwrap();
+        for c in [&bot, &files] {
+            let v = wait_for(c, |v| v.id.is_some());
+            assert!(v.id.is_some());
+            assert_ne!(v.mod_bits & world::SHOVE, 0);
+            assert_eq!(v.mod_bits & (world::GRAPPLE | world::GRAPPLE_RENEW), 0);
+        }
+    }
+
+    #[test]
     fn grapple_reaches_only_the_held_player_and_ends_on_release() {
         let (_rt, _server, addr) = serve();
-        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let join = |name| Client::connect_game(&addr, name, Identity::generate().unwrap(), None, Some(BUILD), false, std::env::temp_dir().join("sixm-grapple")).unwrap();
         let (a,b) = (join("actor"),join("held"));
-        let old = Client::connect_without_grapple(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let old = Client::connect_build(&addr, "old", Identity::generate().unwrap(), None, Some(BUILD)).unwrap();
         let (actor,target,legacy) = (id_of(&a), id_of(&b), id_of(&old));
-        assert_eq!(old.view().mod_bits & world::GRAPPLE, 0);
+        let both = world::GRAPPLE | world::GRAPPLE_RENEW;
+        assert_eq!(a.view().mod_bits & b.view().mod_bits & both, both);
+        assert_eq!(old.view().mod_bits & both, 0);
         for c in [&a,&b,&old] {
             c.send_state(PlayerState { seq:1, health:100, ..Default::default() });
         }
@@ -1630,15 +1658,53 @@ mod tests {
         a.send_grapple(frame.clone());
         let got = wait_for(&b,|v| v.held.active(Instant::now()).is_some());
         assert_eq!(got.held.active(Instant::now()).map(|p|p.0),Some(&frame));
-        a.send_grapple(grapple::Frame {seq:2, pose:Arc::from([]), ..frame.clone()});
-        until(|| b.view().held.active(Instant::now()).is_none());
+        // A later swing can briefly lack a target while the grip is still live.
+        a.melee(None);
+        until(|| b.events().iter().any(|e| matches!(e, Event::Melee { from, target: None } if *from == actor)));
+        let held = grapple::Frame {seq:2, pose:b"SXR2grip"[..].into(), ..frame.clone()};
+        a.renew_grapple(held.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &held));
+        a.send_grapple(grapple::Frame {seq:3, pose:Arc::from([]), ..frame.clone()});
+        until(|| b.view().held.released(actor, 3));
         a.melee(Some(legacy));
-        a.send_grapple(grapple::Frame {target:legacy,seq:3,..frame.clone()});
+        a.send_grapple(grapple::Frame {target:legacy,seq:4,..frame.clone()});
         old.melee(Some(actor));
         old.send_grapple(grapple::Frame {actor:legacy,target:actor,seq:4,..frame});
         until(|| a.events().iter().any(|e| matches!(e, Event::Melee { from,.. } if *from == legacy)));
         assert!(old.view().held.active(Instant::now()).is_none());
         assert!(a.view().held.active(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_grab_before_the_first_states_recovers_without_a_second_swing() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect_game(&addr, name, Identity::generate().unwrap(), None, Some(BUILD), false, std::env::temp_dir().join("sixm-grapple")).unwrap();
+        let (a, b) = (join("actor"), join("held"));
+        let (actor, target) = (id_of(&a), id_of(&b));
+        // The reliable cue arrives before either player's first on-foot datagram.
+        a.melee(Some(target));
+        until(|| b.events().iter().any(|e| matches!(e, Event::Melee { from, target: Some(to) } if *from == actor && *to == target)));
+        for c in [&a, &b] {
+            c.send_state(PlayerState { seq: 1, health: 100, ..Default::default() });
+        }
+        until(|| a.view().states.contains_key(&target) && b.view().states.contains_key(&actor));
+        let grip = grapple::Frame { actor, target, seq: 2, offset: [0., 0.6], turn: 0., pose: b"SXR2grip"[..].into() };
+        a.renew_grapple(grip.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &grip));
+        let exit = grapple::Frame { seq: 3, pose: b"OUT1\0\0SXR2push"[..].into(), ..grip.clone() };
+        a.send_grapple(exit.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &exit));
+        assert!(!b.events().iter().any(|e| matches!(e, Event::Melee { .. })));
+        // A swing with no target can arrive during the push, when there
+        // are no more grip renewals. The push and the release must finish.
+        a.melee(None);
+        until(|| b.events().iter().any(|e| matches!(e, Event::Melee { from, target: None } if *from == actor)));
+        std::thread::sleep(Duration::from_millis(45)); // one frame of the relay allowance
+        let push = grapple::Frame { seq: 4, pose: b"OUT1\x2d\0SXR2push"[..].into(), ..exit };
+        a.send_grapple(push.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &push));
+        a.send_grapple(grapple::Frame { seq: 5, pose: Arc::from([]), ..grip });
+        until(|| b.view().held.released(actor, 5));
     }
 
     /// A still player's states reach another 4-5 times a second, or with
@@ -1718,7 +1784,7 @@ mod tests {
         struct Graves(std::sync::Mutex<Vec<String>>);
         impl server::Scripts for Graves {
             fn joined(&self, _: &PlayerInfo) {}
-            fn left(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo, _: &'static str) {}
             fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
             fn command(&self, _: u32, _: String) {}
             fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
@@ -1772,7 +1838,7 @@ mod tests {
         struct Graves(std::sync::Mutex<Vec<String>>);
         impl server::Scripts for Graves {
             fn joined(&self, _: &PlayerInfo) {}
-            fn left(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo, _: &'static str) {}
             fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
             fn command(&self, _: u32, _: String) {}
             fn died(&self, _: &PlayerInfo, _: Option<u32>, weapon: u64) {
@@ -1888,7 +1954,7 @@ mod tests {
         struct NoBigHits(std::sync::Mutex<Vec<(u32, i32)>>);
         impl server::Scripts for NoBigHits {
             fn joined(&self, _: &PlayerInfo) {}
-            fn left(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo, _: &'static str) {}
             fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
             fn command(&self, _: u32, _: String) {}
             fn impact(&self, from: u32, impact: Impact, verdict: tokio::sync::oneshot::Sender<bool>) {
@@ -2626,7 +2692,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GESTURES | world::GESTURE_READY, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false
@@ -4046,7 +4112,7 @@ mod tests {
 
     impl server::Scripts for WantedRecorder {
         fn joined(&self, _: &PlayerInfo) {}
-        fn left(&self, _: &PlayerInfo) {}
+        fn left(&self, _: &PlayerInfo, _: &'static str) {}
         fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
         fn command(&self, _: u32, line: String) {
             self.0.lock().unwrap().push(format!("cmd {line}"));

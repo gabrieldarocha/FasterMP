@@ -451,4 +451,4 @@ Run the program in a terminal instead when you need the console.
 ### Check an installation without starting a server
 
 - `sixm-server --version` prints the build, wire protocol and source commit (or `unknown` for an archive with no Git metadata).
-- `sixm-server --check-config` checks `server.toml`, or the file named by `--config`, plus the configured resource directory. Exit 0 means no declaration errors were found; exit 1 prints the problems found. It does not bind, update, write files, start a resource or check what a script does at runtime. A FiveM manifest is read with the normal bounded manifest-only interpreter.
+- `sixm-server --check-config` checks `server.toml`, or the file named by `--config`, plus the configured resource directory. Exit 0 means no declaration errors were found; exit 1 prints the problems found. It reads `bind` as the start does (a name is looked up; no port means 30120), but does not bind, update, write files, start a resource or check what a script does at runtime. A FiveM manifest is read with the normal bounded manifest-only interpreter.

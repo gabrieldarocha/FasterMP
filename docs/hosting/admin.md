@@ -345,11 +345,12 @@ Each kind of teleport can be on for everyone, for admins only, or off:
 | `travel` | `access` at the top of `resources/waypoint/server.luau` | `"all"` (default), `"admin"`, `"off"` | `/tp` alone, to your marker; accepting a `/meet` invitation |
 | `share` | the same | `"all"` (default), `"admin"`, `"off"` | `/meet`, inviting others to your marker |
 | `player` | the same | `"all"` (default), `"admin"`, `"off"` | `/tp <name or #id>`, `/tp @p`, `/tp @r` |
+| `coords` | the same | `"admin"` (default), `"all"`, `"off"` | `/tp x y z` to a place, and `~` for where you are (`/tp ~ ~ ~100`) |
 | `moves` | top of `resources/moderation/server.luau` | `"admin"` (default), `"off"` | admins moving other players: `/tp <who> <to>` and `@a` |
 
-Set all four to `"off"`, then `restart waypoint` and `restart moderation`
+Set all five to `"off"`, then `restart waypoint` and `restart moderation`
 to disable these commands. The server checks travel, sharing and forced
-moves. `player` is a client command setting, not a server admission check;
+moves, and coordinates. `player` is a client command setting, not a server admission check;
 older clients may ignore it. None of these switches controls admin visits
 (`/goto`) or invitations via `/bring`.
 

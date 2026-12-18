@@ -412,8 +412,9 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
     {
         problems.push(e);
     }
-    if !args.bind.rsplit_once(':' ).is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok()) {
-        problems.push("--bind: expected a host and port".into());
+    // The same reading as the start, so the check and the start agree.
+    if let Err(e) = larp_net::client::resolve(&args.bind) {
+        problems.push(format!("--bind: {e}"));
     }
     if let Err(e) = public_address(args) { problems.push(e); }
     if let Err(e) = fluxer_options(args) { problems.push(e); }
@@ -459,6 +460,27 @@ fn preflight_reports_multiple_problems_without_creating_files() {
     let problems = check_config(&mut args, &matches, &config, None);
     assert!(problems.len() >= 3, "{problems:?}");
     assert!(!root.exists());
+}
+
+#[test]
+fn the_check_takes_a_bind_as_the_start_does() {
+    let bind_problems = |bind: &str| {
+        let matches = Args::command()
+            .try_get_matches_from(["sixm-server", "--check-config", "--bind", bind])
+            .unwrap();
+        let mut args = Args::from_arg_matches(&matches).unwrap();
+        let config = std::env::temp_dir().join("sixm-no-such-config.toml");
+        let problems = check_config(&mut args, &matches, &config, None);
+        problems.into_iter().filter(|p| p.starts_with("--bind")).collect::<Vec<_>>()
+    };
+    // The start takes these (the default port when none is given).
+    for fine in ["0.0.0.0:30120", "0.0.0.0", "127.0.0.1:30121", "[::1]:30120", "[::1]"] {
+        assert!(bind_problems(fine).is_empty(), "{fine}: {:?}", bind_problems(fine));
+    }
+    // The start refuses these, so the check must too.
+    for bad in ["::1:30120", "0.0.0.0:99999", "0.0.0.0:port"] {
+        assert!(!bind_problems(bad).is_empty(), "{bad}");
+    }
 }
 
 fn main() {
@@ -2074,6 +2096,8 @@ fn bot(
     // Dead since (seconds in), and the next death.
     let mut dead_at: Option<f32> = None;
     let mut next_death = fight.die_every;
+    // An admin's /kill (the god resource's `kill:do`): die as a game would.
+    let mut killed = false;
     let mut held: Option<PlayerState> = None;
     let mut car: Option<(u32, PlayerState)> = None;
     let mut car_asked = false;
@@ -2222,6 +2246,7 @@ fn bot(
                         println!("{} moved by an admin's group to slot {slot}", stamp());
                     }
                 }
+                Event::Script { name, .. } if name == "kill:do" => killed = true,
                 Event::Script { name, args } if name == "chat:add" && talk.line.is_some() => {
                     // The chat resource's line: {kind, author_id, to, text, ...}.
                     let m = args.first().cloned().unwrap_or_default();
@@ -2307,6 +2332,24 @@ fn bot(
                         client.impact(Impact::hit(target, ImpactKind::Melee, fight.damage, 0, [0.0; 3]));
                     }
                 }
+            }
+            if std::mem::take(&mut killed) {
+                // Answered as a game does: true once dead, here at once.
+                if dead_at.is_none() {
+                    dead_at = Some(t);
+                    client.died(None, 0);
+                    println!("{} killed by /kill", stamp());
+                }
+                client.emit("kill:done", vec![true.into()]);
+            }
+            if fight.die_every <= 0.0
+                && let Some(at) = dead_at
+                && t - at >= DEAD_FOR
+            {
+                dead_at = None;
+                held = None;
+                client.respawned();
+                println!("{} respawned", stamp());
             }
             if fight.die_every > 0.0 {
                 match dead_at {

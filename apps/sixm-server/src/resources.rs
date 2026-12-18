@@ -49,7 +49,7 @@
 //!   resource, usage, details}`), for suggestions and `/help <command>`;
 //! - `execute(line)`: runs a command as the console;
 //! - `emit(name, ...)` reaches every resource (after the running handler);
-//! - events `player_joined(player)`, `player_left(player)`,
+//! - events `player_joined(player)`, `player_left(player, reason)`,
 //!   `player_died(player, death)`, `player_respawned(player)`,
 //!   `resource_started(name)`, and `impact(from, impact)` when a player hits,
 //!   shoots or shoves someone else's entity (returning `false` cancels it),
@@ -306,7 +306,7 @@ fn log_event_name(name: &str) -> String {
 /// What reaches the scripts' thread.
 enum In {
     Joined(PlayerInfo),
-    Left(PlayerInfo),
+    Left(PlayerInfo, &'static str),
     Died { player: PlayerInfo, killer: Option<u32>, weapon: u64 },
     Respawned(PlayerInfo),
     WantedChanged {
@@ -389,11 +389,11 @@ impl Scripts for ToThread {
         if player.is_guest() { self.player_queue.charges().guests.insert(player.id); }
         let _ = self.tx.send(In::Joined(player.clone()));
     }
-    fn left(&self, player: &PlayerInfo) {
+    fn left(&self, player: &PlayerInfo, reason: &'static str) {
         self.player_queue.charges().guests.remove(&player.id);
         let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
         pending.remove(&player.id);
-        let _ = self.tx.send(In::Left(player.clone()));
+        let _ = self.tx.send(In::Left(player.clone(), reason));
     }
     fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
         let _ = self.tx.send(In::Died { player: player.clone(), killer, weapon });
@@ -1082,9 +1082,9 @@ impl Host {
                 }
                 self.db.settle(done);
             }
-            In::Left(p) => {
+            In::Left(p, reason) => {
                 let player = player_json(&p, None, self.handle.zone(p.id), None, None);
-                self.fire_all("player_left", &[player]);
+                self.fire_all("player_left", &[player, Json::from(reason)]);
                 let _ = self.unknown_events.remove(&p.id);
                 self.send_player_data();
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
