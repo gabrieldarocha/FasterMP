@@ -3623,7 +3623,8 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
             local ok_bad = pcall(prop.place, {model = "unknown_model", x = 0, y = 0, z = 0})
             local ok_both = pcall(prop.place, {model = "0x29d36e3922988b3d", x = 0, y = 0, z = 0, rz = 10, heading = 20})
             local ok_spoof = pcall(net.emit, -1, "sixm:props1", {op = "del", ids = {g}})
-            print("checks", ok_bad, ok_both, ok_spoof)
+            local ok_nil_remove = pcall(prop.remove, nil)
+            print("checks", ok_bad, ok_both, ok_spoof, ok_nil_remove)
             local live_id = nil
             register_command("place_live", function()
                 live_id = prop.place({model = "0x1111111111111111", x = 5, y = 6, z = 7, solid = false})
@@ -3631,6 +3632,9 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
             end, {restricted = true})
             register_command("remove_live", function()
                 print("live_removed", prop.remove(live_id))
+            end, {restricted = true})
+            register_command("clear_props", function()
+                print("cleared", prop.clear(), prop.clear())
             end, {restricted = true})
         "#,
     )
@@ -3653,7 +3657,7 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
         sink.lock().unwrap().push(line);
     });
     assert!(host.console("resources").contains("roadblocks"));
-    assert!(lines.lock().unwrap().iter().any(|l| l.contains("checks false false false")));
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("checks false false false false")));
 
     let addr = server.addr.to_string();
     let prop_msgs = |evs: &[Event]| -> Vec<Json> {
@@ -3769,17 +3773,51 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
         .unwrap();
     assert_ne!(new_global_id, global_id);
 
+    // prop.clear() removes all remaining props of this resource (returning true then false) and sends del.
+    host.console("clear_props");
+    assert!(
+        lines.lock().unwrap().iter().any(|l| l.contains("cleared true false")),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    let mut clear_msgs = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        clear_msgs.extend(prop_msgs(&wait(&alice, 50)));
+        if clear_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().is_some_and(|a| a.contains(&json!(new_global_id)))) {
+            break;
+        }
+    }
+    assert!(clear_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().unwrap().contains(&json!(new_global_id))));
+
+    // Restart puts the boot props back, then stopping the resource deletes them automatically.
+    assert!(host.console("restart roadblocks").contains("restarted"));
+    let mut restart2_msgs = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        restart2_msgs.extend(prop_msgs(&wait(&alice, 50)));
+        if restart2_msgs.iter().any(|m| m["op"] == "set" && m["items"].as_array().is_some_and(|a| a.len() == 1)) {
+            break;
+        }
+    }
+    let stop_target_id = restart2_msgs
+        .iter()
+        .find(|m| m["op"] == "set")
+        .unwrap()["items"][0]["id"]
+        .as_u64()
+        .unwrap();
+
     // Stopping the resource deletes the remaining prop.
     assert!(host.console("stop roadblocks").contains("stopped"));
     let mut stop_msgs = Vec::new();
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
         stop_msgs.extend(prop_msgs(&wait(&alice, 50)));
-        if stop_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().is_some_and(|a| a.contains(&json!(new_global_id)))) {
+        if stop_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().is_some_and(|a| a.contains(&json!(stop_target_id)))) {
             break;
         }
     }
-    assert!(stop_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().unwrap().contains(&json!(new_global_id))));
+    assert!(stop_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().unwrap().contains(&json!(stop_target_id))));
     assert!(prop_msgs(&wait(&bridge, 150)).is_empty(), "non-game peer never receives any sixm:props1");
     assert!(prop_msgs(&wait(&legacy, 150)).is_empty(), "legacy peer never receives any sixm:props1");
 

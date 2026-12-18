@@ -1,4 +1,4 @@
-//! Map objects a server resource places and removes (`prop.place`, `prop.remove`).
+//! Map objects a server resource places and removes (`prop.place`, `prop.remove`, `prop.clear`).
 //!
 //! Built on the client's `map_objects` placer (#644 / #668 / #681): every entry belongs
 //! to the resource load that placed it, is checked on the server (model hash or named
@@ -456,7 +456,7 @@ fn table_opt_zone(t: &Table, caller: &str) -> mlua::Result<Option<u32>> {
         })
 }
 
-/// Exposes `prop.place(spec)` and `prop.remove(id?)` to a server resource VM.
+/// Exposes `prop.place(spec)`, `prop.remove(id)`, and `prop.clear()` to a server resource VM.
 pub(super) fn bind(
     vm: &Vm,
     props: Rc<RefCell<Props>>,
@@ -512,19 +512,21 @@ pub(super) fn bind(
         Ok(id as i64)
     })?;
 
+    let p_rem = props.clone();
     vm.function("prop", "remove", move |_, id: Value| {
-        if id.is_nil() {
-            return Ok(props.borrow_mut().remove_all(owner));
-        }
         let Some(num) = whole_u64(&id).filter(|&n| n > 0) else {
             return Err(mlua::Error::runtime(
-                "prop.remove: id is a positive whole number, or nil to remove all of this resource's props",
+                "prop.remove: id is a positive whole number (use prop.clear() to remove all of this resource's props)",
             ));
         };
-        props
+        p_rem
             .borrow_mut()
             .remove(owner, num)
             .map_err(|e| mlua::Error::runtime(format!("prop.remove: {e}")))
+    })?;
+
+    vm.function("prop", "clear", move |_, ()| {
+        Ok(props.borrow_mut().remove_all(owner))
     })
 }
 

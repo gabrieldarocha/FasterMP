@@ -1727,7 +1727,7 @@ impl Host {
                 return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use player_data.set)", player_data::EVENT)));
             }
             if name == props::EVENT {
-                return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use prop.place / prop.remove)", props::EVENT)));
+                return Err(mlua::Error::runtime(format!("net.emit: {} is the server's own (use prop.place / prop.remove / prop.clear)", props::EVENT)));
             }
             let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
             h.emit(to, &name, to_json(lua, args)?);

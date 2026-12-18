@@ -55,7 +55,7 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 pub const BIG_BUNDLES: u32 = 1 << 27;
 /// A game that places and removes map objects a server resource puts down (`sixm:props1`).
 /// Without it the server sends none.
-pub const SCRIPT_PROPS: u32 = 1 << 28;
+pub const SCRIPT_PROPS: u32 = 1 << 31;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.

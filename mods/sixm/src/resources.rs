@@ -2694,7 +2694,12 @@ pub fn eval(resource: &str, code: &str) -> Result<String, String> {
 }
 
 /// Stops every resource (leaving a server, sixm unloading).
+#[allow(dead_code)]
 pub fn stop_all(m: &Mod) {
+    stop_all_inner(m, true);
+}
+
+fn stop_all_inner(m: &Mod, clear_map_objects: bool) {
     crate::script_map::refresh(None);
     with_rt(|rt| {
         let names: Vec<String> = rt.running.keys().cloned().collect();
@@ -2719,7 +2724,9 @@ pub fn stop_all(m: &Mod) {
         rt.god.clear_all(m);
         crate::wanted::cancel();
         crate::car_tune::clear(m);
-        crate::map_objects::clear(m);
+        if clear_map_objects {
+            crate::map_objects::clear(m);
+        }
         crate::map_parts::clear(m);
         #[cfg(windows)]
         crate::own_models::release(None);
@@ -2753,12 +2760,13 @@ pub fn stop_all(m: &Mod) {
 
 /// FasterMP unloading: every resource stopped, and nothing left for a next tick.
 pub fn unload(m: &Mod) {
-    stop_all(m);
+    stop_all_inner(m, false);
     with_rt(|rt| {
         rt.race_organizers.unload(m);
         rt.placed_peds.unload(m);
         crate::ped_hide::unload(m);
     });
+    crate::map_objects::unload(m);
     crate::hide_nudity::unload(m);
 }
 

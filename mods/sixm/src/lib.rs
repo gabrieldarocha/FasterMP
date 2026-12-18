@@ -582,6 +582,7 @@ fn main(m: Mod, provider: *const ()) {
         leftovers::save(&unloader);
     });
     leftovers::load(&m);
+    map_objects::load_leftovers(&m);
     net::rejoin(&m);
     m.log("on: `mod sixm help`");
 }
