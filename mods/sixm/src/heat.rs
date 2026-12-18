@@ -80,10 +80,14 @@ static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static SAID: Mutex<Option<String>> = Mutex::new(None);
 
 /// Starts a clear, unless one is still running.
+/// Off until the writes can prove the record's lifetime and end with their session.
+const ENABLED: bool = false;
+
 pub(crate) fn clear() {
-    // Off unless asked for: the walk writes the title's memory from another
-    // thread, which can't yet prove a record wasn't freed and reused meanwhile.
-    if !std::env::var("SIXM_HEAT_SCAN").is_ok_and(|v| v == "1") {
+    // Unavailable for now: the walk writes the title's memory from another
+    // thread, which can't yet prove a record wasn't freed and reused meanwhile,
+    // nor end with the resource or connection that asked.
+    if !ENABLED {
         return;
     }
     let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());

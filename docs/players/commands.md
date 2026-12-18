@@ -50,7 +50,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/bring` | `#id` | **Admin:** invite a non-admin over. Use only on trusted hosts: scripts can accept for you. |
 | `/god` | `[on/off]` | **Admin:** god mode for yourself: your character can't be hurt, and switching it on heals you to full health. `/god` alone switches it; chat says whether it is on. It goes off when you leave or stop being an admin. |
 | `/kill` | `[player/@s/@a/@p/@r]` | Kills your own character (not in story mode or during a race). **Admins** may name others: a name, the start of one, or `#id`; `@s` is you, `@a` everyone, `@p` the nearest other player, `@r` anyone at random. When an admin kills someone else, chat tells everyone in yellow: "An admin has killed Ann with magic." |
-| `/clearwanted` | none | **Admin:** clears your own wanted level, as a respawn does: police leave you for a few seconds so the chase ends. Free roam only. (Clearing heat too is off for now: `SIXM_HEAT_SCAN=1` turns it on, experimental.) |
+| `/clearwanted` | none | **Admin:** clears your own wanted level, as a respawn does: police leave you for a few seconds so the chase ends. Free roam only. (Clearing heat too is off for now.) |
 | `/neverwanted` | `[on\|off]` | **Admin:** never wanted for yourself: police ignore you, your stars stay at 0. No value switches it. Held in free roam only; off when you stop being an admin or leave. |
 | `/acceptbring` | `#id code` | Accept the exact invitation in chat. Travel on foot or as a solo driver. |
 | `/zone` | `[#id] [number]` | **Admin:** show your zone or move yourself or a player by number (0–999). Main is 0; 1 is reserved for story players, who cannot switch to other zones here. |

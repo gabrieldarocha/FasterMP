@@ -639,12 +639,16 @@ pub(crate) fn ask_ground(x: f32, y: f32, direct: bool, from: &str) {
 /// to exactly there, and falls from there if it is in the air.
 /// Also who asked (a resource: its stop drops it) and the character it was
 /// asked for (a new one never makes the move); cancelled with the connection.
-struct Exact { to: Vector3, since: Instant, from: String, ped: Option<Guid> }
+/// `exiting`: getting out was asked for, so from then on only the player on
+/// foot is ever moved (never the car, even if it has become theirs alone).
+struct Exact { to: Vector3, since: Instant, from: String, ped: Option<Guid>, car: Option<Guid>, exiting: bool }
 static EXACT: Mutex<Option<Exact>> = Mutex::new(None);
 
 pub fn ask_exact(m: &Mod, x: f32, y: f32, z: f32, from: &str) {
     *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Exact {
         to: Vector3::new(x, y, z), since: Instant::now(), from: from.to_owned(), ped: game::player_ped(m),
+        car: game::player_ped(m).and_then(|p| world::vehicle_of(m, p)),
+        exiting: false,
     });
 }
 
@@ -671,6 +675,26 @@ fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
     m.log(&format!("tp: straight to {to}"));
     Ok(true)
 }
+
+/// The rest of an exact move once getting out was asked for: waits while the
+/// player is in any seat (a passenger leaving first must not turn it into a
+/// move of the whole car), and moves only the player once they're on foot.
+fn on_foot_only(m: &Mod, to: Vector3) -> Result<bool, String> {
+    // A trip under way holds the player and would put them back.
+    if busy() { return Err("still teleporting".into()); }
+    if !exit_done(game::in_any_vehicle(m, game::player_ped(m).ok_or("no player")?)) {
+        return Ok(false);
+    }
+    let me = game::player_ped(m).ok_or("no player")?;
+    request(m, to);
+    world::set_velocity(m, me, Vector3::default());
+    world::set_coords_no_offset(m, me, to).ok_or("could not move")?;
+    m.log(&format!("tp: straight to {to} (on foot)"));
+    Ok(true)
+}
+
+/// Out of the car only when the game says so for certain.
+fn exit_done(in_vehicle: Option<bool>) -> bool { in_vehicle == Some(false) }
 
 /// Drops a place `from` asked for that has not started yet: a race's move
 /// to the grid once the racer has left it, or its script stopped.
@@ -824,12 +848,19 @@ pub fn tick(m: &Mod) {
         }
     }
     let exact = EXACT.lock().unwrap_or_else(PoisonError::into_inner).take();
-    // Only for the character it was asked for, and not past its time.
-    let exact = exact.filter(|e| e.ped == game::player_ped(m) && e.since.elapsed() < GET_OUT);
-    if let Some(e) = exact {
-        match jump(m, e.to) {
+    // Only for the character and car it was asked in (getting out of that car
+    // is the wait; any other car cancels it), and not past its time.
+    let exact = exact.filter(|e| {
+        let ped = game::player_ped(m);
+        let car = ped.and_then(|p| world::vehicle_of(m, p));
+        e.ped == ped && (car.is_none() || car == e.car) && e.since.elapsed() < GET_OUT
+    });
+    if let Some(mut e) = exact {
+        let step = if e.exiting { on_foot_only(m, e.to) } else { jump(m, e.to) };
+        match step {
             Ok(true) => {}
             Ok(false) if e.since.elapsed() < GET_OUT => {
+                e.exiting = true;
                 // Unless a newer place was asked for meanwhile.
                 EXACT.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
             }
@@ -1572,5 +1603,19 @@ mod tests {
         assert_eq!(refused(None), None);
         let race = crate::race::lock(12, 0, None, true).unwrap();
         assert_eq!(refused(Some(race)), Some("You can't teleport during a race."));
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::exit_done;
+
+    // The driver's exit is pending and the passenger leaves first: the car is
+    // now the driver's alone, but they are still in it, so nothing moves.
+    #[test]
+    fn a_pending_exit_waits_until_on_foot() {
+        assert!(!exit_done(Some(true)));
+        assert!(!exit_done(None));
+        assert!(exit_done(Some(false)));
     }
 }

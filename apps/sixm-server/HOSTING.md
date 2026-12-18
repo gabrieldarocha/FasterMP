@@ -359,6 +359,23 @@ sudo chown 10001:10001 apps/sixm-server/docker/data   # the container's user
 docker compose -f apps/sixm-server/docker/compose.yml up -d --build
 ```
 
+**Or pull the ready image.** Every release is also published as
+`ghcr.io/traidy2222/fastermp-server`, tagged with the release (`p11.NNN`);
+`latest` always points at the newest release, so the machine needs no clone and no build:
+
+```
+docker pull ghcr.io/traidy2222/fastermp-server:latest
+mkdir -p data && sudo chown 10001:10001 data   # the container's user
+docker run -d --name sixm-server --restart unless-stopped -it \
+  -p 30120:30120/udp -v "$PWD/data:/data" \
+  ghcr.io/traidy2222/fastermp-server:latest
+```
+
+The rest below is the same, with `docker restart -t 15 sixm-server` for the
+compose restart line; update with `docker pull`, then `docker rm -f sixm-server`
+and the `docker run` line again (`data/` is kept). Pin a release with its tag
+instead of `latest`.
+
 The first build takes some minutes. The first start writes `server.toml`,
 `admins.txt` and the resources into `apps/sixm-server/docker/data/`: change
 `who` and the `[list]` part there (a rented server has no router to ask, so
