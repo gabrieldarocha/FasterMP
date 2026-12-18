@@ -59,8 +59,17 @@ const MOVE_A_FRAME: usize = 32;
 const UNLOAD_A_FRAME: usize = 32;
 /// The most late-arrival specs probed in one look.
 const LATE_A_LOOK: usize = 16;
-/// How long a recently deleted object's guid stays barred from re-adoption.
-const DELETE_FOR: Duration = Duration::from_secs(10);
+/// How long a recently deleted object's guid stays barred from re-adoption and retried before giving up.
+const DELETE_MAX_ATTEMPTS: u8 = 4;
+const DELETE_MAX_AGE: Duration = Duration::from_secs(45);
+/// Backoff before retrying a failed cleanup native (`DELETE_OBJECT`, `REMOVE_MODEL_HIDE`, model unload).
+const CLEANUP_RETRY_AFTER: Duration = Duration::from_millis(500);
+const CLEANUP_MAX_ATTEMPTS: u8 = 8;
+const CLEANUP_MAX_AGE: Duration = Duration::from_secs(20);
+/// Bounded exponential retry backoff for transiently refused in-place prop updates.
+const MOVE_RETRY_BASE: Duration = Duration::from_millis(200);
+const MOVE_RETRY_MAX: Duration = Duration::from_secs(2);
+const MOVE_MAX_ATTEMPTS: u8 = 10;
 /// The farthest from the origin on any axis an entry may sit (m).
 const REACH: f64 = 100_000.0;
 /// The side of a cell of the entries' grid (m): a look only goes through the cells within reach
@@ -230,11 +239,12 @@ enum State {
         at: Instant,
         pos: [f32; 3],
     },
-    /// In the game, together with the last `frozen`/`solid` flags written to it.
+    /// In the game, together with the last confirmed `frozen`/`solid` flags written to it
+    /// (`None` until the corresponding native call succeeds).
     Shown {
         guid: Guid,
-        frozen: bool,
-        solid: bool,
+        frozen: Option<bool>,
+        solid: Option<bool>,
     },
     /// The game has no such model: never asked for.
     Refused,
@@ -245,6 +255,120 @@ impl State {
         match self {
             Self::Shown { guid, .. } => Some(guid),
             _ => None,
+        }
+    }
+}
+
+/// Per-component dirty flags for a `Shown` entry whose native write has not yet succeeded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DirtyProps {
+    mission: bool,
+    coords: bool,
+    rotation: bool,
+    frozen: bool,
+    solid: bool,
+}
+
+impl DirtyProps {
+    fn any(self) -> bool {
+        self.mission || self.coords || self.rotation || self.frozen || self.solid
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Confirmed collision-box installation state for an entry's spawned model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SolidState {
+    /// Not requested solid (or not spawned yet).
+    #[default]
+    NotRequested,
+    /// Confirmed solid before `CREATE_OBJECT` (installed boxes or native collision present).
+    Ready,
+    /// Collision installation transiently failed / drawable not ready yet; retries before spawning solid.
+    Pending,
+    /// Collision installation permanently refused for this model/run (e.g. off, unsupported build,
+    /// no geometry, memory budget full, or `MOST_TRIES` exhausted).
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingDelete {
+    guid: Guid,
+    model: u64,
+    queued_at: Instant,
+    last_ask: Option<Instant>,
+    next_try: Instant,
+    attempts: u8,
+}
+
+impl PendingDelete {
+    fn new(guid: Guid, model: u64, now: Instant) -> Self {
+        Self {
+            guid,
+            model,
+            queued_at: now,
+            last_ask: None,
+            next_try: now,
+            attempts: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingUnhide {
+    spec: HideSpec,
+    queued_at: Instant,
+    next_try: Instant,
+    attempts: u8,
+}
+
+impl PendingUnhide {
+    fn new(spec: HideSpec, now: Instant) -> Self {
+        Self {
+            spec,
+            queued_at: now,
+            next_try: now,
+            attempts: 0,
+        }
+    }
+
+    fn failed_once(spec: HideSpec, now: Instant) -> Self {
+        Self {
+            spec,
+            queued_at: now,
+            next_try: now + CLEANUP_RETRY_AFTER,
+            attempts: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingUnload {
+    model: u64,
+    queued_at: Instant,
+    next_try: Instant,
+    attempts: u8,
+}
+
+impl PendingUnload {
+    fn new(model: u64, now: Instant) -> Self {
+        Self {
+            model,
+            queued_at: now,
+            next_try: now,
+            attempts: 0,
+        }
+    }
+
+    fn failed_once(model: u64, now: Instant) -> Self {
+        Self {
+            model,
+            queued_at: now,
+            next_try: now + CLEANUP_RETRY_AFTER,
+            attempts: 1,
         }
     }
 }
@@ -264,10 +388,14 @@ struct Entry {
     origin: Origin,
     spec: Spec,
     state: State,
-    /// A script updated `spec` (same model) while `Shown`: re-apply transform.
-    transform_dirty: bool,
-    /// Whether `ask()` installed collision boxes before `CREATE_OBJECT` (true when spawned `solid`).
-    solid_ready: bool,
+    /// Per-component native writes still pending on a `Shown` object.
+    dirty: DirtyProps,
+    /// Earliest instant to retry transiently failed native writes on a `Shown` object.
+    dirty_retry_at: Option<Instant>,
+    /// Consecutive native-write retry count (for bounded exponential backoff).
+    dirty_failures: u8,
+    /// Confirmed collision-box installation state from `own_models` before `CREATE_OBJECT`.
+    solid_state: SolidState,
 }
 
 impl Entry {
@@ -320,18 +448,18 @@ struct Placer {
     /// Requests given up on (timed out, or their entry retired): an object that turns up for one
     /// is deleted, until [`LATE_FOR`].
     late: Vec<(Spec, Instant)>,
-    /// Objects removed or replaced by `prop.clear` / `prop.set` / server removals, deleted on the next ticks.
-    delete_guids: Vec<Guid>,
-    /// Objects already sent to `DELETE_OBJECT` whose asynchronous teardown may still be in flight.
-    deleting: Vec<(Guid, Instant)>,
-    /// Models released by `prop.clear` / `prop.set` / server removals / leaving sweeps, unloaded on the next ticks.
-    unload_models: Vec<u64>,
-    /// Active hides removed or replaced by `prop.unhide` / `prop.hide`, taken back on the next ticks.
-    unhide_queue: Vec<HideSpec>,
+    /// Objects queued for deletion or awaiting confirmed teardown (with model identity & bounded retry).
+    pending_deletes: Vec<PendingDelete>,
+    /// Models released by removals/stops, retained until `SET_MODEL_AS_NO_LONGER_NEEDED` succeeds or retries expire.
+    pending_unloads: Vec<PendingUnload>,
+    /// Active hides removed or replaced, retained until `REMOVE_MODEL_HIDE` succeeds or retries expire.
+    pending_unhides: Vec<PendingUnhide>,
     generations: u64,
     looked: Option<Instant>,
     /// Where the existence check goes on from.
     check_from: usize,
+    /// Where bounded delete confirmation/retry probes go on from.
+    delete_from: usize,
     /// Where the hides' look goes on from.
     hide_from: usize,
     /// Where bounded in-place script moves go on from (round-robin fairness).
@@ -358,7 +486,7 @@ struct Placer {
     script_dirty: bool,
     /// `entries` shrank via `retain`: rebuild `server_idx` before the next server prop lookup.
     server_dirty: bool,
-    /// At least one `Shown` entry has `transform_dirty == true`.
+    /// At least one `Shown` entry has `dirty.any()` with retries remaining.
     pending_moves: bool,
 }
 
@@ -427,10 +555,46 @@ fn ensure_server_idx(p: &mut Placer) {
     p.server_dirty = false;
 }
 
-fn queue_unload(unload_models: &mut Vec<u64>, model: u64) {
-    if !unload_models.contains(&model) {
-        unload_models.push(model);
+fn push_pending_delete(pending: &mut Vec<PendingDelete>, item: PendingDelete) {
+    if pending.iter().any(|d| d.guid == item.guid) {
+        return;
     }
+    if pending.len() >= SHOWN_MAX * 2 {
+        pending.remove(0);
+    }
+    pending.push(item);
+}
+
+fn queue_delete(pending: &mut Vec<PendingDelete>, guid: Guid, model: u64, now: Instant) {
+    push_pending_delete(pending, PendingDelete::new(guid, model, now));
+}
+
+fn push_pending_unhide(pending: &mut Vec<PendingUnhide>, item: PendingUnhide) {
+    if pending.iter().any(|h| h.spec == item.spec) {
+        return;
+    }
+    if pending.len() >= HIDES_MAX * 2 {
+        pending.remove(0);
+    }
+    pending.push(item);
+}
+
+fn queue_unhide(pending: &mut Vec<PendingUnhide>, spec: HideSpec, now: Instant) {
+    push_pending_unhide(pending, PendingUnhide::new(spec, now));
+}
+
+fn push_pending_unload(pending: &mut Vec<PendingUnload>, item: PendingUnload) {
+    if pending.iter().any(|u| u.model == item.model) {
+        return;
+    }
+    if pending.len() >= SHOWN_MAX * 2 {
+        pending.remove(0);
+    }
+    pending.push(item);
+}
+
+fn queue_unload(pending: &mut Vec<PendingUnload>, model: u64, now: Instant) {
+    push_pending_unload(pending, PendingUnload::new(model, now));
 }
 
 fn model_in_use_in(entries: &[Entry], indices: &[usize], model: u64, skip: Option<usize>) -> bool {
@@ -456,12 +620,12 @@ fn model_in_use(p: &Placer, model: u64, skip: Option<usize>) -> bool {
 
 fn retire_entry_state(p: &mut Placer, state: State, spec: Spec, now: Instant) {
     match state {
-        State::Shown { guid, .. } => p.delete_guids.push(guid),
+        State::Shown { guid, .. } => queue_delete(&mut p.pending_deletes, guid, spec.model, now),
         State::Asked { pos, .. } => {
             p.late.push((Spec { pos, ..spec }, now));
-            queue_unload(&mut p.unload_models, spec.model);
+            queue_unload(&mut p.pending_unloads, spec.model, now);
         }
-        State::Loading(_) => queue_unload(&mut p.unload_models, spec.model),
+        State::Loading(_) => queue_unload(&mut p.pending_unloads, spec.model, now),
         State::Away | State::Wait(_) | State::Refused => {}
     }
 }
@@ -472,15 +636,17 @@ impl Placer {
         if old_spec == spec {
             return;
         }
-        let needs_solid_recreate = !old_spec.solid
-            && spec.solid
-            && !self.entries[idx].solid_ready
+        let needs_solid_recreate = spec.solid
+            && self.entries[idx].solid_state != SolidState::Ready
+            && (!old_spec.solid || self.entries[idx].solid_state == SolidState::Pending)
             && matches!(self.entries[idx].state, State::Shown { .. } | State::Asked { .. });
         if old_spec.model != spec.model || needs_solid_recreate {
             let old_state = std::mem::replace(&mut self.entries[idx].state, State::Away);
             self.entries[idx].spec = spec;
-            self.entries[idx].transform_dirty = false;
-            self.entries[idx].solid_ready = false;
+            self.entries[idx].dirty.clear();
+            self.entries[idx].dirty_retry_at = None;
+            self.entries[idx].dirty_failures = 0;
+            self.entries[idx].solid_state = SolidState::NotRequested;
             retire_entry_state(self, old_state, old_spec, now);
             if cell_of(old_spec.pos) != cell_of(spec.pos) || old_spec.distance != spec.distance {
                 self.grid_dirty = true;
@@ -492,16 +658,36 @@ impl Placer {
         if cell_of(old_spec.pos) != cell_of(spec.pos) || old_spec.distance != spec.distance {
             self.grid_dirty = true;
         }
-        let transform_changed = old_spec.pos != spec.pos
-            || old_spec.rotation != spec.rotation
-            || old_spec.solid != spec.solid
-            || old_spec.frozen != spec.frozen;
         match self.entries[idx].state {
-            State::Shown { .. } if transform_changed => {
-                self.entries[idx].transform_dirty = true;
-                self.pending_moves = true;
+            State::Shown { frozen, solid, .. } => {
+                if old_spec.pos != spec.pos {
+                    self.entries[idx].dirty.coords = true;
+                }
+                if old_spec.rotation != spec.rotation {
+                    self.entries[idx].dirty.rotation = true;
+                }
+                self.entries[idx].dirty.frozen = frozen != Some(spec.frozen);
+                self.entries[idx].dirty.solid = solid != Some(spec.solid);
+                if !spec.solid && self.entries[idx].solid_state == SolidState::Refused {
+                    self.entries[idx].solid_state = SolidState::NotRequested;
+                }
+                if self.entries[idx].dirty.any() {
+                    self.entries[idx].dirty_retry_at = None;
+                    self.entries[idx].dirty_failures = 0;
+                    self.pending_moves = true;
+                }
+            }
+            State::Loading(_) if !spec.solid && self.entries[idx].solid_state == SolidState::Pending => {
+                self.entries[idx].solid_state = SolidState::NotRequested;
             }
             State::Wait(_) if dist(old_spec.pos, v3(spec.pos)) > FIND_WITHIN => {
+                self.entries[idx].state = State::Away;
+                if !spec.solid && self.entries[idx].solid_state == SolidState::Pending {
+                    self.entries[idx].solid_state = SolidState::NotRequested;
+                }
+            }
+            State::Wait(_) if !spec.solid && self.entries[idx].solid_state == SolidState::Pending => {
+                self.entries[idx].solid_state = SolidState::NotRequested;
                 self.entries[idx].state = State::Away;
             }
             // `Asked` keeps its original `pos` so `made()` still finds the object
@@ -598,8 +784,10 @@ impl Placer {
             origin: Origin::ClientScript { key: id.own() },
             spec,
             state: State::Away,
-            transform_dirty: false,
-            solid_ready: false,
+            dirty: DirtyProps::default(),
+            dirty_retry_at: None,
+            dirty_failures: 0,
+            solid_state: SolidState::NotRequested,
         });
         self.script_idx.push(idx);
         if !self.grid_dirty {
@@ -693,8 +881,10 @@ impl Placer {
             origin: Origin::ServerProp { id },
             spec,
             state: State::Away,
-            transform_dirty: false,
-            solid_ready: false,
+            dirty: DirtyProps::default(),
+            dirty_retry_at: None,
+            dirty_failures: 0,
+            solid_state: SolidState::NotRequested,
         });
         self.server_idx.push(idx);
         if !self.grid_dirty {
@@ -799,6 +989,7 @@ impl Placer {
         owner: &str,
         id: IdRef<'_>,
         spec: HideSpec,
+        now: Instant,
     ) -> Result<(), &'static str> {
         let mut owned = 0usize;
         let mut active_all = 0usize;
@@ -816,13 +1007,13 @@ impl Placer {
             }
         }
         if let Some(i) = existing {
-            self.unhide_queue.retain(|q| *q != spec);
+            self.pending_unhides.retain(|q| q.spec != spec);
             if self.hides[i].spec == spec {
                 return Ok(());
             }
             if self.hides[i].made.is_some() {
                 let old = self.hides[i].spec;
-                self.unhide_queue.push(old);
+                queue_unhide(&mut self.pending_unhides, old, now);
             }
             self.hides[i].spec = spec;
             self.hides[i].made = None;
@@ -834,7 +1025,7 @@ impl Placer {
         if active_all >= HIDES_MAX {
             return Err("prop.hide: at most 1024 hides in all");
         }
-        self.unhide_queue.retain(|q| *q != spec);
+        self.pending_unhides.retain(|q| q.spec != spec);
         self.hides.push(Hide {
             owner: owner.to_owned(),
             generation: 0,
@@ -845,7 +1036,7 @@ impl Placer {
         Ok(())
     }
 
-    fn clear_script_hide(&mut self, owner: &str, id: IdRef<'_>) -> bool {
+    fn clear_script_hide(&mut self, owner: &str, id: IdRef<'_>, now: Instant) -> bool {
         let Some(i) = self
             .hides
             .iter()
@@ -855,12 +1046,12 @@ impl Placer {
         };
         let removed = self.hides.swap_remove(i);
         if removed.made.is_some() {
-            self.unhide_queue.push(removed.spec);
+            queue_unhide(&mut self.pending_unhides, removed.spec, now);
         }
         true
     }
 
-    fn clear_all_script_hides(&mut self, owner: &str) -> bool {
+    fn clear_all_script_hides(&mut self, owner: &str, now: Instant) -> bool {
         let mut removed = false;
         let mut unhide_old = Vec::new();
         self.hides.retain(|h| {
@@ -874,13 +1065,15 @@ impl Placer {
                 true
             }
         });
-        self.unhide_queue.extend(unhide_old);
+        for spec in unhide_old {
+            queue_unhide(&mut self.pending_unhides, spec, now);
+        }
         removed
     }
 
     fn release_script(&mut self, owner: &str, now: Instant) {
         self.clear_all_script_props(owner, now);
-        self.clear_all_script_hides(owner);
+        self.clear_all_script_hides(owner, now);
     }
 }
 
@@ -917,14 +1110,15 @@ pub(crate) fn set_script_hide(
     id: IdRef<'_>,
     spec: HideSpec,
 ) -> Result<(), &'static str> {
-    with(|p| p.set_script_hide(owner, id, spec))
+    with(|p| p.set_script_hide(owner, id, spec, Instant::now()))
 }
 
 /// Clears one script-placed model hide of `owner`, or all of them when `id` is `None` (`prop.unhide`).
 pub(crate) fn clear_script_hide(owner: &str, id: Option<IdRef<'_>>) -> bool {
+    let now = Instant::now();
     with(|p| match id {
-        Some(id) => p.clear_script_hide(owner, id),
-        None => p.clear_all_script_hides(owner),
+        Some(id) => p.clear_script_hide(owner, id, now),
+        None => p.clear_all_script_hides(owner, now),
     })
 }
 
@@ -935,7 +1129,7 @@ pub fn release_script(owner: &str) {
 
 /// Whether any map-file, client-script, or server-placed prop or hide is held.
 pub fn has_any() -> bool {
-    with(|p| !p.entries.is_empty() || !p.hides.is_empty())
+    with(|p| !p.entries.is_empty() || !p.hides.is_empty() || p.server_snap.is_some())
 }
 
 fn parse_server_item(v: &serde_json::Value) -> Option<(u64, &str, Spec)> {
@@ -1091,10 +1285,11 @@ pub(crate) fn apply_server_event(m: &Mod, args: &[serde_json::Value]) {
 }
 
 /// Immediately removes every server-placed prop (disconnect / server switch),
-/// leaving `.map.json` and client `prop.set` entries untouched.
+/// leaving `.map.json` and client `prop.set` entries untouched. Unconfirmed deletes
+/// and failed unloads are retained for bounded retry on subsequent ticks.
 pub fn clear_server_props(m: &Mod) {
     let now = Instant::now();
-    let (shown, models): (Vec<Guid>, Vec<u64>) = with(|p| {
+    let (shown, models): (Vec<(Guid, u64)>, Vec<u64>) = with(|p| {
         p.server_snap = None;
         let mut guids = Vec::new();
         let mut models = Vec::new();
@@ -1106,7 +1301,7 @@ pub fn clear_server_props(m: &Mod) {
             }
             any = true;
             match e.state {
-                State::Shown { guid, .. } => guids.push(guid),
+                State::Shown { guid, .. } => guids.push((guid, e.spec.model)),
                 State::Asked { pos, .. } => {
                     late.push((Spec { pos, ..e.spec }, now));
                     models.push(e.spec.model);
@@ -1122,20 +1317,41 @@ pub fn clear_server_props(m: &Mod) {
             p.script_dirty = true;
             p.server_dirty = true;
             p.late.extend(late);
-            for &g in &guids {
-                record_deleting(&mut p.deleting, g, now);
-            }
         }
         models.sort_unstable();
         models.dedup();
         models.retain(|&model| !model_in_use(p, model, None));
         (guids, models)
     });
-    for g in shown {
-        world::delete_object(m, g);
+    let mut keep_deletes = Vec::new();
+    for (g, model) in shown {
+        let mut pd = PendingDelete::new(g, model, now);
+        match step_delete(m, &mut pd, now) {
+            DeleteStep::Keep => keep_deletes.push(pd),
+            DeleteStep::ConfirmedGone => {}
+            DeleteStep::Exhausted => m.log(&format!(
+                "map objects: could not confirm deletion of {:016x} after {} attempt(s)",
+                pd.model, pd.attempts
+            )),
+        }
     }
+    let mut keep_unloads = Vec::new();
     for model in models {
-        unload(m, model);
+        if !unload(m, model) {
+            keep_unloads.push(PendingUnload::failed_once(model, now));
+        }
+    }
+    if !keep_deletes.is_empty() || !keep_unloads.is_empty() {
+        with(|p| {
+            for pd in keep_deletes {
+                push_pending_delete(&mut p.pending_deletes, pd);
+            }
+            for ul in keep_unloads {
+                if !model_in_use(p, ul.model, None) {
+                    push_pending_unload(&mut p.pending_unloads, ul);
+                }
+            }
+        });
     }
 }
 
@@ -1297,8 +1513,10 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
             origin: Origin::MapFile { generation },
             spec,
             state: State::Away,
-            transform_dirty: false,
-            solid_ready: false,
+            dirty: DirtyProps::default(),
+            dirty_retry_at: None,
+            dirty_failures: 0,
+            solid_state: SolidState::NotRequested,
         }));
         p.grid_dirty = true;
     });
@@ -1340,27 +1558,29 @@ pub fn release(owner: &str) {
 
 /// The player leaves the server: every object goes and every hide is taken
 /// back, now. Requests still open are given up: their models released, and an
-/// object that turns up for one later is deleted (the late and deleting lists outlive this).
+/// object that turns up for one later is deleted (late spawns and unconfirmed
+/// cleanups outlive this so subsequent ticks confirm or retry them).
 pub fn clear(m: &Mod) {
     let now = Instant::now();
-    let (shown, hidden, models): (Vec<Guid>, Vec<HideSpec>, Vec<u64>) = with(|p| {
-        let mut g: Vec<Guid> = p.entries.iter().filter_map(|e| e.state.guid()).collect();
-        g.extend(p.delete_guids.drain(..));
-        let mut h: Vec<HideSpec> = p
-            .hides
-            .iter()
-            .filter(|h| h.made.is_some())
-            .map(|h| h.spec)
-            .collect();
-        h.extend(p.unhide_queue.drain(..));
-        let open = p
-            .entries
-            .iter()
-            .filter(|e| matches!(e.state, State::Asked { .. } | State::Loading(_)));
-        let mut models: Vec<u64> = open.map(|e| e.spec.model).collect();
-        models.extend(p.unload_models.drain(..));
-        models.sort_unstable();
-        models.dedup();
+    let (mut deletes, unhides, unloads): (Vec<PendingDelete>, Vec<PendingUnhide>, Vec<PendingUnload>) = with(|p| {
+        let mut deletes = std::mem::take(&mut p.pending_deletes);
+        for e in &p.entries {
+            if let State::Shown { guid, .. } = e.state {
+                push_pending_delete(&mut deletes, PendingDelete::new(guid, e.spec.model, now));
+            }
+        }
+        let mut unhides = std::mem::take(&mut p.pending_unhides);
+        for h in &p.hides {
+            if h.made.is_some() {
+                push_pending_unhide(&mut unhides, PendingUnhide::new(h.spec, now));
+            }
+        }
+        let mut unloads = std::mem::take(&mut p.pending_unloads);
+        for e in &p.entries {
+            if matches!(e.state, State::Asked { .. } | State::Loading(_)) {
+                push_pending_unload(&mut unloads, PendingUnload::new(e.spec.model, now));
+            }
+        }
         let mut late = std::mem::take(&mut p.late);
         late.extend(p.entries.iter().filter_map(|e| {
             if let State::Asked { pos, .. } = e.state {
@@ -1369,46 +1589,170 @@ pub fn clear(m: &Mod) {
                 None
             }
         }));
-        let mut deleting = std::mem::take(&mut p.deleting);
-        for &guid in &g {
-            record_deleting(&mut deleting, guid, now);
-        }
-        *p = Placer { late, deleting, ..Placer::default() };
-        (g, h, models)
+        *p = Placer { late, ..Placer::default() };
+        (deletes, unhides, unloads)
     });
-    for g in shown {
-        world::delete_object(m, g);
-    }
-    for h in hidden {
-        unhide(m, &h);
-    }
-    for model in models {
-        unload(m, model);
-    }
-}
-
-fn record_deleting(deleting: &mut Vec<(Guid, Instant)>, g: Guid, now: Instant) {
-    if !deleting.iter().any(|(d, _)| *d == g) {
-        if deleting.len() >= SHOWN_MAX * 2 {
-            deleting.remove(0);
+    let mut keep_deletes = Vec::new();
+    for pd in &mut deletes {
+        match step_delete(m, pd, now) {
+            DeleteStep::Keep => keep_deletes.push(*pd),
+            DeleteStep::ConfirmedGone => {}
+            DeleteStep::Exhausted => m.log(&format!(
+                "map objects: could not confirm deletion of {:016x} after {} attempt(s)",
+                pd.model, pd.attempts
+            )),
         }
-        deleting.push((g, now));
+    }
+    let mut keep_unhides = Vec::new();
+    for mut uh in unhides {
+        if !unhide(m, &uh.spec) {
+            uh.attempts = uh.attempts.saturating_add(1);
+            uh.next_try = now + CLEANUP_RETRY_AFTER;
+            if uh.attempts < CLEANUP_MAX_ATTEMPTS && now.duration_since(uh.queued_at) < CLEANUP_MAX_AGE {
+                keep_unhides.push(uh);
+            }
+        }
+    }
+    let mut keep_unloads = Vec::new();
+    for mut ul in unloads {
+        if !unload(m, ul.model) {
+            ul.attempts = ul.attempts.saturating_add(1);
+            ul.next_try = now + CLEANUP_RETRY_AFTER;
+            if ul.attempts < CLEANUP_MAX_ATTEMPTS && now.duration_since(ul.queued_at) < CLEANUP_MAX_AGE {
+                keep_unloads.push(ul);
+            }
+        }
+    }
+    if !keep_deletes.is_empty() || !keep_unhides.is_empty() || !keep_unloads.is_empty() {
+        with(|p| {
+            for pd in keep_deletes {
+                push_pending_delete(&mut p.pending_deletes, pd);
+            }
+            for uh in keep_unhides {
+                push_pending_unhide(&mut p.pending_unhides, uh);
+            }
+            for ul in keep_unloads {
+                if !model_in_use(p, ul.model, None) {
+                    push_pending_unload(&mut p.pending_unloads, ul);
+                }
+            }
+        });
     }
 }
 
-fn delete_now(m: &Mod, deleting: &mut Vec<(Guid, Instant)>, g: Guid, now: Instant) {
-    world::delete_object(m, g);
-    record_deleting(deleting, g, now);
+/// Checks whether `g` still identifies our script-owned object of `model`.
+/// `Some(false)` means the guid was recycled for another model/entity type/owner.
+/// `None` means a native probe transiently failed and identity is uncertain.
+fn same_owned_object(m: &Mod, g: Guid, model: u64) -> Option<bool> {
+    if world::model_of(m, g)? != model {
+        return Some(false);
+    }
+    let a = Args::new().guid(g);
+    if m.call(n::GET_ENTITY_TYPE, &a)?.int() != 3 {
+        return Some(false);
+    }
+    if !m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false))?.bool() {
+        return Some(false);
+    }
+    Some(true)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteStep {
+    /// Engine confirmed entity is gone (or guid now belongs to a different entity).
+    ConfirmedGone,
+    /// Cleanup still pending confirmation or bounded retry.
+    Keep,
+    /// Exhausted bounded retry attempts or max age.
+    Exhausted,
+}
+
+fn step_delete(m: &Mod, pd: &mut PendingDelete, now: Instant) -> DeleteStep {
+    match world::existence(m, pd.guid) {
+        Some(false) => return DeleteStep::ConfirmedGone,
+        None => {
+            if now.duration_since(pd.queued_at) >= DELETE_MAX_AGE {
+                return DeleteStep::Exhausted;
+            }
+            pd.next_try = now + CLEANUP_RETRY_AFTER;
+            return DeleteStep::Keep;
+        }
+        Some(true) => {}
+    }
+    match same_owned_object(m, pd.guid, pd.model) {
+        Some(false) => return DeleteStep::ConfirmedGone,
+        None => {
+            if now.duration_since(pd.queued_at) >= DELETE_MAX_AGE {
+                return DeleteStep::Exhausted;
+            }
+            pd.next_try = now + CLEANUP_RETRY_AFTER;
+            return DeleteStep::Keep;
+        }
+        Some(true) => {}
+    }
+    if now < pd.next_try {
+        return DeleteStep::Keep;
+    }
+    if pd.attempts >= DELETE_MAX_ATTEMPTS || now.duration_since(pd.queued_at) >= DELETE_MAX_AGE {
+        return DeleteStep::Exhausted;
+    }
+    match world::try_delete_object(m, pd.guid, now) {
+        world::DeleteObjectOutcome::Asked => {
+            pd.last_ask = Some(now);
+            pd.attempts = pd.attempts.saturating_add(1);
+            pd.next_try = now + world::DeleteLedger::AGAIN_AFTER;
+            if world::existence(m, pd.guid) == Some(false) {
+                DeleteStep::ConfirmedGone
+            } else {
+                DeleteStep::Keep
+            }
+        }
+        world::DeleteObjectOutcome::Throttled => {
+            if pd.last_ask.is_none() {
+                pd.last_ask = Some(now);
+            }
+            pd.next_try = now + CLEANUP_RETRY_AFTER;
+            if now.duration_since(pd.queued_at) >= DELETE_MAX_AGE {
+                DeleteStep::Exhausted
+            } else {
+                DeleteStep::Keep
+            }
+        }
+        world::DeleteObjectOutcome::Failed => {
+            pd.attempts = pd.attempts.saturating_add(1);
+            pd.next_try = now + CLEANUP_RETRY_AFTER;
+            if pd.attempts >= DELETE_MAX_ATTEMPTS || now.duration_since(pd.queued_at) >= DELETE_MAX_AGE {
+                DeleteStep::Exhausted
+            } else {
+                DeleteStep::Keep
+            }
+        }
+    }
+}
+
+fn start_delete(m: &Mod, pending: &mut Vec<PendingDelete>, g: Guid, model: u64, now: Instant) {
+    if let Some(existing) = pending.iter_mut().find(|d| d.guid == g) {
+        if matches!(step_delete(m, existing, now), DeleteStep::ConfirmedGone | DeleteStep::Exhausted) {
+            pending.retain(|d| d.guid != g);
+        }
+        return;
+    }
+    let mut pd = PendingDelete::new(g, model, now);
+    if matches!(step_delete(m, &mut pd, now), DeleteStep::Keep) {
+        push_pending_delete(pending, pd);
+    }
 }
 
 /// The game's call takes the hide's sphere as (place, radius) and a last flag
 /// that is read as "apply now" when 0 (title+0x3C06B50, 0x3C35A10).
-fn hide(m: &Mod, h: &HideSpec) {
-    m.call(n::CREATE_MODEL_HIDE_EXCLUDING_SCRIPT_OBJECTS, &Args::new().vector(v3(h.pos)).float(h.radius).u64(h.model).int(0));
+fn hide(m: &Mod, h: &HideSpec) -> bool {
+    m.call(n::CREATE_MODEL_HIDE_EXCLUDING_SCRIPT_OBJECTS, &Args::new().vector(v3(h.pos)).float(h.radius).u64(h.model).int(0))
+        .is_some()
 }
 
-fn unhide(m: &Mod, h: &HideSpec) {
-    m.call(n::REMOVE_MODEL_HIDE, &Args::new().vector(v3(h.pos)).float(h.radius).u64(h.model).int(0));
+fn unhide(m: &Mod, h: &HideSpec) -> bool {
+    m.call(n::REMOVE_MODEL_HIDE, &Args::new().vector(v3(h.pos)).float(h.radius).u64(h.model).int(0))
+        .is_some()
 }
 
 /// Which entries to ask for now: the nearest of those wanted, as many as
@@ -1433,18 +1777,84 @@ fn v3(a: [f32; 3]) -> Vector3 {
 }
 
 /// Slots as title+0x4C129C0 reads them (as `held` makes its objects); the
-/// last is the id box's type.
-fn ask(m: &Mod, s: &Spec) {
-    // A grown shape's boxes first: an object keeps the box it was made with.
-    let grown = crate::own_models::fit_model(m, s.model);
-    // A stock model placed solid: collision from its own boxes (placed objects have none). A grown
-    // one has its shape's already.
-    if s.solid && !grown {
-        crate::own_models::solid_stock(m, s.model);
-    }
+/// last is the id box's type. Returns whether `CREATE_OBJECT` ran (`Some`).
+fn create_object(m: &Mod, s: &Spec) -> bool {
     let args = Args::new().u64(s.model).vector(v3(s.pos)).bool(false).bool(false).bool(false).bool(false).bool(false)
         .int(0).u64(0).u64(world::ID_BOX);
-    m.call(n::CREATE_OBJECT, &args);
+    m.call(n::CREATE_OBJECT, &args).is_some()
+}
+
+/// Ensures grown-model boxes and (when `s.solid`) solid collision boxes are prepared
+/// before `CREATE_OBJECT`. Returns the confirmed [`crate::own_models::SolidStatus`] when `s.solid`.
+fn prepare_solid_default(m: &Mod, s: &Spec) -> crate::own_models::SolidStatus {
+    // A grown shape's boxes first: an object keeps the box it was made with.
+    let (grown, grown_solid) = crate::own_models::fit_model(m, s.model);
+    if !s.solid {
+        return crate::own_models::SolidStatus::Ready;
+    }
+    if grown {
+        return grown_solid;
+    }
+    // A stock model placed solid: collision from its own boxes (placed objects have none).
+    crate::own_models::solid_stock(m, s.model)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AskOutcome {
+    /// `CREATE_OBJECT` ran and the entry transitioned to `State::Asked`.
+    Asked,
+    /// Collision installation or `CREATE_OBJECT` is transiently pending: stay in `State::Loading`.
+    Pending,
+    /// Timed out waiting for collision or `CREATE_OBJECT`: moved to `State::Wait`.
+    TimedOut,
+}
+
+fn try_ask_entry(
+    m: &Mod,
+    entry: &mut Entry,
+    now: Instant,
+    load_since: Instant,
+    prepare_solid: &mut impl FnMut(&Mod, &Spec) -> crate::own_models::SolidStatus,
+) -> AskOutcome {
+    let spec = entry.spec;
+    let solid_state = if spec.solid {
+        match prepare_solid(m, &spec) {
+            crate::own_models::SolidStatus::Ready => SolidState::Ready,
+            crate::own_models::SolidStatus::Pending => {
+                entry.solid_state = SolidState::Pending;
+                if now.duration_since(load_since) > LOAD_FOR {
+                    m.log(&format!(
+                        "map objects: [{}] {:016x} solid collision not ready in {} s",
+                        entry.owner,
+                        spec.model,
+                        LOAD_FOR.as_secs()
+                    ));
+                    entry.state = State::Wait(now + RETRY_AFTER);
+                    return AskOutcome::TimedOut;
+                }
+                return AskOutcome::Pending;
+            }
+            crate::own_models::SolidStatus::Refused => SolidState::Refused,
+        }
+    } else {
+        let _ = prepare_solid(m, &spec);
+        SolidState::NotRequested
+    };
+    if !create_object(m, &spec) {
+        if spec.solid && solid_state == SolidState::Ready {
+            entry.solid_state = SolidState::Pending;
+        } else {
+            entry.solid_state = solid_state;
+        }
+        if now.duration_since(load_since) > LOAD_FOR {
+            entry.state = State::Wait(now + RETRY_AFTER);
+            return AskOutcome::TimedOut;
+        }
+        return AskOutcome::Pending;
+    }
+    entry.solid_state = solid_state;
+    entry.state = State::Asked { at: now, pos: spec.pos };
+    AskOutcome::Asked
 }
 
 fn closest(m: &Mod, s: &Spec) -> Option<Guid> {
@@ -1544,45 +1954,68 @@ fn crowded_in(entries: &[Entry], look: &[usize], late: &[(Spec, Instant)], me: u
     }) || late.iter().any(|(o, _)| near(o.model, o.pos))
 }
 
-fn unload(m: &Mod, model: u64) {
-    m.call(n::SET_MODEL_AS_NO_LONGER_NEEDED, &Args::new().u64(model));
+fn unload(m: &Mod, model: u64) -> bool {
+    m.call(n::SET_MODEL_AS_NO_LONGER_NEEDED, &Args::new().u64(model)).is_some()
 }
 
-/// Moves and rotates an existing object with exact native slot counts
-/// (`SET_ENTITY_COORDS_NO_OFFSET`: 8 slots `v v i i i f`; `SET_ENTITY_ROTATION`: 6 slots).
-fn apply_coords_rot(m: &Mod, g: Guid, s: &Spec) {
+fn apply_mission(m: &Mod, g: Guid) -> bool {
+    m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(g).bool(true).bool(true)).is_some()
+}
+
+/// Moves an existing object with exact native slot counts (`SET_ENTITY_COORDS_NO_OFFSET`: 8 slots `v v i i i f`).
+fn apply_coords(m: &Mod, g: Guid, pos: [f32; 3]) -> bool {
     m.call(
         n::SET_ENTITY_COORDS_NO_OFFSET,
         &Args::new()
             .guid(g)
-            .vector(v3(s.pos))
+            .vector(v3(pos))
             .bool(false)
             .bool(false)
             .int(0)
             .float(0.0),
-    );
-    world::set_rotation(m, g, v3(s.rotation));
+    )
+    .is_some()
 }
 
-fn apply_frozen(m: &Mod, g: Guid, frozen: bool) {
-    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(g).bool(frozen));
+fn apply_rotation(m: &Mod, g: Guid, rot: [f32; 3]) -> bool {
+    world::try_set_rotation(m, g, v3(rot))
+}
+
+fn apply_frozen(m: &Mod, g: Guid, frozen: bool) -> bool {
+    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(g).bool(frozen)).is_some()
 }
 
 /// `SET_ENTITY_COLLISION(Entity, bool, bool, bool)` (5 slots `v i i i`).
-fn apply_solid(m: &Mod, g: Guid, solid: bool) {
+fn apply_solid(m: &Mod, g: Guid, solid: bool) -> bool {
     m.call(
         n::SET_ENTITY_COLLISION,
         &Args::new().guid(g).bool(solid).bool(false).bool(false),
-    );
+    )
+    .is_some()
 }
 
 /// Puts a new object exactly where and how its entry says, and keeps the
-/// game from tidying it away.
-fn settle(m: &Mod, g: Guid, s: &Spec) {
-    m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(g).bool(true).bool(true));
-    apply_coords_rot(m, g, s);
-    apply_frozen(m, g, s.frozen);
-    apply_solid(m, g, s.solid);
+/// game from tidying it away. Returns `(confirmed_frozen, confirmed_solid, failed_components)`.
+fn settle(m: &Mod, g: Guid, s: &Spec) -> (Option<bool>, Option<bool>, DirtyProps) {
+    let mission_ok = apply_mission(m, g);
+    let coords_ok = apply_coords(m, g, s.pos);
+    let rot_ok = apply_rotation(m, g, s.rotation);
+    let frozen_ok = apply_frozen(m, g, s.frozen);
+    let solid_ok = apply_solid(m, g, s.solid);
+    let dirty = DirtyProps {
+        mission: !mission_ok,
+        coords: !coords_ok,
+        rotation: !rot_ok,
+        frozen: !frozen_ok,
+        solid: !solid_ok,
+    };
+    (frozen_ok.then_some(s.frozen), solid_ok.then_some(s.solid), dirty)
+}
+
+fn move_retry_delay(failures: u8) -> Duration {
+    let shift = u32::from(failures.saturating_sub(1).min(4));
+    let factor = 1u32 << shift;
+    MOVE_RETRY_BASE.saturating_mul(factor).min(MOVE_RETRY_MAX)
 }
 
 /// The models map files and `prop.set` place, each once.
@@ -1595,37 +2028,92 @@ pub(crate) fn models() -> Vec<u64> {
     })
 }
 
-/// Drains script-queued removals and applies bounded in-place moves every frame
-/// so dynamic gates and live editors feel immediate without stalling frames.
+/// Drains script-queued removals (retaining any unconfirmed cleanup for bounded retry)
+/// and applies bounded in-place moves every frame so dynamic gates and live editors feel
+/// immediate without stalling frames or silently losing refused native updates.
 fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
-    if !p.delete_guids.is_empty() {
-        let n = p.delete_guids.len().min(ASK_A_LOOK * 8);
-        let batch: Vec<Guid> = p.delete_guids.drain(..n).collect();
-        for g in batch {
-            delete_now(m, &mut p.deleting, g, now);
-        }
+    if !p.pending_deletes.is_empty() {
+        let mut budget = ASK_A_LOOK * 8;
+        p.pending_deletes.retain_mut(|pd| {
+            if budget == 0 || pd.last_ask.is_some() || now < pd.next_try {
+                return true;
+            }
+            budget -= 1;
+            match step_delete(m, pd, now) {
+                DeleteStep::ConfirmedGone => false,
+                DeleteStep::Keep => true,
+                DeleteStep::Exhausted => {
+                    m.log(&format!(
+                        "map objects: could not confirm deletion of {:016x} after {} attempt(s)",
+                        pd.model, pd.attempts
+                    ));
+                    false
+                }
+            }
+        });
     }
-    if !p.unload_models.is_empty() {
-        let n = p.unload_models.len().min(UNLOAD_A_FRAME);
-        let batch: Vec<u64> = p.unload_models.drain(..n).collect();
-        for model in batch {
-            if !model_in_use(p, model, None) {
-                unload(m, model);
+    if !p.pending_unloads.is_empty() {
+        let mut budget = UNLOAD_A_FRAME;
+        let mut drop_indices = Vec::new();
+        for i in 0..p.pending_unloads.len() {
+            if budget == 0 {
+                break;
+            }
+            let model = p.pending_unloads[i].model;
+            if model_in_use(p, model, None) {
+                drop_indices.push(i);
+                continue;
+            }
+            if now < p.pending_unloads[i].next_try {
+                continue;
+            }
+            budget -= 1;
+            if unload(m, model) {
+                drop_indices.push(i);
+            } else {
+                let u = &mut p.pending_unloads[i];
+                u.attempts = u.attempts.saturating_add(1);
+                u.next_try = now + CLEANUP_RETRY_AFTER;
+                if u.attempts >= CLEANUP_MAX_ATTEMPTS || now.duration_since(u.queued_at) >= CLEANUP_MAX_AGE {
+                    m.log(&format!(
+                        "map objects: could not release model {:016x} after {} attempt(s)",
+                        u.model, u.attempts
+                    ));
+                    drop_indices.push(i);
+                }
             }
         }
-    }
-    if !p.unhide_queue.is_empty() {
-        let n = p.unhide_queue.len().min(HIDE_A_LOOK);
-        for h in p.unhide_queue.drain(..n) {
-            unhide(m, &h);
+        for i in drop_indices.into_iter().rev() {
+            p.pending_unloads.swap_remove(i);
         }
+    }
+    if !p.pending_unhides.is_empty() {
+        let mut budget = HIDE_A_LOOK;
+        p.pending_unhides.retain_mut(|uh| {
+            if budget == 0 || now < uh.next_try {
+                return true;
+            }
+            budget -= 1;
+            if unhide(m, &uh.spec) {
+                false
+            } else {
+                uh.attempts = uh.attempts.saturating_add(1);
+                uh.next_try = now + CLEANUP_RETRY_AFTER;
+                if uh.attempts >= CLEANUP_MAX_ATTEMPTS || now.duration_since(uh.queued_at) >= CLEANUP_MAX_AGE {
+                    m.log(&format!(
+                        "map objects: could not restore stock model hide {:016x} after {} attempt(s)",
+                        uh.spec.model, uh.attempts
+                    ));
+                    false
+                } else {
+                    true
+                }
+            }
+        });
     }
     if !p.pending_moves {
         return;
     }
-    let Some(me) = game::player_ped(m).and_then(|ped| game::coords(m, ped)) else {
-        return;
-    };
     if p.live_dirty {
         rebuild_live(p);
     }
@@ -1635,6 +2123,28 @@ fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
         p.move_from = 0;
         return;
     }
+    let mut any_retryable = false;
+    let mut any_due = false;
+    for &i in &p.live {
+        let e = &p.entries[i];
+        if e.dirty.any() && e.dirty_failures < MOVE_MAX_ATTEMPTS {
+            any_retryable = true;
+            if e.dirty_retry_at.is_none_or(|at| now >= at) {
+                any_due = true;
+                break;
+            }
+        }
+    }
+    if !any_retryable {
+        p.pending_moves = false;
+        return;
+    }
+    if !any_due {
+        return;
+    }
+    let Some(me) = game::player_ped(m).and_then(|ped| game::coords(m, ped)) else {
+        return;
+    };
     let start = p.move_from % live_len;
     let mut moved = 0usize;
     let mut any_left = false;
@@ -1643,40 +2153,128 @@ fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
         let pos = (start + k) % live_len;
         let i = p.live[pos];
         let e = &mut p.entries[i];
-        if !e.transform_dirty {
+        if !e.dirty.any() || e.dirty_failures >= MOVE_MAX_ATTEMPTS {
             advanced = k + 1;
             continue;
         }
-        let State::Shown { guid, frozen, solid } = e.state else {
-            e.transform_dirty = false;
+        let State::Shown { guid, mut frozen, mut solid } = e.state else {
+            e.dirty.clear();
+            e.dirty_retry_at = None;
+            e.dirty_failures = 0;
             advanced = k + 1;
             continue;
         };
+        if e.dirty_retry_at.is_some_and(|at| now < at) {
+            any_left = true;
+            advanced = k + 1;
+            continue;
+        }
         if moved >= MOVE_A_FRAME {
             any_left = true;
             break;
         }
-        e.transform_dirty = false;
         moved += 1;
         advanced = k + 1;
         if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
-            delete_now(m, &mut p.deleting, guid, now);
+            start_delete(m, &mut p.pending_deletes, guid, e.spec.model, now);
             e.state = State::Away;
-        } else if world::existence(m, guid) == Some(false) {
-            e.state = State::Away;
+            e.solid_state = SolidState::NotRequested;
+            e.dirty.clear();
+            e.dirty_retry_at = None;
+            e.dirty_failures = 0;
+            continue;
+        }
+        match world::existence(m, guid) {
+            Some(false) => {
+                e.state = State::Away;
+                e.solid_state = SolidState::NotRequested;
+                e.dirty.clear();
+                e.dirty_retry_at = None;
+                e.dirty_failures = 0;
+                continue;
+            }
+            None => {
+                e.dirty_failures = e.dirty_failures.saturating_add(1);
+                if e.dirty_failures >= MOVE_MAX_ATTEMPTS {
+                    m.log(&format!(
+                        "map objects: [{}] could not apply pending update for {:016x} after {} attempt(s)",
+                        e.owner, e.spec.model, e.dirty_failures
+                    ));
+                    e.dirty_retry_at = None;
+                } else {
+                    e.dirty_retry_at = Some(now + move_retry_delay(e.dirty_failures));
+                    any_left = true;
+                }
+                continue;
+            }
+            Some(true) => {}
+        }
+        match same_owned_object(m, guid, e.spec.model) {
+            Some(false) => {
+                e.state = State::Away;
+                e.solid_state = SolidState::NotRequested;
+                e.dirty.clear();
+                e.dirty_retry_at = None;
+                e.dirty_failures = 0;
+                continue;
+            }
+            None => {
+                e.dirty_failures = e.dirty_failures.saturating_add(1);
+                if e.dirty_failures >= MOVE_MAX_ATTEMPTS {
+                    m.log(&format!(
+                        "map objects: [{}] could not apply pending update for {:016x} after {} attempt(s)",
+                        e.owner, e.spec.model, e.dirty_failures
+                    ));
+                    e.dirty_retry_at = None;
+                } else {
+                    e.dirty_retry_at = Some(now + move_retry_delay(e.dirty_failures));
+                    any_left = true;
+                }
+                continue;
+            }
+            Some(true) => {}
+        }
+        if e.dirty.mission && apply_mission(m, guid) {
+            e.dirty.mission = false;
+        }
+        if e.dirty.coords && apply_coords(m, guid, e.spec.pos) {
+            e.dirty.coords = false;
+        }
+        if e.dirty.rotation && apply_rotation(m, guid, e.spec.rotation) {
+            e.dirty.rotation = false;
+        }
+        if e.dirty.frozen {
+            if frozen == Some(e.spec.frozen) {
+                e.dirty.frozen = false;
+            } else if apply_frozen(m, guid, e.spec.frozen) {
+                frozen = Some(e.spec.frozen);
+                e.dirty.frozen = false;
+            }
+        }
+        if e.dirty.solid {
+            if solid == Some(e.spec.solid) {
+                e.dirty.solid = false;
+            } else if apply_solid(m, guid, e.spec.solid) {
+                solid = Some(e.spec.solid);
+                e.dirty.solid = false;
+            }
+        }
+        e.state = State::Shown { guid, frozen, solid };
+        if e.dirty.any() {
+            e.dirty_failures = e.dirty_failures.saturating_add(1);
+            if e.dirty_failures >= MOVE_MAX_ATTEMPTS {
+                m.log(&format!(
+                    "map objects: [{}] could not apply pending update for {:016x} after {} attempt(s)",
+                    e.owner, e.spec.model, e.dirty_failures
+                ));
+                e.dirty_retry_at = None;
+            } else {
+                e.dirty_retry_at = Some(now + move_retry_delay(e.dirty_failures));
+                any_left = true;
+            }
         } else {
-            apply_coords_rot(m, guid, &e.spec);
-            if e.spec.frozen != frozen {
-                apply_frozen(m, guid, e.spec.frozen);
-            }
-            if e.spec.solid != solid {
-                apply_solid(m, guid, e.spec.solid);
-            }
-            e.state = State::Shown {
-                guid,
-                frozen: e.spec.frozen,
-                solid: e.spec.solid,
-            };
+            e.dirty_retry_at = None;
+            e.dirty_failures = 0;
         }
     }
     p.move_from = (start + advanced) % live_len;
@@ -1695,7 +2293,9 @@ pub fn tick(m: &Mod, now: Instant, defer_server_spawns: bool) {
                 && p.hides.is_empty()
                 && p.leaving.is_empty()
                 && p.late.is_empty()
-                && p.deleting.is_empty())
+                && p.pending_deletes.is_empty()
+                && p.pending_unhides.is_empty()
+                && p.pending_unloads.is_empty())
         {
             return;
         }
@@ -1705,22 +2305,55 @@ pub fn tick(m: &Mod, now: Instant, defer_server_spawns: bool) {
 }
 
 fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
-    // Prune completed or expired deletes before checking sites or late spawns.
-    if !p.deleting.is_empty() {
-        p.deleting.retain(|(_, since)| now.duration_since(*since) < DELETE_FOR);
-        let mut probed = 0usize;
-        p.deleting.retain(|&(g, _)| {
-            if probed >= CHECK_A_LOOK {
-                return true;
+    look_with(m, p, now, defer_server_spawns, prepare_solid_default);
+}
+
+fn look_with(
+    m: &Mod,
+    p: &mut Placer,
+    now: Instant,
+    defer_server_spawns: bool,
+    mut prepare_solid: impl FnMut(&Mod, &Spec) -> crate::own_models::SolidStatus,
+) {
+    // Confirm or retry pending deletes (bounded round-robin probes + identity checks)
+    // before checking sites or late spawns.
+    if !p.pending_deletes.is_empty() {
+        let len = p.pending_deletes.len();
+        let start = p.delete_from % len;
+        let probes = len.min(CHECK_A_LOOK);
+        let mut drop_indices = Vec::new();
+        for k in 0..probes {
+            let idx = (start + k) % len;
+            match step_delete(m, &mut p.pending_deletes[idx], now) {
+                DeleteStep::ConfirmedGone => drop_indices.push(idx),
+                DeleteStep::Keep => {}
+                DeleteStep::Exhausted => {
+                    let pd = p.pending_deletes[idx];
+                    m.log(&format!(
+                        "map objects: could not confirm deletion of {:016x} after {} attempt(s)",
+                        pd.model, pd.attempts
+                    ));
+                    drop_indices.push(idx);
+                }
             }
-            probed += 1;
-            world::existence(m, g) != Some(false)
-        });
+        }
+        if !drop_indices.is_empty() {
+            drop_indices.sort_unstable();
+            for idx in drop_indices.into_iter().rev() {
+                p.pending_deletes.swap_remove(idx);
+            }
+        }
+        p.delete_from = if p.pending_deletes.is_empty() {
+            0
+        } else {
+            (start + probes) % p.pending_deletes.len()
+        };
     }
     // Hides: the leaving ones taken back, then the rest kept near the player.
     let me = game::player_ped(m).and_then(|ped| game::coords(m, ped));
     let mut budget = HIDE_A_LOOK;
     let leaving = p.leaving.clone();
+    let mut failed_leaving_unhides = Vec::new();
     p.hides.retain(|h| {
         if !(h.key.is_none() && leaves(&leaving, &h.owner, h.generation)) {
             return true;
@@ -1730,10 +2363,15 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
                 return true;
             }
             budget -= 1;
-            unhide(m, &h.spec);
+            if !unhide(m, &h.spec) {
+                failed_leaving_unhides.push(h.spec);
+            }
         }
         false
     });
+    for spec in failed_leaving_unhides {
+        push_pending_unhide(&mut p.pending_unhides, PendingUnhide::failed_once(spec, now));
+    }
     let count = p.hides.len();
     let mut looked = 0;
     while looked < count && budget > 0 {
@@ -1743,20 +2381,29 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
         let near = me.is_some_and(|me| dist(h.spec.pos, me) <= h.spec.radius + HIDE_RANGE);
         match hide_step(h.made, near, now) {
             HideStep::Nothing => continue,
-            HideStep::Apply => hide(m, &h.spec),
+            HideStep::Apply => {
+                budget -= 1;
+                if hide(m, &h.spec) {
+                    h.made = Some(now);
+                }
+            }
             HideStep::Refresh => {
-                unhide(m, &h.spec);
-                hide(m, &h.spec);
+                budget -= 1;
+                if unhide(m, &h.spec) {
+                    if hide(m, &h.spec) {
+                        h.made = Some(now);
+                    } else {
+                        h.made = None;
+                    }
+                }
             }
             HideStep::Withdraw => {
-                unhide(m, &h.spec);
-                h.made = None;
                 budget -= 1;
-                continue;
+                if unhide(m, &h.spec) {
+                    h.made = None;
+                }
             }
         }
-        h.made = Some(now);
-        budget -= 1;
     }
     p.hide_from = if count == 0 { 0 } else { (p.hide_from + looked) % count };
     // Leaving entries: their objects go, a few a look.
@@ -1776,27 +2423,27 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
                         return true;
                     }
                     gone += 1;
-                    deleting.push(guid);
+                    deleting.push((guid, e.spec.model));
                 }
                 // An object may still turn up for it: it's deleted then.
                 State::Asked { pos, .. } => {
                     late.push((Spec { pos, ..e.spec }, now));
-                    queue_unload(&mut models, e.spec.model);
+                    models.push(e.spec.model);
                 }
-                State::Loading(_) => queue_unload(&mut models, e.spec.model),
+                State::Loading(_) => models.push(e.spec.model),
                 _ => {}
             }
             false
         });
-        for guid in deleting {
-            delete_now(m, &mut p.deleting, guid, now);
+        for (guid, model) in deleting {
+            start_delete(m, &mut p.pending_deletes, guid, model, now);
         }
         p.grid_dirty = true;
         p.live_dirty = true;
         p.script_dirty = true;
         p.server_dirty = true;
         for model in models {
-            queue_unload(&mut p.unload_models, model);
+            queue_unload(&mut p.pending_unloads, model, now);
         }
         p.late.extend(late);
         p.leaving = leaving
@@ -1820,8 +2467,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
                 .live
                 .iter()
                 .filter_map(|&i| p.entries[i].state.guid())
-                .chain(p.delete_guids.iter().copied())
-                .chain(p.deleting.iter().map(|(g, _)| *g))
+                .chain(p.pending_deletes.iter().map(|d| d.guid))
                 .collect();
             let start = p.late_from % len;
             let probes = len.min(LATE_A_LOOK);
@@ -1830,7 +2476,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
                 let idx = (start + k) % len;
                 let (spec, _) = p.late[idx];
                 if let Some(g) = made(m, &spec, &taken) {
-                    delete_now(m, &mut p.deleting, g, now);
+                    start_delete(m, &mut p.pending_deletes, g, spec.model, now);
                     taken.push(g);
                     remove.push(idx);
                 }
@@ -1861,14 +2507,20 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
         let e = &mut p.entries[i];
         let State::Shown { guid, .. } = e.state else { continue };
         if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
-            delete_now(m, &mut p.deleting, guid, now);
+            start_delete(m, &mut p.pending_deletes, guid, e.spec.model, now);
             e.state = State::Away;
-            e.transform_dirty = false;
+            e.solid_state = SolidState::NotRequested;
+            e.dirty.clear();
+            e.dirty_retry_at = None;
+            e.dirty_failures = 0;
         } else if checked < CHECK_A_LOOK {
             checked += 1;
             if world::existence(m, guid) == Some(false) {
                 e.state = State::Away;
-                e.transform_dirty = false;
+                e.solid_state = SolidState::NotRequested;
+                e.dirty.clear();
+                e.dirty_retry_at = None;
+                e.dirty_failures = 0;
             }
         }
     }
@@ -1886,32 +2538,42 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
                 let taken: Vec<Guid> = look
                     .iter()
                     .filter_map(|&j| p.entries[j].state.guid())
-                    .chain(p.delete_guids.iter().copied())
-                    .chain(p.deleting.iter().map(|(g, _)| *g))
+                    .chain(p.pending_deletes.iter().map(|d| d.guid))
                     .collect();
                 if let Some(g) = made(m, &asked_spec, &taken) {
                     if !in_reach(dist(spec.pos, me), spec.distance, true) {
-                        delete_now(m, &mut p.deleting, g, now);
+                        start_delete(m, &mut p.pending_deletes, g, spec.model, now);
                         p.entries[i].state = State::Away;
-                        p.entries[i].transform_dirty = false;
+                        p.entries[i].solid_state = SolidState::NotRequested;
+                        p.entries[i].dirty.clear();
+                        p.entries[i].dirty_retry_at = None;
+                        p.entries[i].dirty_failures = 0;
                     } else {
-                        settle(m, g, &spec);
+                        let (frozen, solid, dirty) = settle(m, g, &spec);
                         p.entries[i].state = State::Shown {
                             guid: g,
-                            frozen: spec.frozen,
-                            solid: spec.solid,
+                            frozen,
+                            solid,
                         };
-                        p.entries[i].transform_dirty = false;
+                        p.entries[i].dirty = dirty;
+                        if dirty.any() {
+                            p.entries[i].dirty_failures = 1;
+                            p.entries[i].dirty_retry_at = Some(now + move_retry_delay(1));
+                            p.pending_moves = true;
+                        } else {
+                            p.entries[i].dirty_retry_at = None;
+                            p.entries[i].dirty_failures = 0;
+                        }
                     }
-                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
-                        unload(m, spec.model);
+                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload(m, spec.model) {
+                        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
                     }
                 } else if now.duration_since(at) > MAKE_FOR {
                     m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking", p.entries[i].owner, spec.model, pos, MAKE_FOR.as_secs()));
                     p.late.push((asked_spec, now));
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
-                        unload(m, spec.model);
+                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload(m, spec.model) {
+                        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
                     }
                 } else {
                     busy += 1;
@@ -1921,8 +2583,9 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
                 if !in_reach(dist(spec.pos, me), spec.distance, false) {
                     // Gone out of reach while it loaded.
                     p.entries[i].state = State::Away;
-                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
-                        unload(m, spec.model);
+                    p.entries[i].solid_state = SolidState::NotRequested;
+                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload(m, spec.model) {
+                        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
                     }
                 } else if !faded_in || asks >= ASK_A_LOOK || crowded(p, &look, i) {
                     // Its turn comes at a later look.
@@ -1930,41 +2593,46 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
                 } else if world::load_model(m, spec.model) {
                     let shown: Vec<Guid> =
                         look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
-                    let doomed: Vec<Guid> = p
-                        .delete_guids
-                        .iter()
-                        .copied()
-                        .chain(p.deleting.iter().map(|(g, _)| *g))
-                        .collect();
+                    let doomed: Vec<Guid> = p.pending_deletes.iter().map(|d| d.guid).collect();
                     match site_status(m, &spec, &shown, &doomed) {
-                        Site::Empty => {
-                            ask(m, &spec);
-                            asks += 1;
-                            p.entries[i].solid_ready = spec.solid;
-                            p.entries[i].state = State::Asked { at: now, pos: spec.pos };
-                            busy += 1;
-                        }
+                        Site::Empty => match try_ask_entry(m, &mut p.entries[i], now, since, &mut prepare_solid) {
+                            AskOutcome::Asked => {
+                                asks += 1;
+                                busy += 1;
+                            }
+                            AskOutcome::Pending => {
+                                busy += 1;
+                            }
+                            AskOutcome::TimedOut => {
+                                if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload(m, spec.model) {
+                                    push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
+                                }
+                            }
+                        },
                         Site::Deleting if now.duration_since(since) <= LOAD_FOR => {
                             busy += 1;
                         }
                         Site::Deleting | Site::Occupied => {
                             p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                            if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
-                                unload(m, spec.model);
+                            if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload(m, spec.model) {
+                                push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
                             }
                         }
                     }
                 } else if now.duration_since(since) > LOAD_FOR {
                     m.log(&format!("map objects: [{}] {:016x} not loaded in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
-                        unload(m, spec.model);
+                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload(m, spec.model) {
+                        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
                     }
                 } else {
                     busy += 1;
                 }
             }
-            State::Wait(until) if now >= until => p.entries[i].state = State::Away,
+            State::Wait(until) if now >= until => {
+                p.entries[i].state = State::Away;
+                p.entries[i].solid_state = SolidState::NotRequested;
+            }
             _ => {}
         }
     }
@@ -1981,13 +2649,9 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
             .map(|(i, e)| (i, dist(e.spec.pos, me)))
             .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
             .collect();
-        let room = SHOWN_MAX.saturating_sub(shown_now + busy + p.delete_guids.len() + p.late.len());
-        let doomed: Vec<Guid> = p
-            .delete_guids
-            .iter()
-            .copied()
-            .chain(p.deleting.iter().map(|(g, _)| *g))
-            .collect();
+        let pending_unasked = p.pending_deletes.iter().filter(|d| d.last_ask.is_none()).count();
+        let room = SHOWN_MAX.saturating_sub(shown_now + busy + pending_unasked + p.late.len());
+        let doomed: Vec<Guid> = p.pending_deletes.iter().map(|d| d.guid).collect();
         for i in pick(wanted, room, ASK_A_LOOK.saturating_sub(asks)) {
             let spec = p.entries[i].spec;
             // Only this entry is refused; one the game didn't answer for is tried again later.
@@ -2024,9 +2688,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
             }
             p.entries[i].state = State::Loading(now);
             if world::load_model(m, spec.model) {
-                ask(m, &spec);
-                p.entries[i].solid_ready = spec.solid;
-                p.entries[i].state = State::Asked { at: now, pos: spec.pos };
+                let _ = try_ask_entry(m, &mut p.entries[i], now, now, &mut prepare_solid);
             }
         }
     }
@@ -2034,36 +2696,51 @@ fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_spawns: bool) {
     p.live = look.into_iter().filter(|&i| in_play(p.entries[i].state)).collect();
 }
 
+fn format_status(p: &Placer) -> String {
+    // entries, shown, loading, asked, waiting, refused, hides, solid_pending, solid_refused
+    let mut by: std::collections::BTreeMap<&str, [usize; 9]> = Default::default();
+    for h in &p.hides {
+        by.entry(h.owner.as_str()).or_default()[6] += usize::from(h.made.is_some());
+    }
+    for e in &p.entries {
+        let c = by.entry(e.owner.as_str()).or_default();
+        c[0] += 1;
+        match e.solid_state {
+            SolidState::Pending => c[7] += 1,
+            SolidState::Refused => c[8] += 1,
+            SolidState::NotRequested | SolidState::Ready => {}
+        }
+        c[match e.state {
+            State::Shown { .. } => 1,
+            State::Loading(_) => 2,
+            State::Asked { .. } => 3,
+            State::Wait(_) => 4,
+            State::Refused => 5,
+            State::Away => continue,
+        }] += 1;
+    }
+    if by.is_empty() {
+        return "map objects: none".to_owned();
+    }
+    by.iter()
+        .map(|(o, c)| {
+            let solid_note = if c[7] > 0 || c[8] > 0 {
+                format!(" ({} solid pending, {} solid refused)", c[7], c[8])
+            } else {
+                String::new()
+            };
+            format!(
+                "map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused{solid_note}; {} hides in the game",
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What `mod sixm maps` shows: entries and objects in the game, by resource.
 pub fn status() -> String {
-    with(|p| {
-        // entries, shown, loading, asked, waiting, refused
-        let mut by: std::collections::BTreeMap<&str, [usize; 7]> = Default::default();
-        for h in &p.hides {
-            by.entry(h.owner.as_str()).or_default()[6] += usize::from(h.made.is_some());
-        }
-        for e in &p.entries {
-            let c = by.entry(e.owner.as_str()).or_default();
-            c[0] += 1;
-            c[match e.state {
-                State::Shown { .. } => 1,
-                State::Loading(_) => 2,
-                State::Asked { .. } => 3,
-                State::Wait(_) => 4,
-                State::Refused => 5,
-                State::Away => continue,
-            }] += 1;
-        }
-        if by.is_empty() {
-            return "map objects: none".to_owned();
-        }
-        by.iter()
-            .map(|(o, c)| {
-                format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused; {} hides in the game", c[0], c[1], c[2], c[3], c[4], c[5], c[6])
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+    with(|p| format_status(p))
 }
 
 #[cfg(test)]
@@ -2128,7 +2805,7 @@ mod tests {
     #[test]
     fn a_restart_replaces_and_a_stop_removes_only_what_was_there() {
         let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
-        let entry = |owner: &str, generation| Entry { owner: owner.into(), origin: Origin::MapFile { generation }, spec, state: State::Away, transform_dirty: false, solid_ready: false };
+        let entry = |owner: &str, generation| Entry { owner: owner.into(), origin: Origin::MapFile { generation }, spec, state: State::Away, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested };
         let mut p = Placer { entries: vec![entry("a", 1), entry("a", 2), entry("b", 1)], ..Default::default() };
         // Stopped: what "a" has now goes.
         retire(&mut p, "a");
@@ -2145,7 +2822,7 @@ mod tests {
     fn neighbours_of_one_model_go_in_turn() {
         let now = Instant::now();
         let spec = |x: f32, model: u64| Spec { model, pos: [x, 0.0, 0.0], rotation: [0.0; 3], solid: true, frozen: true, distance: 100.0 };
-        let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), origin: Origin::MapFile { generation: 1 }, spec: spec(x, model), state, transform_dirty: false, solid_ready: false };
+        let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), origin: Origin::MapFile { generation: 1 }, spec: spec(x, model), state, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested };
         // Two loading side by side: the first goes, the second waits for it.
         let e = vec![entry(0.0, 7, State::Loading(now)), entry(1.0, 7, State::Loading(now))];
         assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0));
@@ -2167,10 +2844,10 @@ mod tests {
         let mut p = Placer::default();
         // A 100 km line of entries 50 m apart: 2001 of them.
         for k in 0..=2000 {
-            p.entries.push(Entry { owner: "a".into(), origin: Origin::MapFile { generation: 1 }, spec: at(k as f32 * 50.0, 0.0), state: State::Away, transform_dirty: false, solid_ready: false });
+            p.entries.push(Entry { owner: "a".into(), origin: Origin::MapFile { generation: 1 }, spec: at(k as f32 * 50.0, 0.0), state: State::Away, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested });
         }
         // One shown far behind the player: still looked at, to be taken away.
-        p.entries[2000].state = State::Shown { guid: Guid::default(), frozen: true, solid: true };
+        p.entries[2000].state = State::Shown { guid: Guid::default(), frozen: Some(true), solid: Some(true) };
         index(&mut p);
         let look = near(&p, v3([10_000.0, 0.0, 0.0]));
         assert!(look.contains(&2000), "in play");
@@ -2201,12 +2878,12 @@ mod tests {
         index(&mut p);
         assert_eq!(p.entries.len(), 1);
         let guid = Guid { low: 42, high: 7 };
-        p.entries[0].state = State::Shown { guid, frozen: true, solid: true };
-        p.entries[0].solid_ready = true;
+        p.entries[0].state = State::Shown { guid, frozen: Some(true), solid: Some(true) };
+        p.entries[0].solid_state = SolidState::Ready;
 
-        // Identical values are a pure no-op: no transform_dirty, no dirty grid rebuild.
+        // Identical values are a pure no-op: no dirty flags, no dirty grid rebuild.
         p.set_script_prop("hq", IdRef::Text("gate"), s1, now).unwrap();
-        assert!(!p.entries[0].transform_dirty);
+        assert!(!p.entries[0].dirty.any());
         assert!(!p.pending_moves);
         assert!(!p.grid_dirty);
         assert!(!p.live_dirty);
@@ -2214,11 +2891,12 @@ mod tests {
         // Moving/rotating/toggling solid with the same model updates in place without retiring guid.
         let s2 = Spec::new(0x1111, [14.0, 20.0, 30.0], [0.0, 0.0, 90.0], false, true, 150.0).unwrap();
         p.set_script_prop("hq", IdRef::Text("gate"), s2, now).unwrap();
-        assert_eq!(p.entries[0].state, State::Shown { guid, frozen: true, solid: true });
+        assert_eq!(p.entries[0].state, State::Shown { guid, frozen: Some(true), solid: Some(true) });
         assert_eq!(p.entries[0].spec, s2);
-        assert!(p.entries[0].transform_dirty);
+        assert!(p.entries[0].dirty.coords && p.entries[0].dirty.rotation && p.entries[0].dirty.solid);
+        assert!(!p.entries[0].dirty.frozen);
         assert!(p.pending_moves);
-        assert!(p.delete_guids.is_empty());
+        assert!(p.pending_deletes.is_empty());
         assert!(!p.grid_dirty, "same 128 m cell keeps grid valid");
         assert!(!p.live_dirty);
 
@@ -2228,22 +2906,22 @@ mod tests {
         assert!(p.grid_dirty);
         assert!(!p.live_dirty, "cell crossing must not force per-frame live/grid rebuild");
 
-        // Changing only streaming distance updates grid_dirty without spurious transform_dirty.
-        p.entries[0].transform_dirty = false;
+        // Changing only streaming distance updates grid_dirty without spurious dirty flags.
+        p.entries[0].dirty.clear();
         p.pending_moves = false;
         p.grid_dirty = false;
         let s3b = Spec::new(0x1111, [200.0, 20.0, 30.0], [0.0, 0.0, 90.0], true, true, 250.0).unwrap();
         p.set_script_prop("hq", IdRef::Text("gate"), s3b, now).unwrap();
         assert!(p.grid_dirty);
-        assert!(!p.entries[0].transform_dirty);
+        assert!(!p.entries[0].dirty.any());
         assert!(!p.pending_moves);
 
         // Changing model retires the old Guid cleanly and resets entry to Away.
         let s4 = Spec::new(0x2222, [200.0, 20.0, 30.0], [0.0, 0.0, 0.0], true, true, 250.0).unwrap();
         p.set_script_prop("hq", IdRef::Text("gate"), s4, now).unwrap();
         assert_eq!(p.entries[0].state, State::Away);
-        assert!(!p.entries[0].transform_dirty);
-        assert_eq!(p.delete_guids, vec![guid]);
+        assert!(!p.entries[0].dirty.any());
+        assert_eq!(p.pending_deletes.iter().map(|d| (d.guid, d.model)).collect::<Vec<_>>(), vec![(guid, 0x1111)]);
     }
 
     #[test]
@@ -2266,7 +2944,7 @@ mod tests {
         assert!(p.entries.is_empty());
         assert_eq!(p.late.len(), 1);
         assert_eq!(p.late[0].0.pos, origin);
-        assert_eq!(p.unload_models, vec![0x1111]);
+        assert_eq!(p.pending_unloads.iter().map(|u| u.model).collect::<Vec<_>>(), vec![0x1111]);
     }
 
     #[test]
@@ -2275,14 +2953,14 @@ mod tests {
         let mut p = Placer::default();
         let map_spec = Spec::new(0xaaaa, [0.0; 3], [0.0; 3], true, true, 100.0).unwrap();
         let map_hide = HideSpec::new(0xbbbb, [0.0; 3], 2.0).unwrap();
-        p.entries.push(Entry { owner: "hq".into(), origin: Origin::MapFile { generation: 1 }, spec: map_spec, state: State::Away, transform_dirty: false, solid_ready: false });
+        p.entries.push(Entry { owner: "hq".into(), origin: Origin::MapFile { generation: 1 }, spec: map_spec, state: State::Away, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested });
         p.hides.push(Hide { owner: "hq".into(), generation: 1, key: None, spec: map_hide, made: Some(now) });
 
         // Adding a script prop and script hide on the same resource.
         let s = Spec::new(0x1111, [5.0, 5.0, 5.0], [0.0; 3], true, true, 100.0).unwrap();
         let h = HideSpec::new(0x2222, [5.0, 5.0, 5.0], 1.5).unwrap();
         p.set_script_prop("hq", IdRef::Text("a"), s, now).unwrap();
-        p.set_script_hide("hq", IdRef::Text("h"), h).unwrap();
+        p.set_script_hide("hq", IdRef::Text("h"), h, now).unwrap();
         p.hides.last_mut().unwrap().made = Some(now);
 
         // Map-file retire never touches script entries or script hides.
@@ -2292,11 +2970,11 @@ mod tests {
 
         // Changing an active script hide queues unhide of the old sphere; re-adding cancels it.
         let h2 = HideSpec::new(0x2222, [6.0, 5.0, 5.0], 2.0).unwrap();
-        p.set_script_hide("hq", IdRef::Text("h"), h2).unwrap();
-        assert_eq!(p.unhide_queue, vec![h]);
+        p.set_script_hide("hq", IdRef::Text("h"), h2, now).unwrap();
+        assert_eq!(p.pending_unhides.iter().map(|u| u.spec).collect::<Vec<_>>(), vec![h]);
         assert!(p.hides.last().unwrap().made.is_none());
-        p.set_script_hide("hq", IdRef::Text("h_again"), h).unwrap();
-        assert!(p.unhide_queue.is_empty(), "re-adding a queued hide cancels its stale unhide");
+        p.set_script_hide("hq", IdRef::Text("h_again"), h, now).unwrap();
+        assert!(p.pending_unhides.is_empty(), "re-adding a queued hide cancels its stale unhide");
 
         // Releasing script state clears only script props/hides, keeping map-file entries intact.
         p.release_script("hq", now);
@@ -2307,12 +2985,12 @@ mod tests {
 
         // Per-resource script hide cap (64) enforced, updating existing id allowed.
         for i in 0..SCRIPT_HIDES_PER_RESOURCE as i64 {
-            p.set_script_hide("r1", IdRef::Number(i), h).unwrap();
+            p.set_script_hide("r1", IdRef::Number(i), h, now).unwrap();
         }
-        assert!(p.set_script_hide("r1", IdRef::Number(999), h).is_err());
-        assert!(p.set_script_hide("r1", IdRef::Number(0), h2).is_ok());
-        assert!(p.clear_script_hide("r1", IdRef::Number(0)));
-        assert!(p.set_script_hide("r1", IdRef::Number(999), h).is_ok());
+        assert!(p.set_script_hide("r1", IdRef::Number(999), h, now).is_err());
+        assert!(p.set_script_hide("r1", IdRef::Number(0), h2, now).is_ok());
+        assert!(p.clear_script_hide("r1", IdRef::Number(0), now));
+        assert!(p.set_script_hide("r1", IdRef::Number(999), h, now).is_ok());
     }
 
     #[test]
@@ -2371,12 +3049,12 @@ mod tests {
 
         // Clearing entry 0 queues model 0x1111 once, while entry 1 still keeps it in use.
         assert!(p.clear_script_prop("hq", IdRef::Number(1), now));
-        assert_eq!(p.unload_models, vec![0x1111]);
+        assert_eq!(p.pending_unloads.iter().map(|u| u.model).collect::<Vec<_>>(), vec![0x1111]);
         assert!(model_in_use(&p, 0x1111, None));
 
-        // Clearing entry 1 does not duplicate 0x1111 in unload_models, and now it is free to unload.
+        // Clearing entry 1 does not duplicate 0x1111 in pending_unloads, and now it is free to unload.
         assert!(p.clear_script_prop("hq", IdRef::Number(2), now));
-        assert_eq!(p.unload_models, vec![0x1111]);
+        assert_eq!(p.pending_unloads.iter().map(|u| u.model).collect::<Vec<_>>(), vec![0x1111]);
         assert!(!model_in_use(&p, 0x1111, None));
     }
 
@@ -2386,13 +3064,13 @@ mod tests {
         let mut p = Placer::default();
         let s = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], true, true, 100.0).unwrap();
         // Mix map entries and script props so swap_remove moves a live script entry into the hole.
-        p.entries.push(Entry { owner: "map".into(), origin: Origin::MapFile { generation: 1 }, spec: s, state: State::Away, transform_dirty: false, solid_ready: false });
+        p.entries.push(Entry { owner: "map".into(), origin: Origin::MapFile { generation: 1 }, spec: s, state: State::Away, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested });
         p.set_script_prop("hq", IdRef::Text("first"), s, now).unwrap();
         p.set_script_prop("hq", IdRef::Text("second"), s, now).unwrap();
         let g1 = Guid { low: 1, high: 0 };
         let g2 = Guid { low: 2, high: 0 };
-        p.entries[1].state = State::Shown { guid: g1, frozen: true, solid: true };
-        p.entries[2].state = State::Shown { guid: g2, frozen: true, solid: true };
+        p.entries[1].state = State::Shown { guid: g1, frozen: Some(true), solid: Some(true) };
+        p.entries[2].state = State::Shown { guid: g2, frozen: Some(true), solid: Some(true) };
         index(&mut p);
 
         assert!(p.clear_script_prop("hq", IdRef::Text("first"), now));
@@ -2401,13 +3079,13 @@ mod tests {
         assert_eq!(p.script_idx, vec![1]);
         assert_eq!(p.live, vec![1]);
         assert_eq!(p.entries[1].client_key().map(|k| IdRef::Text("second").is(k)), Some(true));
-        assert_eq!(p.delete_guids, vec![g1]);
+        assert_eq!(p.pending_deletes.iter().map(|d| d.guid).collect::<Vec<_>>(), vec![g1]);
 
         // Clearing the relocated entry succeeds via the updated script_idx.
         assert!(p.clear_script_prop("hq", IdRef::Text("second"), now));
         assert!(p.script_idx.is_empty());
         assert!(p.live.is_empty());
-        assert_eq!(p.delete_guids, vec![g1, g2]);
+        assert_eq!(p.pending_deletes.iter().map(|d| d.guid).collect::<Vec<_>>(), vec![g1, g2]);
     }
 
     #[test]
@@ -2461,14 +3139,14 @@ mod tests {
         for _ in 0..HIDES_MAX {
             p.hides.push(Hide { owner: "m".into(), generation: 1, key: None, spec: map_hide, made: None });
         }
-        assert!(p.set_script_hide("s", IdRef::Text("h"), map_hide).is_err());
+        assert!(p.set_script_hide("s", IdRef::Text("h"), map_hide, now).is_err());
         p.hides.pop();
-        assert!(p.set_script_hide("s", IdRef::Text("h"), map_hide).is_ok());
+        assert!(p.set_script_hide("s", IdRef::Text("h"), map_hide, now).is_ok());
 
         // Fill ALL with map-file entries: script prop must be rejected without rescanning when leaving is empty.
         p.entries.reserve(ALL);
         for _ in 0..ALL {
-            p.entries.push(Entry { owner: "m".into(), origin: Origin::MapFile { generation: 1 }, spec: map_spec, state: State::Away, transform_dirty: false, solid_ready: false });
+            p.entries.push(Entry { owner: "m".into(), origin: Origin::MapFile { generation: 1 }, spec: map_spec, state: State::Away, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested });
         }
         assert!(p.set_script_prop("s", IdRef::Text("p"), map_spec, now).is_err());
         p.entries.pop();
@@ -2487,16 +3165,18 @@ mod tests {
             origin: Origin::MapFile { generation: 1 },
             spec: s1,
             state: State::Away,
-            transform_dirty: false,
-            solid_ready: false,
+            dirty: DirtyProps::default(),
+            dirty_retry_at: None,
+            dirty_failures: 0,
+            solid_state: SolidState::NotRequested,
         });
         p.set_script_prop("hq", IdRef::Number(1), s1, now).unwrap();
         p.set_server_prop("hq", 1, s1, now).unwrap();
         p.set_server_prop("hq", 2, s2, now).unwrap();
         let g_srv1 = Guid { low: 10, high: 0 };
         let g_srv2 = Guid { low: 20, high: 0 };
-        p.entries[2].state = State::Shown { guid: g_srv1, frozen: true, solid: true };
-        p.entries[3].state = State::Shown { guid: g_srv2, frozen: true, solid: true };
+        p.entries[2].state = State::Shown { guid: g_srv1, frozen: Some(true), solid: Some(true) };
+        p.entries[3].state = State::Shown { guid: g_srv2, frozen: Some(true), solid: Some(true) };
         index(&mut p);
 
         // Removing a client script prop never touches the server prop with numeric id 1 (and patches server_idx!).
@@ -2515,7 +3195,7 @@ mod tests {
         // Snapshot retain prunes missing server prop #1 without flickering kept #2.
         let keep = std::collections::HashSet::from([2u64]);
         assert!(p.retain_server_props(&keep, now));
-        assert_eq!(p.delete_guids, vec![g_srv1]);
+        assert_eq!(p.pending_deletes.iter().map(|d| d.guid).collect::<Vec<_>>(), vec![g_srv1]);
         assert_eq!(p.entries.iter().filter(|e| e.is_server_prop()).count(), 1);
         assert_eq!(
             p.entries.iter().find(|e| e.is_server_prop()).and_then(Entry::server_id),
@@ -2524,7 +3204,7 @@ mod tests {
 
         // Removing the last server prop retires its guid cleanly.
         assert!(p.remove_server_prop(2, now));
-        assert_eq!(p.delete_guids, vec![g_srv1, g_srv2]);
+        assert_eq!(p.pending_deletes.iter().map(|d| d.guid).collect::<Vec<_>>(), vec![g_srv1, g_srv2]);
         assert_eq!(p.entries.iter().filter(|e| e.is_server_prop()).count(), 0);
         // Map file entry stays untouched.
         assert_eq!(p.entries.iter().filter(|e| e.is_map_file()).count(), 1);
@@ -2585,15 +3265,460 @@ mod tests {
         assert_eq!(p.entries.iter().filter(|e| e.is_server_prop()).count(), SERVER_PER_RESOURCE);
         assert!(p.entries.iter().all(|e| e.server_id().is_some_and(|id| id >= 1001)));
 
-        // Non-solid spawn (solid_ready == false) flipped to solid == true retires old guid so ask() installs collision.
+        // Non-solid spawn (solid_state == NotRequested) flipped to solid == true retires old guid so ask() installs collision.
         let mut p2 = Placer::default();
         let ghost = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], false, true, 150.0).unwrap();
         p2.set_script_prop("hq", IdRef::Text("wall"), ghost, now).unwrap();
         let g = Guid { low: 77, high: 0 };
-        p2.entries[0].state = State::Shown { guid: g, frozen: true, solid: false };
-        p2.entries[0].solid_ready = false;
+        p2.entries[0].state = State::Shown { guid: g, frozen: Some(true), solid: Some(false) };
+        p2.entries[0].solid_state = SolidState::NotRequested;
         p2.set_script_prop("hq", IdRef::Text("wall"), s, now).unwrap();
         assert_eq!(p2.entries[0].state, State::Away);
-        assert_eq!(p2.delete_guids, vec![g]);
+        assert_eq!(p2.pending_deletes.iter().map(|d| d.guid).collect::<Vec<_>>(), vec![g]);
+    }
+
+    // --- Mock-Mod integration tests for cleanup confirmation/retry, move durability, and solid receipts ---
+
+    mod native_harness {
+        use super::*;
+        use std::cell::RefCell;
+        use std::collections::{HashMap, HashSet};
+        use std::ffi::{c_char, c_void};
+        use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION};
+
+        #[derive(Clone, Debug)]
+        pub(super) struct EntityInfo {
+            pub(super) exists: bool,
+            pub(super) model: u64,
+            pub(super) entity_type: i32,
+            pub(super) belongs: bool,
+            pub(super) pos: [f32; 3],
+        }
+
+        pub(super) struct MockHost {
+            pub(super) player_pos: [f32; 3],
+            pub(super) entities: HashMap<(u64, u64), EntityInfo>,
+            pub(super) fail_natives: HashSet<u64>,
+            pub(super) delete_immediately: bool,
+            pub(super) calls: Vec<u64>,
+            pub(super) logs: Vec<String>,
+        }
+
+        impl Default for MockHost {
+            fn default() -> Self {
+                Self {
+                    player_pos: [0.0, 0.0, 0.0],
+                    entities: HashMap::new(),
+                    fail_natives: HashSet::new(),
+                    delete_immediately: false,
+                    calls: Vec::new(),
+                    logs: Vec::new(),
+                }
+            }
+        }
+
+        thread_local! {
+            pub(super) static HOST: RefCell<MockHost> = RefCell::new(MockHost::default());
+        }
+
+        fn guid_key(args: &[u64]) -> (u64, u64) {
+            (args[0], args[1])
+        }
+
+        extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> bool {
+            HOST.with_borrow_mut(|h| {
+                h.calls.push(hash);
+                let args = unsafe { std::slice::from_raw_parts(args, count as usize) };
+                unsafe { std::ptr::write_bytes(out, 0, 4); }
+                if h.fail_natives.contains(&hash) {
+                    return false;
+                }
+                match hash {
+                    n::PLAYER_PED_ID => unsafe {
+                        out.write(999);
+                        out.add(1).write(1);
+                    },
+                    n::GET_ENTITY_COORDS => {
+                        let pos = if args[0] == 999 && args[1] == 1 {
+                            h.player_pos
+                        } else if let Some(e) = h.entities.get(&guid_key(args)) {
+                            e.pos
+                        } else {
+                            return false;
+                        };
+                        unsafe {
+                            out.write(u64::from(pos[0].to_bits()));
+                            out.add(1).write(u64::from(pos[1].to_bits()));
+                            out.add(2).write(u64::from(pos[2].to_bits()));
+                        }
+                    }
+                    n::IS_SCREEN_FADED_IN | n::IS_MODEL_VALID | n::HAS_MODEL_LOADED => unsafe { out.write(1); },
+                    n::REQUEST_MODEL => {}
+                    n::IS_MODEL_A_PED | n::IS_MODEL_A_VEHICLE => unsafe { out.write(0); },
+                    n::GET_CLOSEST_OBJECT_OF_TYPE => {}
+                    n::DOES_ENTITY_EXIST => {
+                        let exists = h.entities.get(&guid_key(args)).is_some_and(|e| e.exists);
+                        unsafe { out.write(u64::from(exists)); }
+                    }
+                    n::GET_ENTITY_MODEL => {
+                        let Some(e) = h.entities.get(&guid_key(args)) else { return false };
+                        unsafe { out.write(e.model); }
+                    }
+                    n::GET_ENTITY_TYPE => {
+                        let Some(e) = h.entities.get(&guid_key(args)) else { return false };
+                        unsafe { out.write(e.entity_type as u64); }
+                    }
+                    n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT => {
+                        let Some(e) = h.entities.get(&guid_key(args)) else { return false };
+                        unsafe { out.write(u64::from(e.belongs)); }
+                    }
+                    n::DELETE_OBJECT => {
+                        let ptr = args[0] as *mut Guid;
+                        let g = unsafe { *ptr };
+                        if h.delete_immediately
+                            && let Some(e) = h.entities.get_mut(&(g.low, g.high))
+                        {
+                            e.exists = false;
+                        }
+                        unsafe { ptr.write(Guid::NONE); }
+                    }
+                    n::SET_MODEL_AS_NO_LONGER_NEEDED
+                    | n::REMOVE_MODEL_HIDE
+                    | n::CREATE_MODEL_HIDE_EXCLUDING_SCRIPT_OBJECTS
+                    | n::CREATE_OBJECT
+                    | n::SET_ENTITY_AS_MISSION_ENTITY
+                    | n::SET_ENTITY_COORDS_NO_OFFSET
+                    | n::SET_ENTITY_ROTATION
+                    | n::FREEZE_ENTITY_POSITION
+                    | n::SET_ENTITY_COLLISION => {}
+                    _ => return false,
+                }
+                true
+            })
+        }
+
+        extern "C" fn log_cb(_module: *const c_char, text: *const c_char) {
+            if !text.is_null() {
+                let s = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy().into_owned();
+                HOST.with_borrow_mut(|h| h.logs.push(s));
+            }
+        }
+
+        macro_rules! unused {
+            ($name:ident($($arg:ident: $ty:ty),*) -> $result:ty) => {
+                extern "C" fn $name($($arg: $ty),*) -> $result { unreachable!("unexpected host callback") }
+            };
+        }
+        unused!(register(_tick: TickFn, _user: *mut c_void) -> ());
+        unused!(key(_key: u32) -> bool);
+        unused!(native(_hash: u64) -> bool);
+        unused!(ticks() -> u64);
+        unused!(command(_name: *const c_char, _command: CommandFn, _user: *mut c_void) -> ());
+        unused!(reply(_text: *const c_char) -> ());
+        unused!(panel(_surface: u32, _columns: u16, _rows: *const RawRow, _count: u32) -> bool);
+        unused!(hide(_surface: u32) -> ());
+        unused!(notify(_text: *const c_char, _ms: u32) -> ());
+        unused!(toggle(_on: bool) -> ());
+        unused!(pad(_out: *mut RawPad) -> bool);
+        unused!(data() -> *const c_char);
+        unused!(seconds() -> f64);
+        unused!(script(_filter: ScriptStartFn, _user: *mut c_void) -> ());
+        unused!(typed(_out: *mut u32, _max: u32) -> u32);
+
+        static API: Api = Api {
+            size: std::mem::size_of::<Api>() as u32,
+            version: VERSION,
+            log: log_cb,
+            on_tick: register,
+            invoke,
+            key_pressed: key,
+            key_down: key,
+            native_exists: native,
+            tick_count: ticks,
+            on_command: command,
+            reply,
+            show_panel: panel,
+            hide_panel: hide,
+            notify,
+            capture_input: toggle,
+            pad,
+            pad_pressed: key,
+            data_dir: data,
+            on_unload: register,
+            seconds,
+            on_script_start: script,
+            bare_content: toggle,
+            want_text: toggle,
+            typed,
+        };
+
+        pub(super) fn with_mock(host: MockHost) -> Mod {
+            HOST.set(host);
+            Mod::new(&API, "map-objects-test").unwrap()
+        }
+    }
+
+    #[test]
+    fn pending_deletes_retain_until_confirmed_retry_and_verify_identity() {
+        use native_harness::{EntityInfo, HOST, MockHost, with_mock};
+        // Unique GUIDs avoid colliding with other tests in world::DELETES.
+        let g1 = Guid { low: 0x10_0001, high: 91 };
+        let g_recycled = Guid { low: 0x10_0002, high: 91 };
+        let g_stubborn = Guid { low: 0x10_0003, high: 91 };
+        let model = 0xCAFE_0001;
+        let now = Instant::now();
+
+        let mut host = MockHost::default();
+        host.entities.insert((g1.low, g1.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] });
+        host.entities.insert((g_recycled.low, g_recycled.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] });
+        host.entities.insert((g_stubborn.low, g_stubborn.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] });
+        host.fail_natives.insert(n::DELETE_OBJECT);
+        let m = with_mock(host);
+
+        let mut p = Placer::default();
+        queue_delete(&mut p.pending_deletes, g1, model, now);
+        // Attempt 1 fails (`DELETE_OBJECT` returns None): must be retained, not discarded.
+        flush_pending(&m, &mut p, now);
+        assert_eq!(p.pending_deletes.len(), 1);
+        assert_eq!(p.pending_deletes[0].attempts, 1);
+        assert!(p.pending_deletes[0].last_ask.is_none());
+
+        // Allow DELETE_OBJECT now; retry after CLEANUP_RETRY_AFTER succeeds (`Asked`),
+        // but entity still exists (deferred teardown), so entry stays retained!
+        HOST.with_borrow_mut(|h| {
+            h.fail_natives.remove(&n::DELETE_OBJECT);
+            h.calls.clear();
+        });
+        let t1 = now + CLEANUP_RETRY_AFTER;
+        flush_pending(&m, &mut p, t1);
+        assert_eq!(p.pending_deletes.len(), 1);
+        assert_eq!(p.pending_deletes[0].attempts, 2);
+        assert_eq!(p.pending_deletes[0].last_ask, Some(t1));
+
+        // Still alive past DeleteLedger::AGAIN_AFTER: look_with must retry DELETE_OBJECT.
+        HOST.with_borrow_mut(|h| h.calls.clear());
+        let t2 = t1 + world::DeleteLedger::AGAIN_AFTER;
+        look_with(&m, &mut p, t2, false, |_, _| crate::own_models::SolidStatus::Ready);
+        assert_eq!(p.pending_deletes.len(), 1);
+        assert_eq!(p.pending_deletes[0].attempts, 3);
+        assert!(HOST.with_borrow(|h| h.calls.contains(&n::DELETE_OBJECT)));
+
+        // Engine confirms entity is gone -> removed cleanly from pending_deletes.
+        HOST.with_borrow_mut(|h| {
+            h.entities.get_mut(&(g1.low, g1.high)).unwrap().exists = false;
+            h.calls.clear();
+        });
+        let t3 = t2 + LOOK_EVERY;
+        look_with(&m, &mut p, t3, false, |_, _| crate::own_models::SolidStatus::Ready);
+        assert!(p.pending_deletes.is_empty());
+        assert!(!HOST.with_borrow(|h| h.calls.contains(&n::DELETE_OBJECT)));
+
+        // Identity check: recycled GUID with different model must NOT be deleted and drops cleanly.
+        queue_delete(&mut p.pending_deletes, g_recycled, model, t3);
+        HOST.with_borrow_mut(|h| {
+            h.entities.get_mut(&(g_recycled.low, g_recycled.high)).unwrap().model = 0xBEEF_9999;
+            h.calls.clear();
+        });
+        flush_pending(&m, &mut p, t3);
+        assert!(p.pending_deletes.is_empty());
+        assert!(!HOST.with_borrow(|h| h.calls.contains(&n::DELETE_OBJECT)), "recycled guid must never be deleted");
+
+        // Bounded retry exhaustion: stubborn entity stops after DELETE_MAX_ATTEMPTS.
+        queue_delete(&mut p.pending_deletes, g_stubborn, model, t3);
+        let mut cursor = t3;
+        flush_pending(&m, &mut p, cursor);
+        for _ in 0..DELETE_MAX_ATTEMPTS {
+            cursor += world::DeleteLedger::AGAIN_AFTER;
+            look_with(&m, &mut p, cursor, false, |_, _| crate::own_models::SolidStatus::Ready);
+        }
+        assert!(p.pending_deletes.is_empty(), "stubborn delete must exhaust bounded retries");
+    }
+
+    #[test]
+    fn pending_unhides_and_unloads_retry_until_native_confirms_and_bound_retries() {
+        use native_harness::{HOST, MockHost, with_mock};
+        let now = Instant::now();
+        let mut host = MockHost::default();
+        host.fail_natives.insert(n::REMOVE_MODEL_HIDE);
+        host.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED);
+        let m = with_mock(host);
+
+        let mut p = Placer::default();
+        let h = HideSpec::new(0x3333, [1.0, 2.0, 3.0], 2.0).unwrap();
+        queue_unhide(&mut p.pending_unhides, h, now);
+        queue_unload(&mut p.pending_unloads, 0x4444, now);
+
+        // Attempt 1 fails: both retained.
+        flush_pending(&m, &mut p, now);
+        assert_eq!(p.pending_unhides.len(), 1);
+        assert_eq!(p.pending_unhides[0].attempts, 1);
+        assert_eq!(p.pending_unloads.len(), 1);
+        assert_eq!(p.pending_unloads[0].attempts, 1);
+
+        // Before backoff: not retried yet.
+        HOST.with_borrow_mut(|h| h.calls.clear());
+        flush_pending(&m, &mut p, now + Duration::from_millis(100));
+        assert!(HOST.with_borrow(|h| h.calls.is_empty()));
+
+        // After backoff with natives succeeding: both confirmed and drained.
+        HOST.with_borrow_mut(|h| {
+            h.fail_natives.remove(&n::REMOVE_MODEL_HIDE);
+            h.fail_natives.remove(&n::SET_MODEL_AS_NO_LONGER_NEEDED);
+        });
+        flush_pending(&m, &mut p, now + CLEANUP_RETRY_AFTER);
+        assert!(p.pending_unhides.is_empty());
+        assert!(p.pending_unloads.is_empty());
+
+        // Persistent failure exhausts CLEANUP_MAX_ATTEMPTS cleanly.
+        HOST.with_borrow_mut(|h| h.fail_natives.insert(n::REMOVE_MODEL_HIDE));
+        let start = now + Duration::from_secs(2);
+        queue_unhide(&mut p.pending_unhides, h, start);
+        let mut t = start;
+        for _ in 0..CLEANUP_MAX_ATTEMPTS {
+            flush_pending(&m, &mut p, t);
+            t += CLEANUP_RETRY_AFTER;
+        }
+        assert!(p.pending_unhides.is_empty());
+    }
+
+    #[test]
+    fn in_place_moves_keep_only_failed_components_dirty_and_retry_safely() {
+        use native_harness::{EntityInfo, HOST, MockHost, with_mock};
+        let guid = Guid { low: 0x20_0001, high: 92 };
+        let model = 0x5555;
+        let now = Instant::now();
+
+        let mut host = MockHost::default();
+        host.entities.insert((guid.low, guid.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [5.0, 0.0, 0.0] });
+        // Coords + frozen succeed, rotation + solid transiently fail.
+        host.fail_natives.insert(n::SET_ENTITY_ROTATION);
+        host.fail_natives.insert(n::SET_ENTITY_COLLISION);
+        let m = with_mock(host);
+
+        let mut p = Placer::default();
+        let s1 = Spec::new(model, [5.0, 0.0, 0.0], [0.0, 0.0, 0.0], true, true, 150.0).unwrap();
+        p.set_script_prop("hq", IdRef::Text("gate"), s1, now).unwrap();
+        p.entries[0].state = State::Shown { guid, frozen: Some(true), solid: Some(true) };
+        p.entries[0].solid_state = SolidState::Ready;
+        index(&mut p);
+
+        let s2 = Spec::new(model, [8.0, 0.0, 0.0], [0.0, 0.0, 90.0], false, false, 150.0).unwrap();
+        p.set_script_prop("hq", IdRef::Text("gate"), s2, now).unwrap();
+        flush_pending(&m, &mut p, now);
+
+        // Coords + frozen cleared & recorded; rotation + solid stay dirty and solid keeps old confirmed state.
+        assert!(!p.entries[0].dirty.coords);
+        assert!(!p.entries[0].dirty.frozen);
+        assert!(p.entries[0].dirty.rotation);
+        assert!(p.entries[0].dirty.solid);
+        assert_eq!(p.entries[0].state, State::Shown { guid, frozen: Some(false), solid: Some(true) });
+        assert!(p.pending_moves);
+
+        // Before backoff elapses: no native calls hammered at all.
+        HOST.with_borrow_mut(|h| h.calls.clear());
+        flush_pending(&m, &mut p, now + Duration::from_millis(50));
+        assert!(HOST.with_borrow(|h| h.calls.is_empty()));
+        assert!(p.pending_moves);
+
+        // After backoff with natives recovered: ONLY rotation and collision are retried.
+        HOST.with_borrow_mut(|h| {
+            h.fail_natives.remove(&n::SET_ENTITY_ROTATION);
+            h.fail_natives.remove(&n::SET_ENTITY_COLLISION);
+            h.calls.clear();
+        });
+        flush_pending(&m, &mut p, now + MOVE_RETRY_BASE);
+        assert!(!p.entries[0].dirty.any());
+        assert!(!p.pending_moves);
+        assert_eq!(p.entries[0].state, State::Shown { guid, frozen: Some(false), solid: Some(false) });
+        HOST.with_borrow(|h| {
+            assert!(h.calls.contains(&n::SET_ENTITY_ROTATION));
+            assert!(h.calls.contains(&n::SET_ENTITY_COLLISION));
+            assert!(!h.calls.contains(&n::SET_ENTITY_COORDS_NO_OFFSET), "succeeded coords must not be re-sent");
+            assert!(!h.calls.contains(&n::FREEZE_ENTITY_POSITION), "succeeded frozen must not be re-sent");
+        });
+
+        // Recycled GUID during an in-place move transitions to Away without mutating the foreign entity.
+        let s3 = Spec::new(model, [9.0, 0.0, 0.0], [0.0, 0.0, 90.0], false, false, 150.0).unwrap();
+        p.set_script_prop("hq", IdRef::Text("gate"), s3, now + Duration::from_secs(1)).unwrap();
+        HOST.with_borrow_mut(|h| {
+            h.entities.get_mut(&(guid.low, guid.high)).unwrap().model = 0xDEAD;
+            h.calls.clear();
+        });
+        flush_pending(&m, &mut p, now + Duration::from_secs(1));
+        assert_eq!(p.entries[0].state, State::Away);
+        assert!(!p.entries[0].dirty.any());
+        assert!(!HOST.with_borrow(|h| h.calls.contains(&n::SET_ENTITY_COORDS_NO_OFFSET)));
+
+        // settle() also tracks failed components without falsifying frozen/solid receipts.
+        HOST.with_borrow_mut(|h| {
+            h.fail_natives.insert(n::FREEZE_ENTITY_POSITION);
+            h.fail_natives.insert(n::SET_ENTITY_AS_MISSION_ENTITY);
+        });
+        let (f_ok, s_ok, settle_dirty) = settle(&m, guid, &s1);
+        assert_eq!(f_ok, None);
+        assert_eq!(s_ok, Some(true));
+        assert!(settle_dirty.mission && settle_dirty.frozen);
+        assert!(!settle_dirty.coords && !settle_dirty.rotation && !settle_dirty.solid);
+
+        // Permanently refused move native stops retrying after MOVE_MAX_ATTEMPTS without falsifying state.
+        let mut p_cap = Placer::default();
+        p_cap.set_script_prop("hq", IdRef::Text("stuck"), s1, now).unwrap();
+        p_cap.entries[0].state = State::Shown { guid, frozen: Some(true), solid: Some(true) };
+        p_cap.entries[0].solid_state = SolidState::Ready;
+        index(&mut p_cap);
+        HOST.with_borrow_mut(|h| {
+            h.entities.get_mut(&(guid.low, guid.high)).unwrap().model = model;
+            h.fail_natives.clear();
+            h.fail_natives.insert(n::FREEZE_ENTITY_POSITION);
+        });
+        let s_unfreeze = Spec::new(model, [5.0, 0.0, 0.0], [0.0; 3], true, false, 150.0).unwrap();
+        p_cap.set_script_prop("hq", IdRef::Text("stuck"), s_unfreeze, now).unwrap();
+        let mut t = now;
+        for _ in 0..MOVE_MAX_ATTEMPTS {
+            flush_pending(&m, &mut p_cap, t);
+            t += MOVE_RETRY_MAX;
+        }
+        assert!(!p_cap.pending_moves, "retries must be bounded after MOVE_MAX_ATTEMPTS");
+        assert!(p_cap.entries[0].dirty.frozen, "unconfirmed component stays dirty");
+        assert_eq!(p_cap.entries[0].state, State::Shown { guid, frozen: Some(true), solid: Some(true) });
+    }
+
+    #[test]
+    fn solid_readiness_requires_confirmed_receipt_retries_pending_and_exposes_refused() {
+        use native_harness::{HOST, MockHost, with_mock};
+        let now = Instant::now();
+        let m = with_mock(MockHost::default());
+
+        let mut p = Placer::default();
+        let solid_spec = Spec::new(0x7777, [5.0, 0.0, 0.0], [0.0; 3], true, true, 150.0).unwrap();
+        p.set_server_prop("roadblocks", 1, solid_spec, now).unwrap();
+        index(&mut p);
+
+        // Look 1: collision installation reports Pending -> must NOT call CREATE_OBJECT; stays Loading + SolidState::Pending.
+        look_with(&m, &mut p, now, false, |_, _| crate::own_models::SolidStatus::Pending);
+        assert!(matches!(p.entries[0].state, State::Loading(_)));
+        assert_eq!(p.entries[0].solid_state, SolidState::Pending);
+        assert!(!HOST.with_borrow(|h| h.calls.contains(&n::CREATE_OBJECT)));
+        assert!(format_status(&p).contains("1 solid pending, 0 solid refused"));
+
+        // Look 2: collision installation confirms Ready -> CREATE_OBJECT runs and SolidState::Ready is recorded.
+        let t2 = now + LOOK_EVERY;
+        look_with(&m, &mut p, t2, false, |_, _| crate::own_models::SolidStatus::Ready);
+        assert!(matches!(p.entries[0].state, State::Asked { .. }));
+        assert_eq!(p.entries[0].solid_state, SolidState::Ready);
+        assert!(HOST.with_borrow(|h| h.calls.contains(&n::CREATE_OBJECT)));
+        assert!(!format_status(&p).contains("solid pending"));
+
+        // Separate entry whose collision installation is permanently Refused -> spawns visually
+        // while honestly exposing SolidState::Refused (never inferred as Ready).
+        let mut p_ref = Placer::default();
+        p_ref.set_server_prop("roadblocks", 2, solid_spec, now).unwrap();
+        index(&mut p_ref);
+        HOST.with_borrow_mut(|h| h.calls.clear());
+        look_with(&m, &mut p_ref, now, false, |_, _| crate::own_models::SolidStatus::Refused);
+        assert!(matches!(p_ref.entries[0].state, State::Asked { .. }));
+        assert_eq!(p_ref.entries[0].solid_state, SolidState::Refused);
+        assert!(HOST.with_borrow(|h| h.calls.contains(&n::CREATE_OBJECT)));
+        assert!(format_status(&p_ref).contains("0 solid pending, 1 solid refused"));
     }
 }

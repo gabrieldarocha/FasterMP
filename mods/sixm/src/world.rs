@@ -746,12 +746,37 @@ pub(crate) fn try_delete(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
     Some(m.call(native, &Args::new().ptr(&raw mut var)).is_some() && var == Guid::NONE)
 }
 
+/// Outcome of asking the game to delete one of our objects through [`DeleteLedger`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteObjectOutcome {
+    /// `DELETE_OBJECT` ran and returned (`Some`); the game tears objects down asynchronously.
+    Asked,
+    /// Already asked within [`DeleteLedger::AGAIN_AFTER`]: wait before asking again.
+    Throttled,
+    /// `m.call(DELETE_OBJECT, ...)` returned `None` (native unavailable or refused this tick).
+    Failed,
+}
+
+/// Asks for an object of ours to go; DELETE_OBJECT takes the id's address.
+/// It clears the id even when it refuses, so callers confirm removal via [`existence`].
+/// Does not record a ledger hold when `m.call` fails (`None`), so transient refusals retry promptly.
+pub(crate) fn try_delete_object(m: &Mod, entity: Guid, now: std::time::Instant) -> DeleteObjectOutcome {
+    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).can_ask(entity, now) {
+        return DeleteObjectOutcome::Throttled;
+    }
+    let mut var = entity;
+    if m.call(n::DELETE_OBJECT, &Args::new().ptr(&raw mut var)).is_some() {
+        DELETES.lock().unwrap_or_else(|e| e.into_inner()).record_ask(entity, now);
+        DeleteObjectOutcome::Asked
+    } else {
+        DeleteObjectOutcome::Failed
+    }
+}
+
 /// Asks for an object of ours to go; DELETE_OBJECT takes the id's address.
 /// It clears the id even when it refuses, so that says nothing.
 pub(crate) fn delete_object(m: &Mod, entity: Guid) {
-    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) { return; }
-    let mut var = entity;
-    m.call(n::DELETE_OBJECT, &Args::new().ptr(&raw mut var));
+    let _ = try_delete_object(m, entity, std::time::Instant::now());
 }
 
 /// Every delete sixm asks the game for, lately. The game removes an entity
@@ -769,12 +794,22 @@ impl DeleteLedger {
     /// Bounded: the oldest request is forgotten first.
     const MAX: usize = 512;
     pub(crate) const fn new() -> Self { Self { asked: Vec::new() } }
-    /// Whether `entity` may be asked for now, noting it if so.
-    pub(crate) fn may_ask(&mut self, entity: Guid, now: std::time::Instant) -> bool {
+    /// Whether `entity` may be asked for now, without recording it yet.
+    pub(crate) fn can_ask(&mut self, entity: Guid, now: std::time::Instant) -> bool {
         self.asked.retain(|(_, at)| now.saturating_duration_since(*at) < Self::AGAIN_AFTER);
-        if self.asked.iter().any(|(g, _)| *g == entity) { return false; }
+        !self.asked.iter().any(|(g, _)| *g == entity)
+    }
+    /// Records that `entity` was asked at `now`.
+    pub(crate) fn record_ask(&mut self, entity: Guid, now: std::time::Instant) {
+        self.asked.retain(|(_, at)| now.saturating_duration_since(*at) < Self::AGAIN_AFTER);
+        if self.asked.iter().any(|(g, _)| *g == entity) { return; }
         if self.asked.len() >= Self::MAX { self.asked.remove(0); }
         self.asked.push((entity, now));
+    }
+    /// Whether `entity` may be asked for now, noting it if so.
+    pub(crate) fn may_ask(&mut self, entity: Guid, now: std::time::Instant) -> bool {
+        if !self.can_ask(entity, now) { return false; }
+        self.record_ask(entity, now);
         true
     }
 }
@@ -1450,9 +1485,13 @@ pub fn rotation(m: &Mod, entity: Guid) -> Option<Vector3> {
 
 /// `SET_ENTITY_ROTATION(entity, rotation, 2, true)` from (pitch, roll, yaw)
 /// in degrees (the native takes radians, like the headings).
-pub fn set_rotation(m: &Mod, entity: Guid, degrees: Vector3) {
+pub(crate) fn try_set_rotation(m: &Mod, entity: Guid, degrees: Vector3) -> bool {
     let r = Vector3::new(degrees.x.to_radians(), degrees.y.to_radians(), degrees.z.to_radians());
-    m.call(n::SET_ENTITY_ROTATION, &Args::new().guid(entity).vector(r).int(2).bool(true));
+    m.call(n::SET_ENTITY_ROTATION, &Args::new().guid(entity).vector(r).int(2).bool(true)).is_some()
+}
+
+pub fn set_rotation(m: &Mod, entity: Guid, degrees: Vector3) {
+    let _ = try_set_rotation(m, entity, degrees);
 }
 
 /// The seat `ped` sits in in `vehicle` (-1 the driver's), if any.
