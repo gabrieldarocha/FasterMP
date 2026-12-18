@@ -26,7 +26,9 @@ pub const MAX_MESSAGE: usize = 1024 * 1024;
 /// [`MAX_MESSAGE`] nobody new got in. Servers of today stay under that.
 pub(crate) const MAX_WELCOME: usize = 12 * 1024 * 1024;
 /// The most a resource's client files may come to.
-pub const MAX_BUNDLE: usize = 6 * 1024 * 1024;
+pub const MAX_BUNDLE: usize = 24 * 1024 * 1024;
+/// The most a game without [`crate::world::BIG_BUNDLES`] takes: what every game took before.
+pub const LEGACY_BUNDLE: usize = 6 * 1024 * 1024;
 /// The most that goes among the other messages. A bigger bundle has a stream
 /// of its own, so chat and the rest don't wait for it.
 pub const MAX_INLINE_BUNDLE: usize = 768 * 1024;

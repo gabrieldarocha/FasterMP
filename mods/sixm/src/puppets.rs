@@ -2092,7 +2092,7 @@ pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
     let Some(mut p) = puppets().by_object.remove(&id) else { return (None, None) };
     let (ped, car) = (p.ped.guid(), p.vehicle.guid());
     if let Some(g) = ped {
-        crate::outfit::cancel_ped(g);
+        crate::outfit::retire_look(g);
     }
     if let Some(g) = car {
         crate::far_cars::forget(m, g);
@@ -2250,7 +2250,7 @@ fn remove_player(m: &Mod, id: u32, p: &mut Puppet) {
     model_swap::stash_orphan(p.pending_swap.take());
     // Stream-out/disconnect can happen before the next identity check in step().
     if let Slot::Have { guid, model } = p.ped {
-        crate::outfit::cancel_ped(guid);
+        crate::outfit::retire_look(guid);
         if world::existence(m, guid) == Some(true)
             && ped_identity::bound(model, model, world::model_of(m, guid), game::player_ped(m) == Some(guid)) == ped_identity::Bound::Keep
         {
@@ -2291,7 +2291,7 @@ enum PedExit { Other, Player, Swap }
 
 fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
     use larp_mod_api::{Args, natives as n};
-    crate::outfit::cancel_ped(ped);
+    crate::outfit::retire_look(ped);
     if retired(ped) { return; }
     let local = game::player_ped(m);
     if local == Some(ped) || crate::skin::is_own(ped) || !world::exists(m, ped) { return; }
@@ -4468,7 +4468,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
         Slot::Have { guid, model: had } => {
             match world::existence(m, guid) {
                 Some(false) => {
-                    crate::outfit::cancel_ped(guid);
+                    crate::outfit::retire_look(guid);
                     p.ped = Slot::None;
                 }
                 Some(true) if had != model && world::model_of(m, guid) == Some(had) => {
@@ -4477,7 +4477,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
                 }
                 Some(true) if world::model_of(m, guid).is_some_and(|actual| actual != had) => {
                     // A recycled GUID is not this replica; do not touch it.
-                    crate::outfit::cancel_ped(guid);
+                    crate::outfit::retire_look(guid);
                     p.ped = Slot::None;
                 }
                 _ => {}
@@ -4725,7 +4725,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 return;
             }
             PlayerPedPresence::Gone => {
-                crate::outfit::cancel_ped(guid);
+                crate::outfit::retire_look(guid);
                 p.ped = Slot::None;
                 p.model_swap.reset();
             }
@@ -4744,7 +4744,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 }
                 ped_identity::Bound::Forget => {
                     p.player_spawn.received = None;
-                    crate::outfit::cancel_ped(guid);
+                    crate::outfit::retire_look(guid);
                     p.ped = Slot::None;
                     p.model_swap.reset();
                 }

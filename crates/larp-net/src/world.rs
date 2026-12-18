@@ -49,6 +49,10 @@ pub const GRAPPLE_RENEW: u32 = 1 << 26;
 /// ([`crate::streams`]), on top of [`STREAM_FILES`]. Without it a game is not offered them.
 /// Servers accept it; a game withholds it until it plays them.
 pub const STREAM_SOUNDS: u32 = 2097152;
+/// A game that takes a resource's client files up to [`crate::proto::MAX_BUNDLE`]. Without it a
+/// game gets the resource's legacy files ([`crate::server::Server::start_resource_with_legacy`]),
+/// within the limits games had before: [`crate::proto::LEGACY_BUNDLE`].
+pub const BIG_BUNDLES: u32 = 1 << 27;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
@@ -99,9 +103,10 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 24] = [
+const FEATURES: [u32; 25] = [
+    BIG_BUNDLES,
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -290,7 +295,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -373,7 +378,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
             )
         );
     }

@@ -67,6 +67,10 @@ fn valid(b: usize, ctx: u32, item: u32, variant: u32) -> bool {
         check(ctx,item,variant) != 0
     }
 }
+/// The body context of `ped`'s model (0 or 1), as the item checks read it.
+pub(super) fn context_of(ped: Guid) -> Option<u32> {
+    with_ped(ped, |_, _, ctx| Some(ctx))
+}
 /// Resolve the context locally; never accept a registry index from a peer.
 pub fn variant_context(ped: Guid, item: u32, variant: u32) -> Option<u32> {
     with_ped(ped, |b, _, ctx| valid(b,ctx,item,variant).then_some(ctx))

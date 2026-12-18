@@ -971,7 +971,12 @@ fn v3(a: [f32; 3]) -> Vector3 {
 /// last is the id box's type.
 fn ask(m: &Mod, s: &Spec) {
     // A grown shape's boxes first: an object keeps the box it was made with.
-    crate::own_models::fit_model(m, s.model);
+    let grown = crate::own_models::fit_model(m, s.model);
+    // A stock model placed solid: collision from its own boxes (placed objects have none). A grown
+    // one has its shape's already.
+    if s.solid && !grown {
+        crate::own_models::solid_stock(m, s.model);
+    }
     let args = Args::new().u64(s.model).vector(v3(s.pos)).bool(false).bool(false).bool(false).bool(false).bool(false)
         .int(0).u64(0).u64(world::ID_BOX);
     m.call(n::CREATE_OBJECT, &args);

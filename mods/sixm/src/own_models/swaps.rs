@@ -373,6 +373,14 @@ struct Big {
     /// The same, handed out of place where the stock block can't be written.
     collapsed_out: std::sync::OnceLock<Option<Grown>>,
 }
+/// A part's triangles as corner positions.
+pub(super) fn triangles_of(p: &Part) -> Vec<[[f32; 3]; 3]> {
+    p.triangles
+        .iter()
+        .filter_map(|t| t.map(|i| p.corners.get(i as usize).map(|c| c.position)).into_iter().collect::<Option<Vec<_>>>()?.try_into().ok())
+        .collect()
+}
+
 /// Swaps that need no capture: a block of a listed length is hashed, and on a match our shape is
 /// fitted into a copy of it there and then. The corner half comes first and gives the triangle
 /// half its corner count; a triangle half seen before its corners stays stock that time.
@@ -395,15 +403,23 @@ pub(super) struct Lazy {
 }
 impl Lazy {
     pub(super) fn add(&mut self, p: &Part, s: Stock) -> R<()> {
+        self.add_planned(p, s, grow::plan(p))
+    }
+    /// As [`Lazy::add`], with the part's plan made beforehand (off the game's thread).
+    pub(super) fn add_planned(&mut self, p: &Part, s: Stock, plan: R<grow::Plan>) -> R<()> {
         if p.target != s.target {
             return Err("target changed");
+        }
+        // A part over what a grown part can hold is over any stock part too: said, not kept.
+        if let Err(e @ ("too many clusters for one part (at most 2048)" | "part too big: at most about 65,000 corners and triangles")) = plan {
+            return Err(e);
         }
         let pair = self.corners.len();
         self.corners.push(AtomicUsize::new(0));
         self.failed.push(false.into());
         self.armed.add();
         self.armed_big.add();
-        self.big.push(Big { plan: grow::plan(p).ok(), ..Big::default() });
+        self.big.push(Big { plan: plan.ok(), ..Big::default() });
         for (key, corners) in [(s.target.vertices, true), (s.target.indices, false)] {
             self.halves.push(Half {
                 key,
@@ -451,8 +467,14 @@ impl Lazy {
     pub(super) fn shapes(&self) -> Vec<super::bounds::Shape> {
         self.big
             .iter()
-            .filter_map(|b| b.corners.get().and_then(Option::as_ref))
-            .filter_map(|(g, _, _)| super::bounds::Shape::of(g.bytes()))
+            .enumerate()
+            .filter_map(|(i, b)| Some((i, b, b.corners.get().and_then(Option::as_ref)?)))
+            .filter_map(|(_, b, (g, _, _))| {
+                let mut s = super::bounds::Shape::of(g.bytes())?;
+                // Made with the part's plan, off the game's thread: nothing is built here.
+                s.pieces = b.plan.as_ref().map(|p| p.pieces.clone()).unwrap_or_default();
+                Some(s)
+            })
             .collect()
     }
     /// The corner half grown, if the part's table holds the stock corner count and its planes.

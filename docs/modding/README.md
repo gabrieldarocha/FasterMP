@@ -84,7 +84,7 @@ the map, and making people or props.
   the server. Memory ends at 64 MiB in a game and 256 MiB on the server.
 - A player may send 60 events or commands at once and then 20 a second. The
   rest are dropped. Don't send one each frame.
-- Scripts, pages and pictures a player downloads can be 6 MiB a resource.
+- Scripts, pages and pictures a player downloads can be 6 MiB a resource, with maps and models on top up to 24 MiB in all.
 - `spawn_car` needs the model's hash, 64 bits in hex. The built-in
   [`car`](../../apps/sixm-server/resources/car/server.luau) resource has a list to start from.
 

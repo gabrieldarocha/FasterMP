@@ -1037,7 +1037,7 @@ impl Placed {
         self.dressing.retain(|ped, _| {
             let keep = here.contains(ped);
             if !keep {
-                crate::outfit::cancel_ped(*ped);
+                crate::outfit::retire_look(*ped);
             }
             keep
         });
@@ -1107,7 +1107,7 @@ impl Placed {
     /// Nothing more goes on the people that are going.
     fn undress(&mut self) {
         for ped in std::mem::take(&mut self.dressing).into_keys() {
-            crate::outfit::cancel_ped(ped);
+            crate::outfit::retire_look(ped);
         }
         crate::outfit::set_placed(HashSet::new());
     }

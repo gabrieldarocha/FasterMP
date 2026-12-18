@@ -764,6 +764,27 @@ impl Client {
         )
     }
 
+    /// A game from before [`crate::world::BIG_BUNDLES`].
+    #[cfg(test)]
+    pub(crate) fn connect_without_big_bundles(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::BIG_BUNDLES),
+            },
+            Ways::usual(),
+            None,
+        )
+    }
+
     /// A game from before [`crate::world::PHONE_HELD`].
     #[cfg(test)]
     pub(crate) fn connect_without_phone(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {

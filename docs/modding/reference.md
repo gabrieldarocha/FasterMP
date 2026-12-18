@@ -6,7 +6,7 @@ Each resource has a separate VM per side. Client: 64 MiB and 100 ms per guarded 
 
 ## Manifest
 
-Make a folder with 1–48 ASCII letters, digits, hyphens or underscores. Its `resource.toml` takes only the keys below. Use relative paths inside that folder, no parent steps. Lists default to empty; scripts load in list order. Only package public data: every joining client can receive it. Client bundles are cached by hash. The [bundle size](../../crates/larp-net/src/proto.rs) counts file paths and stored contents, including encoded assets and metadata: 6 MiB maximum, not 6 MiB per file.
+Make a folder with 1–48 ASCII letters, digits, hyphens or underscores. Its `resource.toml` takes only the keys below. Use relative paths inside that folder, no parent steps. Lists default to empty; scripts load in list order. Only package public data: every joining client can receive it. Client bundles are cached by hash. The [bundle size](../../crates/larp-net/src/proto.rs) counts file paths and stored contents, including encoded assets and metadata: 24 MiB maximum, not 24 MiB per file. Everything but maps and models must stay within 6 MiB: games from before larger bundles get the resource without its models (and its maps, if still over 6 MiB).
 
 | Key | Type and effect | Example |
 |---|---|---|

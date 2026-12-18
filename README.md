@@ -2,6 +2,8 @@
 
 FasterMP (previously SixM) is a multiplayer mod for PC runners: Larp, VODKA and most others. Join a server, see each other, drive, fight and talk together. Each server's game is made of **resources**: Luau scripts the server sends its players. So anyone can host a server and make their own game mode.
 
+**⭐ Like FasterMP? Star it on GitHub** with the ⭐ Star button at the top of this page. Stars are how mod lists rank projects, so each one helps new players find us.
+
 **Community:** join us on Fluxer at **https://fluxer.gg/5G405E0X** for help, bug reports, servers to play on and news of new builds.
 
 FasterMP isn't tied to one runner. It loads into any runner with a mod loader: Larp and its forks (LarpCity, larp-amd, Frontier, Nerr, Neo, MiniXS...), VODKA, Jaxe, Darner, ReVIctory, OceanDrive and more. Runners without a mod loader (CNF Larp, Gimzzy) can't run it. No runner is part of this repository. FasterMP is independent and not affiliated with Rockstar Games, Take-Two Interactive or FiveM.

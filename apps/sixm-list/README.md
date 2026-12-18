@@ -1,8 +1,11 @@
 # sixm-list: the server browser
 
 Live at **https://sixm-servers.vercel.app** (Vercel project `sixm-servers`, Upstash Redis for the
-listings). `sixm-server --list` and the game use it by default. Redeploy with `vercel deploy
---prod` from this folder. `.env.local` here holds the project's tokens: never commit or show it.
+listings). `sixm-server --list` and the game use it by default. A change to this folder on `main`
+goes live by itself once the server list tests pass (`.github/workflows/site.yml`): the new version is
+checked on its own address first, and the live site is only replaced if it answers. A failed check leaves
+the live site as it was; `vercel rollback` goes back. By hand: `vercel deploy --prod` from this folder.
+`.env.local` here holds the project's tokens: never commit or show it.
 
 The FasterMP website: servers list themselves here and players find and join them, plus the API
 both use. It is a Next.js app (App Router, static pages):

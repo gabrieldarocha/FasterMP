@@ -1460,6 +1460,32 @@ mod tests {
         handle.stop_resource("big");
         events(&a, 100);
 
+        // A resource with files for older games: this game gets the whole one, an older game the
+        // legacy one, each told and fetched its own.
+        let mut lf = std::collections::BTreeMap::new();
+        lf.insert("client.luau".to_owned(), "print('old')".to_owned());
+        let legacy = Bundle::new("big", vec!["client.luau".into()], lf);
+        handle.start_resource_with_legacy(big.clone(), Some(legacy.clone()));
+        let old = Client::connect_without_big_bundles(&server.addr.to_string(), "old", Identity::generate().unwrap()).unwrap();
+        let e = events(&a, 300);
+        assert!(e.contains(&Event::Started(big.reference())), "{e:?}");
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            seen.extend(events(&old, 100));
+            if !seen.is_empty() { break; }
+        }
+        old.fetch("big");
+        for _ in 0..20 {
+            seen.extend(events(&old, 100));
+            if seen.iter().any(|e| matches!(e, Event::Bundle(_))) { break; }
+        }
+        assert!(seen.iter().any(|e| matches!(e, Event::Bundle(b) if *b == legacy)), "{seen:?}");
+        assert!(seen.iter().any(|e| matches!(e, Event::Resources(r) if r.contains(&legacy.reference()))), "{seen:?}");
+        assert!(!seen.iter().any(|e| matches!(e, Event::Bundle(b) if *b == big)));
+        old.close();
+        handle.stop_resource("big");
+        events(&a, 100);
+
         // A changed resource and a stopped one reach those in.
         let mut files = bundle.files.clone();
         files.insert("client.luau".into(), "print('changed')".into());
@@ -2736,7 +2762,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false

@@ -9,7 +9,8 @@ const MAX_FILES: usize = sixm_script::content::MAX_MODELS;
 const MAX_BYTES: usize = sixm_script::content::MAX_MODEL_BYTES;
 const MAX_PARTS: usize = 64;
 const MAX_CORNERS: usize = 65_535;
-const MAX_FACES: usize = 131_072;
+/// What one grown part can hold in the game (16-bit cluster starts).
+const MAX_FACES: usize = 65_535;
 const MAX_STOCK: u32 = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -52,7 +53,7 @@ fn check(p: &Part) -> Result<(), &'static str> {
         return Err("low/high must be a finite box");
     }
     if !(3..=MAX_CORNERS).contains(&p.corners.len()) || !(1..=MAX_FACES).contains(&p.faces.len()) {
-        return Err("expected 3..65535 corners and 1..131072 faces");
+        return Err("expected 3..65535 corners and 1..65535 faces (what one part can hold in the game)");
     }
     for c in &p.corners {
         // Outside the stock part's box a part goes in grown, with a box of its own (the player's
@@ -93,7 +94,92 @@ fn validate(text: &str) -> Result<usize, String> {
     Ok(model.parts.len())
 }
 
-pub(super) fn load(dir: &Path, m: &Manifest) -> Result<BTreeMap<String, String>, String> {
+/// A model of a name of its own ([`super::names`]): its shape per detail level, no stock part.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Named {
+    version: u8,
+    name: String,
+    parts: Vec<NamedPart>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedPart {
+    #[serde(default)]
+    lod: u8,
+    corners: Vec<[f32; 6]>,
+    faces: Vec<[u32; 3]>,
+}
+
+impl Named {
+    fn read(text: &str) -> Result<Option<Named>, String> {
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if v.get("name").is_none() {
+            return Ok(None);
+        }
+        let n: Named = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if n.version != 1 {
+            return Err("expected model version 1".into());
+        }
+        if !super::names::valid(&n.name) {
+            return Err("name must be 1-48 of a-z, 0-9 and _".into());
+        }
+        if !(1..=4).contains(&n.parts.len()) || n.parts.iter().any(|p| p.lod > 3) {
+            return Err("a named model has 1..4 parts, lod 0..3".into());
+        }
+        let mut lods: Vec<u8> = n.parts.iter().map(|p| p.lod).collect();
+        lods.sort_unstable();
+        lods.dedup();
+        if lods.len() != n.parts.len() {
+            return Err("a lod listed twice".into());
+        }
+        Ok(Some(n))
+    }
+    /// The box of its finest part.
+    fn shape(&self) -> ([f32; 3], [f32; 3]) {
+        let p = self.parts.iter().min_by_key(|p| p.lod).expect("1..4 parts");
+        let mut b = ([f32::MAX; 3], [f32::MIN; 3]);
+        for c in &p.corners {
+            for k in 0..3 {
+                b.0[k] = b.0[k].min(c[k]);
+                b.1[k] = b.1[k].max(c[k]);
+            }
+        }
+        b
+    }
+    /// The ordinary model file for `donor`: its finest part of each detail level gets the shape
+    /// of that level (or the nearest finer one), every other part of the donor nothing.
+    fn for_donor(&self, donor: &super::names::Donor) -> String {
+        let nothing = (vec![[0f32, 0., 0., 0., 0., 1.]; 3], vec![[0u32, 1, 2]]);
+        let parts: Vec<serde_json::Value> = donor
+            .parts
+            .iter()
+            .map(|d| {
+                let first = donor.parts.iter().filter(|o| o.lod == d.lod).map(|o| o.part).min() == Some(d.part);
+                let shape = first.then(|| {
+                    self.parts
+                        .iter()
+                        .filter(|p| p.lod <= d.lod)
+                        .max_by_key(|p| p.lod)
+                        .or_else(|| self.parts.iter().min_by_key(|p| p.lod))
+                        .map(|p| (p.corners.clone(), p.faces.clone()))
+                });
+                let (corners, faces) = shape.flatten().unwrap_or_else(|| nothing.clone());
+                serde_json::json!({
+                    "part": d.part, "lod": d.lod, "low": d.low, "high": d.high,
+                    "points": [d.points.0, d.points.1], "triangles": [d.triangles.0, d.triangles.1],
+                    "corners": corners, "faces": faces,
+                })
+            })
+            .collect();
+        serde_json::json!({"version": 1, "parts": parts}).to_string()
+    }
+}
+
+/// The resource's model files, as every player's game gets them, and its model names with the
+/// keys they stand for.
+pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap<String, String>, BTreeMap<String, u64>), String> {
     if m.models.len() > MAX_FILES {
         return Err(format!("at most {MAX_FILES} model files per resource"));
     }
@@ -112,16 +198,41 @@ pub(super) fn load(dir: &Path, m: &Manifest) -> Result<BTreeMap<String, String>,
         }
     }
     let mut files = BTreeMap::new();
+    let mut named = Vec::new();
     let mut remaining = MAX_BYTES;
     for p in &m.models {
-        let bytes = super::bounded_file(dir, p, remaining, "models exceed 2 MiB per resource")
+        let bytes = super::bounded_file(dir, p, remaining, "models exceed 16 MiB per resource")
             .map_err(|e| format!("{p}: {e}"))?;
         remaining -= bytes.len();
         let text = String::from_utf8(bytes).map_err(|e| format!("{p}: {e}"))?;
-        validate(&text).map_err(|e| format!("{p}: {e}"))?;
-        files.insert(p.clone(), text);
+        match Named::read(&text).map_err(|e| format!("{p}: {e}"))? {
+            Some(n) => {
+                if named.iter().any(|(_, o): &(String, Named)| o.name == n.name) {
+                    return Err(format!("{p}: model name {:?} used twice", n.name));
+                }
+                named.push((p.clone(), n));
+            }
+            None => {
+                validate(&text).map_err(|e| format!("{p}: {e}"))?;
+                files.insert(p.clone(), text);
+            }
+        }
     }
-    Ok(files)
+    let mut names = BTreeMap::new();
+    if !named.is_empty() {
+        let shapes: Vec<_> = named.iter().map(|(_, n)| (n.name.clone(), n.shape())).collect();
+        let donors = super::names::assign(resource, &shapes)?;
+        for ((p, n), d) in named.iter().zip(donors) {
+            let text = n.for_donor(d);
+            validate(&text).map_err(|e| format!("{p}: {e}"))?;
+            if text.len() > MAX_BYTES {
+                return Err(format!("{p}: models exceed 16 MiB per resource"));
+            }
+            files.insert(p.clone(), text);
+            names.insert(n.name.clone(), u64::from_str_radix(d.key.trim_start_matches("0x"), 16).unwrap_or(0));
+        }
+    }
+    Ok((files, names))
 }
 
 #[cfg(test)]
@@ -163,19 +274,19 @@ mod tests {
         let path = "models/kiosk.model.json";
         let mut m = Manifest { models: vec![path.into(), "models/Kiosk.model.json".into()], ..Default::default() };
         let dir = Path::new("missing");
-        assert!(load(dir, &m).unwrap_err().contains("duplicate"));
+        assert!(load("t", dir, &m).unwrap_err().contains("duplicate"));
         m.models.pop();
         m.files.push(path.into());
-        assert!(load(dir, &m).unwrap_err().contains("models-only"));
+        assert!(load("t", dir, &m).unwrap_err().contains("models-only"));
         m.client_scripts.push("client.luau".into());
-        assert!(load(dir, &m).unwrap_err().contains("duplicate"));
+        assert!(load("t", dir, &m).unwrap_err().contains("duplicate"));
         m.files.clear();
         for p in ["../a.model.json", "models/a.json", "maps/a.model.json"] {
             m.models = vec![p.into()];
-            assert!(load(dir, &m).unwrap_err().contains("expected models/"));
+            assert!(load("t", dir, &m).unwrap_err().contains("expected models/"));
         }
         m.models = vec![path.into(); MAX_FILES + 1];
-        assert!(load(dir, &m).unwrap_err().contains("at most"));
+        assert!(load("t", dir, &m).unwrap_err().contains("at most"));
     }
 
     #[test]
@@ -200,5 +311,59 @@ mod tests {
         m.files = vec![sixm_script::content::INDEX.into()];
         assert!(super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap_err().contains("reserved"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_games_get_the_bundle_without_models_past_their_limit() {
+        let dir = std::env::temp_dir().join(format!("sixm-legacy-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(dir.join("client.luau"), "print(1)").unwrap();
+        // A small model: everyone gets the same files.
+        std::fs::write(dir.join("models/small.model.json"), data()).unwrap();
+        let m = Manifest { models: vec!["models/small.model.json".into()], client_scripts: vec!["client.luau".into()], ..Default::default() };
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        assert!(super::super::legacy_bundle(&bundle, &m, false).is_none());
+        // Past 2 MiB of models: older games get the script and no models.
+        let big = format!("{}{}", data(), " ".repeat(2_200_000));
+        assert!(big.len() > 2 * 1024 * 1024);
+        std::fs::write(dir.join("models/small.model.json"), &big).unwrap();
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        let legacy = super::super::legacy_bundle(&bundle, &m, false).expect("a legacy bundle");
+        assert!(legacy.files.contains_key("client.luau") && !legacy.files.contains_key("models/small.model.json"));
+        assert!(legacy.is_whole() && legacy.hash != bundle.hash && legacy.size() <= larp_net::proto::LEGACY_BUNDLE);
+        assert!(sixm_script::content::declared(&legacy.files).map_or(true, |(maps, models)| maps.is_empty() && models.is_empty()));
+        // With a map: kept for older games, unless it places named models, whose model files
+        // they don't get (it would show the donors' stock props).
+        std::fs::create_dir_all(dir.join("maps")).unwrap();
+        std::fs::write(dir.join("maps/a.map.json"), r#"{"version":1,"objects":[{"model":"0x29d36e3922988b3d","pos":[0,0,0],"rotation":[0,0,0],"distance":150,"solid":true,"frozen":false}]}"#).unwrap();
+        let m = Manifest { maps: vec!["maps/a.map.json".into()], ..m };
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        let plain = super::super::legacy_bundle(&bundle, &m, false).expect("a legacy bundle");
+        assert!(plain.files.contains_key("maps/a.map.json") && !plain.files.contains_key("models/small.model.json"));
+        let named = super::super::legacy_bundle(&bundle, &m, true).expect("a legacy bundle");
+        assert!(!named.files.contains_key("maps/a.map.json") && named.files.contains_key("client.luau"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_named_model_is_its_donors_model() {
+        let text = r#"{"version":1,"name":"my_bench","parts":[
+            {"corners":[[0,0,0,0,0,1],[1.5,0,0,0,0,1],[0,1.5,3,0,0,1]],"faces":[[0,1,2]]}]}"#;
+        let n = Named::read(text).unwrap().expect("named");
+        let ([lx, _, _], [hx, _, hz]) = n.shape();
+        assert_eq!((lx, hx, hz), (0., 1.5, 3.));
+        let table = super::super::names::test_table();
+        let out = n.for_donor(&table[1]);
+        // An ordinary model file: both detail levels of the donor, its fingerprints, our shape.
+        assert_eq!(validate(&out), Ok(2));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["parts"][1]["lod"], 1);
+        assert_eq!(v["parts"][1]["corners"][1][0], 1.5);
+        assert_eq!(v["parts"][0]["points"][0], 2400);
+        // Ordinary files are not named; bad names and twice-listed lods are refused.
+        assert!(Named::read(&data()).unwrap().is_none());
+        assert!(Named::read(&text.replace("my_bench", "My Bench")).is_err());
+        assert!(Named::read(&text.replace("{\"corners\"", "{\"lod\":0,\"corners\"").replace("]]}]}", "]]},{\"corners\":[[0,0,0,0,0,1],[1,0,0,0,0,1],[0,1,0,0,0,1]],\"faces\":[[0,1,2]]}]}")).is_err());
     }
 }
