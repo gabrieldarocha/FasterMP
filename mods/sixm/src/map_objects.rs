@@ -44,11 +44,17 @@ pub(crate) const SCRIPT_ALL: usize = 2048;
 /// (sharing [`HIDES_MAX`] with map files).
 pub(crate) const SCRIPT_HIDES_PER_RESOURCE: usize = 64;
 /// Default streaming distance (m) when `prop.set` omits `distance`.
-pub(crate) const DEFAULT_DISTANCE: f32 = 150.0;
+pub(crate) const DEFAULT_DISTANCE: f64 = 150.0;
 /// The most in-place script prop transforms applied in one frame.
 const MOVE_A_FRAME: usize = 32;
+/// The most released models unloaded in one frame.
+const UNLOAD_A_FRAME: usize = 32;
+/// The most late-arrival specs probed in one look.
+const LATE_A_LOOK: usize = 16;
+/// How long a recently deleted object's guid stays barred from re-adoption.
+const DELETE_FOR: Duration = Duration::from_secs(10);
 /// The farthest from the origin on any axis an entry may sit (m).
-const REACH: f32 = 100_000.0;
+const REACH: f64 = 100_000.0;
 /// The side of a cell of the entries' grid (m): a look only goes through the cells within reach
 /// of the player and the entries in play, however many a map has.
 const CELL: f32 = 128.0;
@@ -114,7 +120,7 @@ pub(crate) struct HideSpec {
 }
 
 impl HideSpec {
-    pub(crate) fn new(model: u64, pos: [f32; 3], radius: f32) -> Result<Self, &'static str> {
+    pub(crate) fn new(model: u64, pos: [f64; 3], radius: f64) -> Result<Self, &'static str> {
         if model == 0 {
             return Err("prop.hide: model is a non-zero 16-hex-digit hash");
         }
@@ -126,8 +132,8 @@ impl HideSpec {
         }
         Ok(Self {
             model,
-            pos: pos.map(clean_zero),
-            radius,
+            pos: pos.map(|v| clean_zero(v as f32)),
+            radius: radius as f32,
         })
     }
 }
@@ -158,11 +164,11 @@ pub(crate) struct Spec {
 impl Spec {
     pub(crate) fn new(
         model: u64,
-        pos: [f32; 3],
-        rotation: [f32; 3],
+        pos: [f64; 3],
+        rotation: [f64; 3],
         solid: bool,
         frozen: bool,
-        distance: f32,
+        distance: f64,
     ) -> Result<Self, &'static str> {
         if model == 0 {
             return Err("prop.set: model is a non-zero 16-hex-digit hash");
@@ -178,11 +184,11 @@ impl Spec {
         }
         Ok(Self {
             model,
-            pos: pos.map(clean_zero),
-            rotation: rotation.map(clean_zero),
+            pos: pos.map(|v| clean_zero(v as f32)),
+            rotation: rotation.map(|v| clean_zero(v as f32)),
             solid,
             frozen,
-            distance,
+            distance: distance as f32,
         })
     }
 }
@@ -216,9 +222,23 @@ enum State {
         at: Instant,
         pos: [f32; 3],
     },
-    Shown(Guid),
+    /// In the game, together with the last `frozen`/`solid` flags written to it.
+    Shown {
+        guid: Guid,
+        frozen: bool,
+        solid: bool,
+    },
     /// The game has no such model: never asked for.
     Refused,
+}
+
+impl State {
+    fn guid(self) -> Option<Guid> {
+        match self {
+            Self::Shown { guid, .. } => Some(guid),
+            _ => None,
+        }
+    }
 }
 
 struct Entry {
@@ -244,7 +264,9 @@ struct Placer {
     late: Vec<(Spec, Instant)>,
     /// Objects removed or replaced by `prop.clear` / `prop.set`, deleted on the next ticks.
     delete_guids: Vec<Guid>,
-    /// Models released by `prop.clear` / `prop.set`, unloaded on the next tick.
+    /// Objects already sent to `DELETE_OBJECT` whose asynchronous teardown may still be in flight.
+    deleting: Vec<(Guid, Instant)>,
+    /// Models released by `prop.clear` / `prop.set` / leaving sweeps, unloaded on the next ticks.
     unload_models: Vec<u64>,
     /// Active hides removed or replaced by `prop.unhide` / `prop.hide`, taken back on the next ticks.
     unhide_queue: Vec<HideSpec>,
@@ -256,6 +278,8 @@ struct Placer {
     hide_from: usize,
     /// Where bounded in-place script moves go on from (round-robin fairness).
     move_from: usize,
+    /// Where bounded late-object sweeps go on from.
+    late_from: usize,
     /// Entry indices by cell ([`CELL`]), and the farthest any entry is wanted from (m).
     grid: std::collections::HashMap<(i32, i32), Vec<u32>>,
     reach: f32,
@@ -263,9 +287,11 @@ struct Placer {
     live: Vec<usize>,
     /// Indices into `entries` with `key.is_some()`, so script lookups never scan map files.
     script_idx: Vec<usize>,
-    /// The entries changed (added, removed, or moved across cells): the grid and live list are made again.
-    dirty: bool,
-    /// `entries` shrank: rebuild `script_idx` before the next script lookup.
+    /// Grid cells or max reach changed: rebuild `grid` on the next `look()` (never in `flush_pending`).
+    grid_dirty: bool,
+    /// `entries` shrank via `retain`: rebuild `live` before the next frame's moves or look.
+    live_dirty: bool,
+    /// `entries` shrank via `retain`: rebuild `script_idx` before the next script lookup.
     script_dirty: bool,
     /// At least one `Shown` entry has `transform_dirty == true`.
     pending_moves: bool,
@@ -273,6 +299,16 @@ struct Placer {
 
 fn cell_of(pos: [f32; 3]) -> (i32, i32) {
     ((pos[0] / CELL).floor() as i32, (pos[1] / CELL).floor() as i32)
+}
+
+fn rebuild_live(p: &mut Placer) {
+    p.live.clear();
+    for (i, e) in p.entries.iter().enumerate() {
+        if in_play(e.state) {
+            p.live.push(i);
+        }
+    }
+    p.live_dirty = false;
 }
 
 /// The grid, live list and script index made again from the entries.
@@ -291,7 +327,8 @@ fn index(p: &mut Placer) {
             p.script_idx.push(i);
         }
     }
-    p.dirty = false;
+    p.grid_dirty = false;
+    p.live_dirty = false;
     p.script_dirty = false;
 }
 
@@ -308,14 +345,41 @@ fn ensure_script_idx(p: &mut Placer) {
     p.script_dirty = false;
 }
 
+fn queue_unload(unload_models: &mut Vec<u64>, model: u64) {
+    if !unload_models.contains(&model) {
+        unload_models.push(model);
+    }
+}
+
+fn model_in_use_in(entries: &[Entry], indices: &[usize], model: u64, skip: Option<usize>) -> bool {
+    indices.iter().any(|&j| {
+        Some(j) != skip && {
+            let e = &entries[j];
+            e.spec.model == model && matches!(e.state, State::Loading(_) | State::Asked { .. })
+        }
+    })
+}
+
+fn model_in_use(p: &Placer, model: u64, skip: Option<usize>) -> bool {
+    if !p.live_dirty {
+        model_in_use_in(&p.entries, &p.live, model, skip)
+    } else {
+        p.entries.iter().enumerate().any(|(j, e)| {
+            Some(j) != skip
+                && e.spec.model == model
+                && matches!(e.state, State::Loading(_) | State::Asked { .. })
+        })
+    }
+}
+
 fn retire_entry_state(p: &mut Placer, state: State, spec: Spec, now: Instant) {
     match state {
-        State::Shown(g) => p.delete_guids.push(g),
+        State::Shown { guid, .. } => p.delete_guids.push(guid),
         State::Asked { pos, .. } => {
             p.late.push((Spec { pos, ..spec }, now));
-            p.unload_models.push(spec.model);
+            queue_unload(&mut p.unload_models, spec.model);
         }
-        State::Loading(_) => p.unload_models.push(spec.model),
+        State::Loading(_) => queue_unload(&mut p.unload_models, spec.model),
         State::Away | State::Wait(_) | State::Refused => {}
     }
 }
@@ -350,20 +414,27 @@ impl Placer {
                 self.entries[idx].spec = spec;
                 self.entries[idx].transform_dirty = false;
                 retire_entry_state(self, old_state, old_spec, now);
-                self.dirty = true;
+                if cell_of(old_spec.pos) != cell_of(spec.pos) || old_spec.distance != spec.distance
+                {
+                    self.grid_dirty = true;
+                }
                 return Ok(());
             }
             // Same model: update in place without deleting/respawning a live object.
             self.entries[idx].spec = spec;
             if cell_of(old_spec.pos) != cell_of(spec.pos) || old_spec.distance != spec.distance {
-                self.dirty = true;
+                self.grid_dirty = true;
             }
+            let transform_changed = old_spec.pos != spec.pos
+                || old_spec.rotation != spec.rotation
+                || old_spec.solid != spec.solid
+                || old_spec.frozen != spec.frozen;
             match self.entries[idx].state {
-                State::Shown(_) => {
+                State::Shown { .. } if transform_changed => {
                     self.entries[idx].transform_dirty = true;
                     self.pending_moves = true;
                 }
-                State::Wait(_) if old_spec.pos != spec.pos => {
+                State::Wait(_) if dist(old_spec.pos, v3(spec.pos)) > FIND_WITHIN => {
                     self.entries[idx].state = State::Away;
                 }
                 // `Asked` keeps its original `pos` so `made()` still finds the object
@@ -379,13 +450,18 @@ impl Placer {
         if self.script_idx.len() >= SCRIPT_ALL {
             return Err("prop.set: at most 2048 props in all");
         }
-        let active_all = self
-            .entries
-            .iter()
-            .filter(|e| !(e.key.is_none() && leaves(&self.leaving, &e.owner, e.generation)))
-            .count();
-        if active_all >= ALL {
-            return Err("prop.set: map object limit reached");
+        if self.entries.len() >= ALL {
+            let active_all = if self.leaving.is_empty() {
+                self.entries.len()
+            } else {
+                self.entries
+                    .iter()
+                    .filter(|e| !(e.key.is_none() && leaves(&self.leaving, &e.owner, e.generation)))
+                    .count()
+            };
+            if active_all >= ALL {
+                return Err("prop.set: map object limit reached");
+            }
         }
         let idx = self.entries.len();
         self.entries.push(Entry {
@@ -397,23 +473,42 @@ impl Placer {
             transform_dirty: false,
         });
         self.script_idx.push(idx);
-        self.dirty = true;
+        if !self.grid_dirty {
+            self.grid.entry(cell_of(spec.pos)).or_default().push(idx as u32);
+            self.reach = self.reach.max(spec.distance + KEEP_BEYOND);
+        }
         Ok(())
     }
 
     fn clear_script_prop(&mut self, owner: &str, id: IdRef<'_>, now: Instant) -> bool {
         ensure_script_idx(self);
-        let found = self.script_idx.iter().copied().find(|&idx| {
+        let Some(pos) = self.script_idx.iter().position(|&idx| {
             let e = &self.entries[idx];
             e.owner == owner && e.key.as_ref().is_some_and(|k| id.is(k))
-        });
-        let Some(idx) = found else {
+        }) else {
             return false;
         };
+        let idx = self.script_idx.swap_remove(pos);
         let removed = self.entries.swap_remove(idx);
+        let last = self.entries.len();
+        // Keep `script_idx` and `live` valid in O(script_idx + live) without rescanning `entries`.
+        if idx != last {
+            if self.entries[idx].key.is_some()
+                && let Some(slot) = self.script_idx.iter_mut().find(|slot| **slot == last)
+            {
+                *slot = idx;
+            }
+            if !self.live_dirty {
+                self.live.retain(|&i| i != idx);
+                if let Some(slot) = self.live.iter_mut().find(|slot| **slot == last) {
+                    *slot = idx;
+                }
+            }
+        } else if !self.live_dirty {
+            self.live.retain(|&i| i != idx);
+        }
         retire_entry_state(self, removed.state, removed.spec, now);
-        self.dirty = true;
-        self.script_dirty = true;
+        self.grid_dirty = true;
         true
     }
 
@@ -434,7 +529,8 @@ impl Placer {
         for (state, spec) in to_retire {
             retire_entry_state(self, state, spec, now);
         }
-        self.dirty = true;
+        self.grid_dirty = true;
+        self.live_dirty = true;
         self.script_dirty = true;
         true
     }
@@ -461,6 +557,7 @@ impl Placer {
             }
         }
         if let Some(i) = existing {
+            self.unhide_queue.retain(|q| *q != spec);
             if self.hides[i].spec == spec {
                 return Ok(());
             }
@@ -478,6 +575,7 @@ impl Placer {
         if active_all >= HIDES_MAX {
             return Err("prop.hide: at most 1024 hides in all");
         }
+        self.unhide_queue.retain(|q| *q != spec);
         self.hides.push(Hide {
             owner: owner.to_owned(),
             generation: 0,
@@ -737,7 +835,7 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
             state: State::Away,
             transform_dirty: false,
         }));
-        p.dirty = true;
+        p.grid_dirty = true;
     });
 }
 
@@ -777,15 +875,11 @@ pub fn release(owner: &str) {
 
 /// The player leaves the server: every object goes and every hide is taken
 /// back, now. Requests still open are given up: their models released, and an
-/// object that turns up for one later is deleted (the late list outlives this).
+/// object that turns up for one later is deleted (the late and deleting lists outlive this).
 pub fn clear(m: &Mod) {
     let now = Instant::now();
     let (shown, hidden, models): (Vec<Guid>, Vec<HideSpec>, Vec<u64>) = with(|p| {
-        let mut g: Vec<Guid> = p
-            .entries
-            .iter()
-            .filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None })
-            .collect();
+        let mut g: Vec<Guid> = p.entries.iter().filter_map(|e| e.state.guid()).collect();
         g.extend(p.delete_guids.drain(..));
         let mut h: Vec<HideSpec> = p
             .hides
@@ -798,8 +892,10 @@ pub fn clear(m: &Mod) {
             .entries
             .iter()
             .filter(|e| matches!(e.state, State::Asked { .. } | State::Loading(_)));
-        let mut models: Vec<u64> = open.clone().map(|e| e.spec.model).collect();
+        let mut models: Vec<u64> = open.map(|e| e.spec.model).collect();
         models.extend(p.unload_models.drain(..));
+        models.sort_unstable();
+        models.dedup();
         let mut late = std::mem::take(&mut p.late);
         late.extend(p.entries.iter().filter_map(|e| {
             if let State::Asked { pos, .. } = e.state {
@@ -808,7 +904,11 @@ pub fn clear(m: &Mod) {
                 None
             }
         }));
-        *p = Placer { late, ..Placer::default() };
+        let mut deleting = std::mem::take(&mut p.deleting);
+        for &guid in &g {
+            record_deleting(&mut deleting, guid, now);
+        }
+        *p = Placer { late, deleting, ..Placer::default() };
         (g, h, models)
     });
     for g in shown {
@@ -820,6 +920,20 @@ pub fn clear(m: &Mod) {
     for model in models {
         unload(m, model);
     }
+}
+
+fn record_deleting(deleting: &mut Vec<(Guid, Instant)>, g: Guid, now: Instant) {
+    if !deleting.iter().any(|(d, _)| *d == g) {
+        if deleting.len() >= SHOWN_MAX * 2 {
+            deleting.remove(0);
+        }
+        deleting.push((g, now));
+    }
+}
+
+fn delete_now(m: &Mod, deleting: &mut Vec<(Guid, Instant)>, g: Guid, now: Instant) {
+    world::delete_object(m, g);
+    record_deleting(deleting, g, now);
 }
 
 /// The game's call takes the hide's sphere as (place, radius) and a last flag
@@ -871,20 +985,51 @@ fn at(m: &Mod, g: Guid) -> Option<Vector3> {
     game::coords(m, g)
 }
 
-/// Nothing of `s`'s model within [`FIND_WITHIN`] of its place, other than the map's own objects
-/// (`taken`) of other entries: only then is an object asked for there, so what turns up
-/// afterwards is the one asked for and never another feature's prop. The game's search goes by
-/// size as well, so its answer is checked against where the object really is.
-fn site_empty(m: &Mod, s: &Spec, taken: &[Guid]) -> bool {
-    match closest(m, s) {
-        Some(g) if g == Guid::NONE || taken.contains(&g) => true,
-        Some(g) => at(m, g).is_some_and(|v| dist(s.pos, v) > FIND_WITHIN),
-        None => false,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Site {
+    Empty,
+    /// Only a recently deleted object of ours stands within [`FIND_WITHIN`]: retry next look.
+    Deleting,
+    Occupied,
+}
+
+fn classify_site(
+    closest_guid: Option<Guid>,
+    closest_pos: impl FnOnce(Guid) -> Option<Vector3>,
+    target_pos: [f32; 3],
+    shown: &[Guid],
+    doomed: &[Guid],
+) -> Site {
+    match closest_guid {
+        Some(g) if g == Guid::NONE || shown.contains(&g) => Site::Empty,
+        Some(g) if doomed.contains(&g) => {
+            if closest_pos(g).is_some_and(|v| dist(target_pos, v) > FIND_WITHIN) {
+                Site::Empty
+            } else {
+                Site::Deleting
+            }
+        }
+        Some(g) => {
+            if closest_pos(g).is_some_and(|v| dist(target_pos, v) > FIND_WITHIN) {
+                Site::Empty
+            } else {
+                Site::Occupied
+            }
+        }
+        None => Site::Occupied,
     }
 }
 
+/// Nothing of `s`'s model within [`FIND_WITHIN`] of its place, other than the map's own objects
+/// (`shown`) of other entries: only then is an object asked for there, so what turns up
+/// afterwards is the one asked for and never another feature's prop. If the closest object is one
+/// of ours currently being deleted (`doomed`), wait one look rather than taking a 5 s backoff.
+fn site_status(m: &Mod, s: &Spec, shown: &[Guid], doomed: &[Guid]) -> Site {
+    classify_site(closest(m, s), |g| at(m, g), s.pos, shown, doomed)
+}
+
 /// The object made for `s`, once the game has it: ours, an object of its model, loose, near its
-/// place, and none of `taken`. Asked for only on an empty site (see [`site_empty`]).
+/// place, and none of `taken` (which includes both `Shown` and doomed/deleting guids).
 fn made(m: &Mod, s: &Spec, taken: &[Guid]) -> Option<Guid> {
     let g = closest(m, s)?;
     if g == Guid::NONE || taken.contains(&g) {
@@ -931,34 +1076,60 @@ fn unload(m: &Mod, model: u64) {
     m.call(n::SET_MODEL_AS_NO_LONGER_NEEDED, &Args::new().u64(model));
 }
 
-/// Applies position, rotation, freeze and collision to an already-created object.
-fn apply_transform(m: &Mod, g: Guid, s: &Spec) {
-    m.call(n::SET_ENTITY_COORDS_NO_OFFSET, &Args::new().guid(g).vector(v3(s.pos)).bool(false).bool(false).bool(false));
+/// Moves and rotates an existing object with exact native slot counts
+/// (`SET_ENTITY_COORDS_NO_OFFSET`: 8 slots `v v i i i f`; `SET_ENTITY_ROTATION`: 6 slots).
+fn apply_coords_rot(m: &Mod, g: Guid, s: &Spec) {
+    m.call(
+        n::SET_ENTITY_COORDS_NO_OFFSET,
+        &Args::new()
+            .guid(g)
+            .vector(v3(s.pos))
+            .bool(false)
+            .bool(false)
+            .int(0)
+            .float(0.0),
+    );
     world::set_rotation(m, g, v3(s.rotation));
-    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(g).bool(s.frozen));
-    m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(g).bool(s.solid).bool(false));
+}
+
+fn apply_frozen(m: &Mod, g: Guid, frozen: bool) {
+    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(g).bool(frozen));
+}
+
+/// `SET_ENTITY_COLLISION(Entity, bool, bool, bool)` (5 slots `v i i i`).
+fn apply_solid(m: &Mod, g: Guid, solid: bool) {
+    m.call(
+        n::SET_ENTITY_COLLISION,
+        &Args::new().guid(g).bool(solid).bool(false).bool(false),
+    );
 }
 
 /// Puts a new object exactly where and how its entry says, and keeps the
 /// game from tidying it away.
 fn settle(m: &Mod, g: Guid, s: &Spec) {
     m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(g).bool(true).bool(true));
-    apply_transform(m, g, s);
-    m.call(n::SET_MODEL_AS_NO_LONGER_NEEDED, &Args::new().u64(s.model));
+    apply_coords_rot(m, g, s);
+    apply_frozen(m, g, s.frozen);
+    apply_solid(m, g, s.solid);
 }
 
 /// Drains script-queued removals and applies bounded in-place moves every frame
 /// so dynamic gates and live editors feel immediate without stalling frames.
-fn flush_pending(m: &Mod, p: &mut Placer) {
+fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
     if !p.delete_guids.is_empty() {
         let n = p.delete_guids.len().min(ASK_A_LOOK * 8);
-        for g in p.delete_guids.drain(..n) {
-            world::delete_object(m, g);
+        let batch: Vec<Guid> = p.delete_guids.drain(..n).collect();
+        for g in batch {
+            delete_now(m, &mut p.deleting, g, now);
         }
     }
     if !p.unload_models.is_empty() {
-        for model in p.unload_models.drain(..) {
-            unload(m, model);
+        let n = p.unload_models.len().min(UNLOAD_A_FRAME);
+        let batch: Vec<u64> = p.unload_models.drain(..n).collect();
+        for model in batch {
+            if !model_in_use(p, model, None) {
+                unload(m, model);
+            }
         }
     }
     if !p.unhide_queue.is_empty() {
@@ -973,8 +1144,8 @@ fn flush_pending(m: &Mod, p: &mut Placer) {
     let Some(me) = game::player_ped(m).and_then(|ped| game::coords(m, ped)) else {
         return;
     };
-    if p.dirty {
-        index(p);
+    if p.live_dirty {
+        rebuild_live(p);
     }
     let live_len = p.live.len();
     if live_len == 0 {
@@ -985,7 +1156,6 @@ fn flush_pending(m: &Mod, p: &mut Placer) {
     let start = p.move_from % live_len;
     let mut moved = 0usize;
     let mut any_left = false;
-    let mut went_away = false;
     let mut advanced = 0usize;
     for k in 0..live_len {
         let pos = (start + k) % live_len;
@@ -995,7 +1165,7 @@ fn flush_pending(m: &Mod, p: &mut Placer) {
             advanced = k + 1;
             continue;
         }
-        let State::Shown(g) = e.state else {
+        let State::Shown { guid, frozen, solid } = e.state else {
             e.transform_dirty = false;
             advanced = k + 1;
             continue;
@@ -1008,17 +1178,26 @@ fn flush_pending(m: &Mod, p: &mut Placer) {
         moved += 1;
         advanced = k + 1;
         if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
-            world::delete_object(m, g);
+            delete_now(m, &mut p.deleting, guid, now);
             e.state = State::Away;
-            went_away = true;
+        } else if world::existence(m, guid) == Some(false) {
+            e.state = State::Away;
         } else {
-            apply_transform(m, g, &e.spec);
+            apply_coords_rot(m, guid, &e.spec);
+            if e.spec.frozen != frozen {
+                apply_frozen(m, guid, e.spec.frozen);
+            }
+            if e.spec.solid != solid {
+                apply_solid(m, guid, e.spec.solid);
+            }
+            e.state = State::Shown {
+                guid,
+                frozen: e.spec.frozen,
+                solid: e.spec.solid,
+            };
         }
     }
     p.move_from = (start + advanced) % live_len;
-    if went_away {
-        p.dirty = true;
-    }
     p.pending_moves = any_left;
 }
 
@@ -1026,9 +1205,13 @@ fn flush_pending(m: &Mod, p: &mut Placer) {
 /// every [`LOOK_EVERY`]: makes, finds, keeps and removes.
 pub fn tick(m: &Mod, now: Instant) {
     with(|p| {
-        flush_pending(m, p);
+        flush_pending(m, p, now);
         if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY)
-            || (p.entries.is_empty() && p.hides.is_empty() && p.leaving.is_empty() && p.late.is_empty())
+            || (p.entries.is_empty()
+                && p.hides.is_empty()
+                && p.leaving.is_empty()
+                && p.late.is_empty()
+                && p.deleting.is_empty())
         {
             return;
         }
@@ -1038,6 +1221,18 @@ pub fn tick(m: &Mod, now: Instant) {
 }
 
 fn look(m: &Mod, p: &mut Placer, now: Instant) {
+    // Prune completed or expired deletes before checking sites or late spawns.
+    if !p.deleting.is_empty() {
+        p.deleting.retain(|(_, since)| now.duration_since(*since) < DELETE_FOR);
+        let mut probed = 0usize;
+        p.deleting.retain(|&(g, _)| {
+            if probed >= CHECK_A_LOOK {
+                return true;
+            }
+            probed += 1;
+            world::existence(m, g) != Some(false)
+        });
+    }
     // Hides: the leaving ones taken back, then the rest kept near the player.
     let me = game::player_ped(m).and_then(|ped| game::coords(m, ped));
     let mut budget = HIDE_A_LOOK;
@@ -1085,30 +1280,39 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         let leaving = std::mem::take(&mut p.leaving);
         let mut gone = 0;
         let mut late = Vec::new();
+        let mut deleting = Vec::new();
+        let mut models = Vec::new();
         p.entries.retain(|e| {
             if !(e.key.is_none() && leaves(&leaving, &e.owner, e.generation)) {
                 return true;
             }
             match e.state {
-                State::Shown(g) => {
+                State::Shown { guid, .. } => {
                     if gone >= ASK_A_LOOK * 8 {
                         return true;
                     }
                     gone += 1;
-                    world::delete_object(m, g);
+                    deleting.push(guid);
                 }
                 // An object may still turn up for it: it's deleted then.
                 State::Asked { pos, .. } => {
                     late.push((Spec { pos, ..e.spec }, now));
-                    unload(m, e.spec.model);
+                    queue_unload(&mut models, e.spec.model);
                 }
-                State::Loading(_) => unload(m, e.spec.model),
+                State::Loading(_) => queue_unload(&mut models, e.spec.model),
                 _ => {}
             }
             false
         });
-        p.dirty = true;
+        for guid in deleting {
+            delete_now(m, &mut p.deleting, guid, now);
+        }
+        p.grid_dirty = true;
+        p.live_dirty = true;
         p.script_dirty = true;
+        for model in models {
+            queue_unload(&mut p.unload_models, model);
+        }
         p.late.extend(late);
         p.leaving = leaving
             .into_iter()
@@ -1119,19 +1323,48 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             })
             .collect();
     }
-    // Objects that turned up for requests given up on: deleted.
+    // Objects that turned up for requests given up on: bounded probe sweep per look.
     if !p.late.is_empty() {
-        let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-        p.late.retain(|(spec, since)| {
-            if let Some(g) = made(m, spec, &taken) {
-                world::delete_object(m, g);
-                return false;
+        p.late.retain(|(_, since)| now.duration_since(*since) < LATE_FOR);
+        let len = p.late.len();
+        if len > 0 {
+            if p.live_dirty {
+                rebuild_live(p);
             }
-            now.duration_since(*since) < LATE_FOR
-        });
+            let mut taken: Vec<Guid> = p
+                .live
+                .iter()
+                .filter_map(|&i| p.entries[i].state.guid())
+                .chain(p.delete_guids.iter().copied())
+                .chain(p.deleting.iter().map(|(g, _)| *g))
+                .collect();
+            let start = p.late_from % len;
+            let probes = len.min(LATE_A_LOOK);
+            let mut remove = Vec::new();
+            for k in 0..probes {
+                let idx = (start + k) % len;
+                let (spec, _) = p.late[idx];
+                if let Some(g) = made(m, &spec, &taken) {
+                    delete_now(m, &mut p.deleting, g, now);
+                    taken.push(g);
+                    remove.push(idx);
+                }
+            }
+            if !remove.is_empty() {
+                remove.sort_unstable();
+                for idx in remove.into_iter().rev() {
+                    p.late.swap_remove(idx);
+                }
+            }
+            p.late_from = if p.late.is_empty() {
+                0
+            } else {
+                (start + probes) % p.late.len()
+            };
+        }
     }
     let Some(me) = me else { return };
-    if p.dirty {
+    if p.grid_dirty || p.live_dirty {
         index(p);
     }
     let look = near(p, me);
@@ -1141,20 +1374,21 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
     for k in 0..len {
         let i = look[(p.check_from + k) % len.max(1)];
         let e = &mut p.entries[i];
-        let State::Shown(g) = e.state else { continue };
+        let State::Shown { guid, .. } = e.state else { continue };
         if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
-            world::delete_object(m, g);
+            delete_now(m, &mut p.deleting, guid, now);
             e.state = State::Away;
             e.transform_dirty = false;
         } else if checked < CHECK_A_LOOK {
             checked += 1;
-            if world::existence(m, g) == Some(false) {
+            if world::existence(m, guid) == Some(false) {
                 e.state = State::Away;
                 e.transform_dirty = false;
             }
         }
     }
     p.check_from = (p.check_from + CHECK_A_LOOK) % len.max(1);
+    let faded_in = world::screen_faded_in(m);
     // Asked or loading: found, loaded, or given up for a while. Asks this look, all told: at
     // most ASK_A_LOOK.
     let mut busy = 0;
@@ -1164,16 +1398,36 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         match p.entries[i].state {
             State::Asked { at, pos } => {
                 let asked_spec = Spec { pos, ..spec };
-                let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
+                let taken: Vec<Guid> = look
+                    .iter()
+                    .filter_map(|&j| p.entries[j].state.guid())
+                    .chain(p.delete_guids.iter().copied())
+                    .chain(p.deleting.iter().map(|(g, _)| *g))
+                    .collect();
                 if let Some(g) = made(m, &asked_spec, &taken) {
-                    settle(m, g, &spec);
-                    p.entries[i].state = State::Shown(g);
-                    p.entries[i].transform_dirty = false;
+                    if !in_reach(dist(spec.pos, me), spec.distance, true) {
+                        delete_now(m, &mut p.deleting, g, now);
+                        p.entries[i].state = State::Away;
+                        p.entries[i].transform_dirty = false;
+                    } else {
+                        settle(m, g, &spec);
+                        p.entries[i].state = State::Shown {
+                            guid: g,
+                            frozen: spec.frozen,
+                            solid: spec.solid,
+                        };
+                        p.entries[i].transform_dirty = false;
+                    }
+                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
+                        unload(m, spec.model);
+                    }
                 } else if now.duration_since(at) > MAKE_FOR {
                     m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking", p.entries[i].owner, spec.model, pos, MAKE_FOR.as_secs()));
                     p.late.push((asked_spec, now));
-                    unload(m, spec.model);
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
+                        unload(m, spec.model);
+                    }
                 } else {
                     busy += 1;
                 }
@@ -1181,26 +1435,45 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             State::Loading(since) => {
                 if !in_reach(dist(spec.pos, me), spec.distance, false) {
                     // Gone out of reach while it loaded.
-                    unload(m, spec.model);
                     p.entries[i].state = State::Away;
-                } else if asks >= ASK_A_LOOK || crowded(p, &look, i) {
+                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
+                        unload(m, spec.model);
+                    }
+                } else if !faded_in || asks >= ASK_A_LOOK || crowded(p, &look, i) {
                     // Its turn comes at a later look.
                     busy += 1;
                 } else if world::load_model(m, spec.model) {
-                    let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-                    if site_empty(m, &spec, &taken) {
-                        ask(m, &spec);
-                        asks += 1;
-                        p.entries[i].state = State::Asked { at: now, pos: spec.pos };
-                        busy += 1;
-                    } else {
-                        unload(m, spec.model);
-                        p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                    let shown: Vec<Guid> =
+                        look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
+                    let doomed: Vec<Guid> = p
+                        .delete_guids
+                        .iter()
+                        .copied()
+                        .chain(p.deleting.iter().map(|(g, _)| *g))
+                        .collect();
+                    match site_status(m, &spec, &shown, &doomed) {
+                        Site::Empty => {
+                            ask(m, &spec);
+                            asks += 1;
+                            p.entries[i].state = State::Asked { at: now, pos: spec.pos };
+                            busy += 1;
+                        }
+                        Site::Deleting if now.duration_since(since) <= LOAD_FOR => {
+                            busy += 1;
+                        }
+                        Site::Deleting | Site::Occupied => {
+                            p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                            if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
+                                unload(m, spec.model);
+                            }
+                        }
                     }
                 } else if now.duration_since(since) > LOAD_FOR {
                     m.log(&format!("map objects: [{}] {:016x} not loaded in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
-                    unload(m, spec.model);
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) {
+                        unload(m, spec.model);
+                    }
                 } else {
                     busy += 1;
                 }
@@ -1210,46 +1483,64 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         }
     }
     // Wanted and not in the game: the nearest, within the room left.
-    let shown_now = look.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_))).count();
-    let wanted: Vec<(usize, f32)> = look.iter().map(|&i| (i, &p.entries[i]))
-        .filter(|(_, e)| e.state == State::Away)
-        .map(|(i, e)| (i, dist(e.spec.pos, me)))
-        .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
-        .collect();
-    let room = SHOWN_MAX.saturating_sub(shown_now + busy + p.delete_guids.len());
-    for i in pick(wanted, room, ASK_A_LOOK.saturating_sub(asks)) {
-        let spec = p.entries[i].spec;
-        // Only this entry is refused; one the game didn't answer for is tried again later.
-        match (world::model_validity(m, spec.model), object_model(m, spec.model)) {
-            (Some(true), Some(true)) => {}
-            (Some(false), _) => {
-                m.log(&format!("map objects: [{}] the game has no model {:016x}", p.entries[i].owner, spec.model));
-                p.entries[i].state = State::Refused;
+    if faded_in {
+        let shown_now = look
+            .iter()
+            .filter(|&&i| matches!(p.entries[i].state, State::Shown { .. }))
+            .count();
+        let wanted: Vec<(usize, f32)> = look
+            .iter()
+            .map(|&i| (i, &p.entries[i]))
+            .filter(|(_, e)| e.state == State::Away)
+            .map(|(i, e)| (i, dist(e.spec.pos, me)))
+            .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
+            .collect();
+        let room = SHOWN_MAX.saturating_sub(shown_now + busy + p.delete_guids.len() + p.late.len());
+        let doomed: Vec<Guid> = p
+            .delete_guids
+            .iter()
+            .copied()
+            .chain(p.deleting.iter().map(|(g, _)| *g))
+            .collect();
+        for i in pick(wanted, room, ASK_A_LOOK.saturating_sub(asks)) {
+            let spec = p.entries[i].spec;
+            // Only this entry is refused; one the game didn't answer for is tried again later.
+            match (world::model_validity(m, spec.model), object_model(m, spec.model)) {
+                (Some(true), Some(true)) => {}
+                (Some(false), _) => {
+                    m.log(&format!("map objects: [{}] the game has no model {:016x}", p.entries[i].owner, spec.model));
+                    p.entries[i].state = State::Refused;
+                    continue;
+                }
+                (_, Some(false)) => {
+                    m.log(&format!("map objects: [{}] {:016x} is a person's or a car's model, not an object's", p.entries[i].owner, spec.model));
+                    p.entries[i].state = State::Refused;
+                    continue;
+                }
+                _ => {
+                    p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                    continue;
+                }
+            }
+            // Never beside an open request of the same model, never where something of it stands.
+            if crowded(p, &look, i) {
                 continue;
             }
-            (_, Some(false)) => {
-                m.log(&format!("map objects: [{}] {:016x} is a person's or a car's model, not an object's", p.entries[i].owner, spec.model));
-                p.entries[i].state = State::Refused;
-                continue;
+            let shown: Vec<Guid> =
+                look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
+            match site_status(m, &spec, &shown, &doomed) {
+                Site::Empty => {}
+                Site::Deleting => continue,
+                Site::Occupied => {
+                    p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                    continue;
+                }
             }
-            _ => {
-                p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                continue;
+            p.entries[i].state = State::Loading(now);
+            if world::load_model(m, spec.model) {
+                ask(m, &spec);
+                p.entries[i].state = State::Asked { at: now, pos: spec.pos };
             }
-        }
-        // Never beside an open request of the same model, never where something of it stands.
-        if crowded(p, &look, i) {
-            continue;
-        }
-        let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-        if !site_empty(m, &spec, &taken) {
-            p.entries[i].state = State::Wait(now + RETRY_AFTER);
-            continue;
-        }
-        p.entries[i].state = State::Loading(now);
-        if world::load_model(m, spec.model) {
-            ask(m, &spec);
-            p.entries[i].state = State::Asked { at: now, pos: spec.pos };
         }
     }
     // In play from now on: only entries this look went through can have come into play.
@@ -1268,7 +1559,7 @@ pub fn status() -> String {
             let c = by.entry(e.owner.as_str()).or_default();
             c[0] += 1;
             c[match e.state {
-                State::Shown(_) => 1,
+                State::Shown { .. } => 1,
                 State::Loading(_) => 2,
                 State::Asked { .. } => 3,
                 State::Wait(_) => 4,
@@ -1392,7 +1683,7 @@ mod tests {
             p.entries.push(Entry { owner: "a".into(), generation: 1, key: None, spec: at(k as f32 * 50.0, 0.0), state: State::Away, transform_dirty: false });
         }
         // One shown far behind the player: still looked at, to be taken away.
-        p.entries[2000].state = State::Shown(Guid::default());
+        p.entries[2000].state = State::Shown { guid: Guid::default(), frozen: true, solid: true };
         index(&mut p);
         let look = near(&p, v3([10_000.0, 0.0, 0.0]));
         assert!(look.contains(&2000), "in play");
@@ -1423,31 +1714,44 @@ mod tests {
         index(&mut p);
         assert_eq!(p.entries.len(), 1);
         let guid = Guid { low: 42, high: 7 };
-        p.entries[0].state = State::Shown(guid);
+        p.entries[0].state = State::Shown { guid, frozen: true, solid: true };
 
         // Identical values are a pure no-op: no transform_dirty, no dirty grid rebuild.
         p.set_script_prop("hq", IdRef::Text("gate"), s1, now).unwrap();
         assert!(!p.entries[0].transform_dirty);
         assert!(!p.pending_moves);
-        assert!(!p.dirty);
+        assert!(!p.grid_dirty);
+        assert!(!p.live_dirty);
 
         // Moving/rotating/toggling solid with the same model updates in place without retiring guid.
         let s2 = Spec::new(0x1111, [14.0, 20.0, 30.0], [0.0, 0.0, 90.0], false, true, 150.0).unwrap();
         p.set_script_prop("hq", IdRef::Text("gate"), s2, now).unwrap();
-        assert_eq!(p.entries[0].state, State::Shown(guid));
+        assert_eq!(p.entries[0].state, State::Shown { guid, frozen: true, solid: true });
         assert_eq!(p.entries[0].spec, s2);
         assert!(p.entries[0].transform_dirty);
         assert!(p.pending_moves);
         assert!(p.delete_guids.is_empty());
-        assert!(!p.dirty, "same 128 m cell keeps grid valid");
+        assert!(!p.grid_dirty, "same 128 m cell keeps grid valid");
+        assert!(!p.live_dirty);
 
-        // Moving across a 128 m cell boundary marks grid dirty too.
+        // Moving across a 128 m cell boundary marks grid dirty for look(), never live_dirty.
         let s3 = Spec::new(0x1111, [200.0, 20.0, 30.0], [0.0, 0.0, 90.0], true, true, 150.0).unwrap();
         p.set_script_prop("hq", IdRef::Text("gate"), s3, now).unwrap();
-        assert!(p.dirty);
+        assert!(p.grid_dirty);
+        assert!(!p.live_dirty, "cell crossing must not force per-frame live/grid rebuild");
+
+        // Changing only streaming distance updates grid_dirty without spurious transform_dirty.
+        p.entries[0].transform_dirty = false;
+        p.pending_moves = false;
+        p.grid_dirty = false;
+        let s3b = Spec::new(0x1111, [200.0, 20.0, 30.0], [0.0, 0.0, 90.0], true, true, 250.0).unwrap();
+        p.set_script_prop("hq", IdRef::Text("gate"), s3b, now).unwrap();
+        assert!(p.grid_dirty);
+        assert!(!p.entries[0].transform_dirty);
+        assert!(!p.pending_moves);
 
         // Changing model retires the old Guid cleanly and resets entry to Away.
-        let s4 = Spec::new(0x2222, [200.0, 20.0, 30.0], [0.0, 0.0, 0.0], true, true, 150.0).unwrap();
+        let s4 = Spec::new(0x2222, [200.0, 20.0, 30.0], [0.0, 0.0, 0.0], true, true, 250.0).unwrap();
         p.set_script_prop("hq", IdRef::Text("gate"), s4, now).unwrap();
         assert_eq!(p.entries[0].state, State::Away);
         assert!(!p.entries[0].transform_dirty);
@@ -1459,7 +1763,7 @@ mod tests {
         let now = Instant::now();
         let mut p = Placer::default();
         let origin = [10.0, 20.0, 30.0];
-        let s1 = Spec::new(0x1111, origin, [0.0; 3], true, true, 100.0).unwrap();
+        let s1 = Spec::new(0x1111, [10.0, 20.0, 30.0], [0.0; 3], true, true, 100.0).unwrap();
         p.set_script_prop("hq", IdRef::Number(1), s1, now).unwrap();
         p.entries[0].state = State::Asked { at: now, pos: origin };
 
@@ -1498,11 +1802,13 @@ mod tests {
         assert!(leaves(&p.leaving, "hq", 1));
         assert!(!leaves(&p.leaving, "hq", 0));
 
-        // Changing an active script hide queues unhide of the old sphere.
+        // Changing an active script hide queues unhide of the old sphere; re-adding cancels it.
         let h2 = HideSpec::new(0x2222, [6.0, 5.0, 5.0], 2.0).unwrap();
         p.set_script_hide("hq", IdRef::Text("h"), h2).unwrap();
         assert_eq!(p.unhide_queue, vec![h]);
         assert!(p.hides.last().unwrap().made.is_none());
+        p.set_script_hide("hq", IdRef::Text("h_again"), h).unwrap();
+        assert!(p.unhide_queue.is_empty(), "re-adding a queued hide cancels its stale unhide");
 
         // Releasing script state clears only script props/hides, keeping map-file entries intact.
         p.release_script("hq", now);
@@ -1540,5 +1846,144 @@ mod tests {
         // Clearing one opens room for another resource.
         assert!(p.clear_script_prop("r0", IdRef::Number(0), now));
         assert!(p.set_script_prop("r4", IdRef::Number(0), s, now).is_ok());
+    }
+
+    #[test]
+    fn site_classification_defers_doomed_guids_without_treating_as_occupied() {
+        let g_shown = Guid { low: 1, high: 0 };
+        let g_doomed = Guid { low: 2, high: 0 };
+        let g_foreign = Guid { low: 3, high: 0 };
+        let pos = [10.0, 20.0, 30.0];
+        let near_v = Some(v3([10.5, 20.0, 30.0]));
+        let far_v = Some(v3([20.0, 20.0, 30.0]));
+
+        assert_eq!(classify_site(Some(Guid::NONE), |_| None, pos, &[], &[]), Site::Empty);
+        assert_eq!(classify_site(Some(g_shown), |_| near_v, pos, &[g_shown], &[]), Site::Empty);
+        assert_eq!(classify_site(Some(g_doomed), |_| near_v, pos, &[], &[g_doomed]), Site::Deleting);
+        assert_eq!(classify_site(Some(g_doomed), |_| far_v, pos, &[], &[g_doomed]), Site::Empty);
+        assert_eq!(classify_site(Some(g_foreign), |_| near_v, pos, &[], &[g_doomed]), Site::Occupied);
+        assert_eq!(classify_site(Some(g_foreign), |_| far_v, pos, &[], &[]), Site::Empty);
+        assert_eq!(classify_site(None, |_| None, pos, &[], &[]), Site::Occupied);
+    }
+
+    #[test]
+    fn model_unload_waits_while_sibling_is_loading_or_asked_and_dedups_queue() {
+        let now = Instant::now();
+        let mut p = Placer::default();
+        let s = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], true, true, 100.0).unwrap();
+        p.set_script_prop("hq", IdRef::Number(1), s, now).unwrap();
+        p.set_script_prop("hq", IdRef::Number(2), s, now).unwrap();
+        p.entries[0].state = State::Loading(now);
+        p.entries[1].state = State::Asked { at: now, pos: s.pos };
+        index(&mut p);
+
+        assert!(model_in_use(&p, 0x1111, Some(0)), "entry 1 is still Asked");
+        assert!(model_in_use(&p, 0x1111, Some(1)), "entry 0 is still Loading");
+        assert!(!model_in_use(&p, 0x2222, None));
+
+        // Clearing entry 0 queues model 0x1111 once, while entry 1 still keeps it in use.
+        assert!(p.clear_script_prop("hq", IdRef::Number(1), now));
+        assert_eq!(p.unload_models, vec![0x1111]);
+        assert!(model_in_use(&p, 0x1111, None));
+
+        // Clearing entry 1 does not duplicate 0x1111 in unload_models, and now it is free to unload.
+        assert!(p.clear_script_prop("hq", IdRef::Number(2), now));
+        assert_eq!(p.unload_models, vec![0x1111]);
+        assert!(!model_in_use(&p, 0x1111, None));
+    }
+
+    #[test]
+    fn clear_script_prop_updates_script_idx_and_live_in_place_on_swap_remove() {
+        let now = Instant::now();
+        let mut p = Placer::default();
+        let s = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], true, true, 100.0).unwrap();
+        // Mix map entries and script props so swap_remove moves a live script entry into the hole.
+        p.entries.push(Entry { owner: "map".into(), generation: 1, key: None, spec: s, state: State::Away, transform_dirty: false });
+        p.set_script_prop("hq", IdRef::Text("first"), s, now).unwrap();
+        p.set_script_prop("hq", IdRef::Text("second"), s, now).unwrap();
+        let g1 = Guid { low: 1, high: 0 };
+        let g2 = Guid { low: 2, high: 0 };
+        p.entries[1].state = State::Shown { guid: g1, frozen: true, solid: true };
+        p.entries[2].state = State::Shown { guid: g2, frozen: true, solid: true };
+        index(&mut p);
+
+        assert!(p.clear_script_prop("hq", IdRef::Text("first"), now));
+        assert!(!p.script_dirty, "single clear must not trigger full rescan");
+        assert!(!p.live_dirty, "single clear must keep live indices consistent in place");
+        assert_eq!(p.script_idx, vec![1]);
+        assert_eq!(p.live, vec![1]);
+        assert_eq!(p.entries[1].key.as_ref().map(|k| IdRef::Text("second").is(k)), Some(true));
+        assert_eq!(p.delete_guids, vec![g1]);
+
+        // Clearing the relocated entry succeeds via the updated script_idx.
+        assert!(p.clear_script_prop("hq", IdRef::Text("second"), now));
+        assert!(p.script_idx.is_empty());
+        assert!(p.live.is_empty());
+        assert_eq!(p.delete_guids, vec![g1, g2]);
+    }
+
+    #[test]
+    fn wait_state_resets_only_when_moved_beyond_find_within() {
+        let now = Instant::now();
+        let mut p = Placer::default();
+        let s1 = Spec::new(0x1111, [10.0, 20.0, 30.0], [0.0; 3], true, true, 100.0).unwrap();
+        p.set_script_prop("hq", IdRef::Text("a"), s1, now).unwrap();
+        let until = now + RETRY_AFTER;
+        p.entries[0].state = State::Wait(until);
+
+        // Micro-nudge within FIND_WITHIN (2.0 m) cannot bypass RETRY_AFTER.
+        let nudge = Spec::new(0x1111, [10.5, 20.0, 30.0], [0.0; 3], true, true, 100.0).unwrap();
+        p.set_script_prop("hq", IdRef::Text("a"), nudge, now).unwrap();
+        assert_eq!(p.entries[0].state, State::Wait(until));
+
+        // Moving strictly past FIND_WITHIN resets Wait to Away so the new spot can spawn.
+        let far = Spec::new(0x1111, [15.0, 20.0, 30.0], [0.0; 3], true, true, 100.0).unwrap();
+        p.set_script_prop("hq", IdRef::Text("a"), far, now).unwrap();
+        assert_eq!(p.entries[0].state, State::Away);
+    }
+
+    #[test]
+    fn spec_and_hide_validate_bounds_in_f64_before_casting_to_f32() {
+        // Values that would round inside the range if truncated to f32 first must be rejected.
+        assert!(Spec::new(1, [100_000.003, 0.0, 0.0], [0.0; 3], true, true, 100.0).is_err());
+        assert!(Spec::new(1, [0.0; 3], [0.0, 0.0, 360.00001], true, true, 100.0).is_err());
+        assert!(Spec::new(1, [0.0; 3], [0.0; 3], true, true, 0.99999998).is_err());
+        assert!(Spec::new(1, [0.0; 3], [0.0; 3], true, true, 1000.00003).is_err());
+        assert!(Spec::new(1, [f64::NAN, 0.0, 0.0], [0.0; 3], true, true, 100.0).is_err());
+        assert!(Spec::new(1, [f64::INFINITY, 0.0, 0.0], [0.0; 3], true, true, 100.0).is_err());
+        assert!(HideSpec::new(1, [100_000.003, 0.0, 0.0], 1.0).is_err());
+        assert!(HideSpec::new(1, [0.0; 3], 0.099999998).is_err());
+        assert!(HideSpec::new(1, [0.0; 3], 25.0000009).is_err());
+        // Exact boundary values succeed.
+        assert!(Spec::new(1, [-100_000.0, 100_000.0, 0.0], [-360.0, 360.0, 0.0], true, true, 1.0).is_ok());
+        assert!(Spec::new(1, [0.0; 3], [0.0; 3], true, true, 1000.0).is_ok());
+        assert!(HideSpec::new(1, [100_000.0, -100_000.0, 0.0], 0.1).is_ok());
+        assert!(HideSpec::new(1, [0.0; 3], 25.0).is_ok());
+    }
+
+    #[test]
+    fn shared_global_caps_block_script_props_at_all_and_hides_at_hides_max() {
+        let now = Instant::now();
+        let mut p = Placer::default();
+        let map_spec = Spec::new(0xaaaa, [0.0; 3], [0.0; 3], true, true, 100.0).unwrap();
+        let map_hide = HideSpec::new(0xbbbb, [0.0; 3], 1.0).unwrap();
+
+        // Fill HIDES_MAX with map-file hides: script hide must be rejected until room opens.
+        p.hides.reserve(HIDES_MAX);
+        for _ in 0..HIDES_MAX {
+            p.hides.push(Hide { owner: "m".into(), generation: 1, key: None, spec: map_hide, made: None });
+        }
+        assert!(p.set_script_hide("s", IdRef::Text("h"), map_hide).is_err());
+        p.hides.pop();
+        assert!(p.set_script_hide("s", IdRef::Text("h"), map_hide).is_ok());
+
+        // Fill ALL with map-file entries: script prop must be rejected without rescanning when leaving is empty.
+        p.entries.reserve(ALL);
+        for _ in 0..ALL {
+            p.entries.push(Entry { owner: "m".into(), generation: 1, key: None, spec: map_spec, state: State::Away, transform_dirty: false });
+        }
+        assert!(p.set_script_prop("s", IdRef::Text("p"), map_spec, now).is_err());
+        p.entries.pop();
+        assert!(p.set_script_prop("s", IdRef::Text("p"), map_spec, now).is_ok());
     }
 }
