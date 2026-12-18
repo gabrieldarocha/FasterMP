@@ -410,4 +410,30 @@ mod tests {
             assert_eq!(raise_to(now, requested, cap), None);
         }
     }
+
+    #[test]
+    fn is_resetting_covers_both_pursuit_reset_and_neverwanted_hold() {
+        let now = Instant::now();
+        let mut s = Sharing::new();
+        assert!(!s.is_resetting());
+        s.reset = Some(PursuitReset {
+            player: Guid { low: 1, high: 0 },
+            cap: Some(6),
+            until: now + CLEAR_FOR,
+        });
+        assert!(s.is_resetting());
+        s.reset = None;
+        assert!(!s.is_resetting());
+        s.never = Some(Never {
+            hold: PursuitReset {
+                player: Guid { low: 1, high: 0 },
+                cap: Some(6),
+                until: now,
+            },
+            heat: None,
+        });
+        assert!(s.is_resetting());
+        s.never = None;
+        assert!(!s.is_resetting());
+    }
 }
