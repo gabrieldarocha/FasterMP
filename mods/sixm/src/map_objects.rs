@@ -470,6 +470,13 @@ impl Entry {
     }
 }
 
+struct UnloadHandoff {
+    m: Mod,
+    path: Option<std::path::PathBuf>,
+    pid: u32,
+    next_write_try: Instant,
+}
+
 #[derive(Default)]
 struct Placer {
     entries: Vec<Entry>,
@@ -521,6 +528,9 @@ struct Placer {
     server_dirty: bool,
     /// At least one `Shown` entry has `dirty.any()` with retries remaining.
     pending_moves: bool,
+    /// Active when DLL unload could not confirm a cleanup ledger handoff yet;
+    /// keeps remaining receipts alive and defers final DLL unload via `can_unload()`.
+    unload_handoff: Option<UnloadHandoff>,
 }
 
 fn cell_of(pos: [f32; 3]) -> (i32, i32) {
@@ -2016,7 +2026,163 @@ fn apply_leftovers(p: &mut Placer, ledger: CleanupLedger, now: Instant) {
     }
 }
 
-fn unload_drain(
+struct UnloadSurvivors {
+    deletes: Vec<PendingDelete>,
+    unhides: Vec<PendingUnhide>,
+    unloads: Vec<PendingUnload>,
+    late: Vec<(Spec, Instant)>,
+}
+
+impl UnloadSurvivors {
+    fn is_empty(&self) -> bool {
+        self.deletes.is_empty()
+            && self.unhides.is_empty()
+            && self.unloads.is_empty()
+            && self.late.is_empty()
+    }
+}
+
+struct UnloadOutcome {
+    #[cfg(test)]
+    ledger: CleanupLedger,
+    survivors: UnloadSurvivors,
+    handoff_confirmed: bool,
+}
+
+fn build_cleanup_ledger(survivors: &UnloadSurvivors, now: Instant) -> CleanupLedger {
+    let mut ledger = CleanupLedger::default();
+    let max_wait_ms = world::DeleteLedger::AGAIN_AFTER.as_millis() as u64;
+    for pd in &survivors.deletes {
+        if ledger.deletes.len() >= SHOWN_MAX * 2 {
+            break;
+        }
+        let wait_ms = delete_cooldown_rem(pd, now)
+            .as_millis()
+            .min(u128::from(max_wait_ms)) as u64;
+        ledger
+            .deletes
+            .push((pd.guid, pd.model, pd.ask_attempts, pd.fail_attempts, wait_ms));
+    }
+    for uh in &survivors.unhides {
+        if ledger.unhides.len() >= HIDES_MAX * 2 {
+            break;
+        }
+        ledger.unhides.push((uh.spec, uh.attempts));
+    }
+    for ul in &survivors.unloads {
+        if ledger.unloads.len() >= SHOWN_MAX * 2 {
+            break;
+        }
+        ledger.unloads.push((ul.model, ul.attempts));
+    }
+    for &(spec, since) in &survivors.late {
+        if ledger.late.len() >= SHOWN_MAX * 2 {
+            break;
+        }
+        let rem = LATE_FOR
+            .saturating_sub(now.saturating_duration_since(since))
+            .as_millis() as u64;
+        if rem > 0 && !ledger.late.iter().any(|(s, _)| s.model == spec.model && s.pos == spec.pos) {
+            ledger.late.push((spec, rem));
+        }
+    }
+    ledger
+}
+
+fn write_cleanup_ledger(path: &std::path::Path, pid: u32, ledger: &CleanupLedger) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let data = render_cleanup_ledger(pid, ledger);
+    let tmp = path.with_extension(format!("tmp.{pid}"));
+    if std::fs::write(&tmp, &data).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, &data)
+}
+
+fn try_commit_ledger(
+    m: &Mod,
+    path: Option<&std::path::Path>,
+    pid: u32,
+    ledger: &CleanupLedger,
+    log_defer_reason: bool,
+) -> bool {
+    if ledger.is_empty() {
+        if let Some(p) = path {
+            let _ = std::fs::remove_file(p);
+        }
+        return true;
+    }
+    let Some(p) = path else {
+        if log_defer_reason {
+            m.log(&format!(
+                "map objects: no data directory to persist {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s); keeping receipts alive until cleanup settles",
+                ledger.deletes.len(),
+                ledger.unhides.len(),
+                ledger.unloads.len(),
+                ledger.late.len()
+            ));
+        }
+        return false;
+    };
+    match write_cleanup_ledger(p, pid, ledger) {
+        Ok(()) => {
+            m.log(&format!(
+                "map objects: unload kept {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s) for reload cleanup",
+                ledger.deletes.len(),
+                ledger.unhides.len(),
+                ledger.unloads.len(),
+                ledger.late.len()
+            ));
+            true
+        }
+        Err(e) => {
+            if log_defer_reason {
+                m.log(&format!(
+                    "map objects: failed to persist reload cleanup ledger ({} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s)): {e}; keeping receipts alive until handoff succeeds or cleanup settles",
+                    ledger.deletes.len(),
+                    ledger.unhides.len(),
+                    ledger.unloads.len(),
+                    ledger.late.len()
+                ));
+            }
+            false
+        }
+    }
+}
+
+fn restore_unload_survivors(p: &mut Placer, survivors: UnloadSurvivors, handoff: UnloadHandoff, now: Instant) {
+    for pd in survivors.deletes {
+        push_pending_delete(&mut p.pending_deletes, pd);
+    }
+    for uh in survivors.unhides {
+        if !adopt_active_hide(&mut p.hides, &p.leaving, uh.spec, now) {
+            push_pending_unhide(&mut p.pending_unhides, uh);
+        }
+    }
+    for ul in survivors.unloads {
+        if !model_in_use(p, ul.model, None) {
+            push_pending_unload(&mut p.pending_unloads, ul);
+        }
+    }
+    for (spec, since) in survivors.late {
+        if p.late.len() >= SHOWN_MAX * 2 {
+            break;
+        }
+        if !p.late.iter().any(|(s, _)| s.model == spec.model && s.pos == spec.pos) {
+            p.late.push((spec, since));
+        }
+    }
+    p.unload_handoff = Some(handoff);
+}
+
+fn unload_drain_outcome(
     m: &Mod,
     mut deletes: Vec<PendingDelete>,
     unhides: Vec<PendingUnhide>,
@@ -2025,11 +2191,15 @@ fn unload_drain(
     path: Option<&std::path::Path>,
     pid: u32,
     now: Instant,
-) -> CleanupLedger {
+) -> UnloadOutcome {
     // Sweep any late-arriving objects that materialized right before unload.
     let mut taken: Vec<Guid> = deletes.iter().map(|d| d.guid).collect();
     late.retain(|(spec, since)| {
-        if now.saturating_duration_since(*since) >= LATE_FOR {
+        if LATE_FOR
+            .saturating_sub(now.saturating_duration_since(*since))
+            .as_millis()
+            == 0
+        {
             return false;
         }
         if let Some(g) = made(m, spec, &taken) {
@@ -2042,7 +2212,12 @@ fn unload_drain(
         true
     });
 
-    let mut ledger = CleanupLedger::default();
+    let mut survivors = UnloadSurvivors {
+        deletes: Vec::new(),
+        unhides: Vec::new(),
+        unloads: Vec::new(),
+        late: Vec::new(),
+    };
     let max_wait_ms = world::DeleteLedger::AGAIN_AFTER.as_millis() as u64;
     for mut pd in deletes {
         let mut confirmed_gone = false;
@@ -2111,17 +2286,22 @@ fn unload_drain(
         }
         if probe_failed || (!asked_this_unload && delete_failed) {
             pd.fail_attempts = pd.fail_attempts.saturating_add(1);
+            pd.next_try = pd.next_try.max(now + delete_fail_delay(pd.fail_attempts));
+        } else {
+            let rem = delete_cooldown_rem(&pd, now);
+            if !rem.is_zero() {
+                pd.next_try = pd.next_try.max(now + rem);
+            }
         }
         let wait_ms = delete_cooldown_rem(&pd, now)
             .as_millis()
             .min(u128::from(max_wait_ms)) as u64;
         let keep = (pd.ask_attempts < DELETE_MAX_ATTEMPTS
             || (pd.ask_attempts == DELETE_MAX_ATTEMPTS && wait_ms > 0))
-            && pd.fail_attempts < DELETE_FAIL_MAX_ATTEMPTS;
-        if keep && ledger.deletes.len() < SHOWN_MAX * 2 {
-            ledger
-                .deletes
-                .push((pd.guid, pd.model, pd.ask_attempts, pd.fail_attempts, wait_ms));
+            && pd.fail_attempts < DELETE_FAIL_MAX_ATTEMPTS
+            && now.saturating_duration_since(pd.queued_at) < DELETE_MAX_AGE;
+        if keep && survivors.deletes.len() < SHOWN_MAX * 2 {
+            survivors.deletes.push(pd);
         } else if !keep {
             m.log(&format!(
                 "map objects: could not confirm deletion of {:016x} before unload after {} attempt(s)",
@@ -2136,9 +2316,12 @@ fn unload_drain(
             continue;
         }
         uh.attempts = uh.attempts.saturating_add(1);
-        if uh.attempts < CLEANUP_MAX_ATTEMPTS && ledger.unhides.len() < HIDES_MAX * 2 {
-            ledger.unhides.push((uh.spec, uh.attempts));
-        } else if uh.attempts >= CLEANUP_MAX_ATTEMPTS {
+        uh.next_try = now + CLEANUP_RETRY_AFTER;
+        let keep = uh.attempts < CLEANUP_MAX_ATTEMPTS
+            && now.saturating_duration_since(uh.queued_at) < CLEANUP_MAX_AGE;
+        if keep && survivors.unhides.len() < HIDES_MAX * 2 {
+            survivors.unhides.push(uh);
+        } else if !keep {
             m.log(&format!(
                 "map objects: could not restore stock model hide {:016x} before unload after {} attempt(s)",
                 uh.spec.model, uh.attempts
@@ -2151,9 +2334,12 @@ fn unload_drain(
             continue;
         }
         ul.attempts = ul.attempts.saturating_add(1);
-        if ul.attempts < CLEANUP_MAX_ATTEMPTS && ledger.unloads.len() < SHOWN_MAX * 2 {
-            ledger.unloads.push((ul.model, ul.attempts));
-        } else if ul.attempts >= CLEANUP_MAX_ATTEMPTS {
+        ul.next_try = now + CLEANUP_RETRY_AFTER;
+        let keep = ul.attempts < CLEANUP_MAX_ATTEMPTS
+            && now.saturating_duration_since(ul.queued_at) < CLEANUP_MAX_AGE;
+        if keep && survivors.unloads.len() < SHOWN_MAX * 2 {
+            survivors.unloads.push(ul);
+        } else if !keep {
             m.log(&format!(
                 "map objects: could not release model {:016x} before unload after {} attempt(s)",
                 ul.model, ul.attempts
@@ -2162,44 +2348,250 @@ fn unload_drain(
     }
 
     for (spec, since) in late {
-        if ledger.late.len() >= SHOWN_MAX * 2 {
+        if survivors.late.len() >= SHOWN_MAX * 2 {
             break;
         }
-        let rem = LATE_FOR.saturating_sub(now.saturating_duration_since(since)).as_millis() as u64;
-        if rem > 0 && !ledger.late.iter().any(|(s, _)| s.model == spec.model && s.pos == spec.pos) {
-            ledger.late.push((spec, rem));
+        let rem = LATE_FOR
+            .saturating_sub(now.saturating_duration_since(since))
+            .as_millis() as u64;
+        if rem > 0 && !survivors.late.iter().any(|(s, _)| s.model == spec.model && s.pos == spec.pos) {
+            survivors.late.push((spec, since));
         }
     }
 
-    if ledger.is_empty() {
-        if let Some(p) = path {
-            let _ = std::fs::remove_file(p);
-        }
-    } else {
-        m.log(&format!(
-            "map objects: unload kept {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s) for reload cleanup",
-            ledger.deletes.len(),
-            ledger.unhides.len(),
-            ledger.unloads.len(),
-            ledger.late.len()
-        ));
-        if let Some(p) = path {
-            let _ = std::fs::write(p, render_cleanup_ledger(pid, &ledger));
-        }
+    let ledger = build_cleanup_ledger(&survivors, now);
+    let handoff_confirmed = try_commit_ledger(m, path, pid, &ledger, true);
+    UnloadOutcome {
+        #[cfg(test)]
+        ledger,
+        survivors,
+        handoff_confirmed,
     }
-    ledger
 }
 
-/// FasterMP unloading, with no further ticks to come: extracts active and pending
-/// entries/hides in a single pass, runs bounded immediate retries for any unconfirmed
-/// cleanup, and persists surviving cleanup items to a same-PID ledger so the next DLL
-/// load finishes retiring them.
+#[cfg(test)]
+fn unload_drain(
+    m: &Mod,
+    deletes: Vec<PendingDelete>,
+    unhides: Vec<PendingUnhide>,
+    unloads: Vec<PendingUnload>,
+    late: Vec<(Spec, Instant)>,
+    path: Option<&std::path::Path>,
+    pid: u32,
+    now: Instant,
+) -> CleanupLedger {
+    unload_drain_outcome(m, deletes, unhides, unloads, late, path, pid, now).ledger
+}
+
+fn poll_unload_step(
+    handoff: &mut UnloadHandoff,
+    mut deletes: Vec<PendingDelete>,
+    unhides: Vec<PendingUnhide>,
+    unloads: Vec<PendingUnload>,
+    mut late: Vec<(Spec, Instant)>,
+    now: Instant,
+) -> Option<UnloadSurvivors> {
+    let m = &handoff.m;
+    let mut taken: Vec<Guid> = deletes.iter().map(|d| d.guid).collect();
+    late.retain(|(spec, since)| {
+        if LATE_FOR
+            .saturating_sub(now.saturating_duration_since(*since))
+            .as_millis()
+            == 0
+        {
+            return false;
+        }
+        if let Some(g) = made(m, spec, &taken) {
+            if !deletes.iter().any(|d| d.guid == g) {
+                deletes.push(PendingDelete::new(g, spec.model, now));
+            }
+            taken.push(g);
+            return false;
+        }
+        true
+    });
+
+    let mut keep_deletes = Vec::new();
+    for mut pd in deletes {
+        match step_delete(m, &mut pd, now) {
+            DeleteStep::ConfirmedGone => {}
+            DeleteStep::Keep => keep_deletes.push(pd),
+            DeleteStep::Exhausted => m.log(&format!(
+                "map objects: could not confirm deletion of {:016x} before unload after {} attempt(s)",
+                pd.model,
+                pd.total_attempts()
+            )),
+        }
+    }
+
+    let mut keep_unhides = Vec::new();
+    for mut uh in unhides {
+        if now < uh.next_try {
+            keep_unhides.push(uh);
+            continue;
+        }
+        if unhide(m, &uh.spec) {
+            continue;
+        }
+        uh.attempts = uh.attempts.saturating_add(1);
+        uh.next_try = now + CLEANUP_RETRY_AFTER;
+        if uh.attempts < CLEANUP_MAX_ATTEMPTS
+            && now.saturating_duration_since(uh.queued_at) < CLEANUP_MAX_AGE
+        {
+            keep_unhides.push(uh);
+        } else {
+            m.log(&format!(
+                "map objects: could not restore stock model hide {:016x} before unload after {} attempt(s)",
+                uh.spec.model, uh.attempts
+            ));
+        }
+    }
+
+    let mut keep_unloads = Vec::new();
+    for mut ul in unloads {
+        if now < ul.next_try {
+            keep_unloads.push(ul);
+            continue;
+        }
+        if unload_model(m, ul.model) {
+            continue;
+        }
+        ul.attempts = ul.attempts.saturating_add(1);
+        ul.next_try = now + CLEANUP_RETRY_AFTER;
+        if ul.attempts < CLEANUP_MAX_ATTEMPTS
+            && now.saturating_duration_since(ul.queued_at) < CLEANUP_MAX_AGE
+        {
+            keep_unloads.push(ul);
+        } else {
+            m.log(&format!(
+                "map objects: could not release model {:016x} before unload after {} attempt(s)",
+                ul.model, ul.attempts
+            ));
+        }
+    }
+
+    let survivors = UnloadSurvivors {
+        deletes: keep_deletes,
+        unhides: keep_unhides,
+        unloads: keep_unloads,
+        late,
+    };
+    if survivors.is_empty() {
+        if let Some(p) = handoff.path.as_deref() {
+            let _ = std::fs::remove_file(p);
+        }
+        return None;
+    }
+    if handoff.path.is_some() && now >= handoff.next_write_try {
+        let ledger = build_cleanup_ledger(&survivors, now);
+        if try_commit_ledger(m, handoff.path.as_deref(), handoff.pid, &ledger, false) {
+            return None;
+        }
+        handoff.next_write_try = now + CLEANUP_RETRY_AFTER;
+    }
+    Some(survivors)
+}
+
+#[cfg(test)]
+fn unload_placer(
+    m: &Mod,
+    p: &mut Placer,
+    path: Option<std::path::PathBuf>,
+    pid: u32,
+    now: Instant,
+) -> bool {
+    let (deletes, unhides, unloads, late) = take_all_for_cleanup(p, now);
+    let outcome = unload_drain_outcome(m, deletes, unhides, unloads, late, path.as_deref(), pid, now);
+    if outcome.handoff_confirmed {
+        true
+    } else {
+        restore_unload_survivors(
+            p,
+            outcome.survivors,
+            UnloadHandoff {
+                m: m.clone(),
+                path,
+                pid,
+                next_write_try: now + CLEANUP_RETRY_AFTER,
+            },
+            now,
+        );
+        false
+    }
+}
+
+#[cfg(test)]
+fn poll_unload_placer(p: &mut Placer, now: Instant) -> bool {
+    let Some(mut handoff) = p.unload_handoff.take() else {
+        return true;
+    };
+    let deletes = std::mem::take(&mut p.pending_deletes);
+    let unhides = std::mem::take(&mut p.pending_unhides);
+    let unloads = std::mem::take(&mut p.pending_unloads);
+    let late = std::mem::take(&mut p.late);
+    match poll_unload_step(&mut handoff, deletes, unhides, unloads, late, now) {
+        None => true,
+        Some(survivors) => {
+            restore_unload_survivors(p, survivors, handoff, now);
+            false
+        }
+    }
+}
+
+/// FasterMP unloading: extracts active and pending entries/hides in a single pass,
+/// runs bounded immediate retries for any unconfirmed cleanup, and hands off surviving
+/// receipts to a same-PID ledger. If no data directory is available or writing the
+/// ledger fails, remaining receipts are kept alive and [`can_unload`] defers final DLL
+/// unload until either handoff is confirmed or every receipt settles.
 pub fn unload(m: &Mod) {
     let now = Instant::now();
     let (deletes, unhides, unloads, late) = with(|p| take_all_for_cleanup(p, now));
     let dir = m.data_dir();
     let path = (!dir.as_os_str().is_empty()).then(|| dir.join(CLEANUP_LEDGER));
-    let _ = unload_drain(m, deletes, unhides, unloads, late, path.as_deref(), std::process::id(), now);
+    let pid = std::process::id();
+    let outcome = unload_drain_outcome(m, deletes, unhides, unloads, late, path.as_deref(), pid, now);
+    if !outcome.handoff_confirmed {
+        with(|p| {
+            restore_unload_survivors(
+                p,
+                outcome.survivors,
+                UnloadHandoff {
+                    m: m.clone(),
+                    path,
+                    pid,
+                    next_write_try: now + CLEANUP_RETRY_AFTER,
+                },
+                now,
+            );
+        });
+    }
+}
+
+/// Called by the host (`larp_mod_can_unload`) after unload callbacks, before releasing
+/// the DLL. Returns `true` immediately when cleanup retired or its reload ledger handoff
+/// succeeded; otherwise polls remaining receipts and retries handoff until confirmed or
+/// settled within bounded limits.
+pub(crate) fn can_unload() -> bool {
+    let Some((mut handoff, deletes, unhides, unloads, late)) = with(|p| {
+        let handoff = p.unload_handoff.take()?;
+        Some((
+            handoff,
+            std::mem::take(&mut p.pending_deletes),
+            std::mem::take(&mut p.pending_unhides),
+            std::mem::take(&mut p.pending_unloads),
+            std::mem::take(&mut p.late),
+        ))
+    }) else {
+        return true;
+    };
+    let now = Instant::now();
+    match poll_unload_step(&mut handoff, deletes, unhides, unloads, late, now) {
+        None => true,
+        Some(survivors) => {
+            with(|p| restore_unload_survivors(p, survivors, handoff, now));
+            false
+        }
+    }
 }
 
 fn load_leftovers_from(m: &Mod, path: &std::path::Path, pid: u32, now: Instant) -> usize {
@@ -4874,5 +5266,127 @@ mod tests {
         );
         assert!(saved_partial.deletes.is_empty(), "expired partial cooldown must retry and retire during unload");
         assert!(!HOST.with_borrow(|h| h.entities[&(g_partial.low, g_partial.high)].exists));
+    }
+
+    #[test]
+    fn unload_defers_and_keeps_receipts_alive_on_missing_data_dir_or_failed_handoff() {
+        use native_harness::{EntityInfo, HOST, MockHost, with_mock};
+        let now = Instant::now();
+        let pid = 9991u32;
+        let model = 0xCAFE_4001;
+        let hide_spec = HideSpec::new(0xCAFE_4002, [5.0, 6.0, 7.0], 2.0).unwrap();
+
+        // 1) No data_dir (path = None): receipts stay alive and unload is deferred until cleanup settles.
+        let g_no_dir = Guid { low: 0x32_0001, high: 95 };
+        let mut host = MockHost::default();
+        host.delete_immediately = false;
+        host.fail_natives.insert(n::REMOVE_MODEL_HIDE);
+        host.entities.insert(
+            (g_no_dir.low, g_no_dir.high),
+            EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [0.0; 3] },
+        );
+        let m = with_mock(host);
+
+        let mut p = Placer::default();
+        p.pending_deletes.push(PendingDelete::new(g_no_dir, model, now));
+        p.pending_unhides.push(PendingUnhide::new(hide_spec, now));
+        assert!(!unload_placer(&m, &mut p, None, pid, now), "missing data_dir must defer unload");
+        assert_eq!(p.pending_deletes.len(), 1);
+        assert_eq!(p.pending_unhides.len(), 1);
+        assert_eq!(p.pending_unhides[0].attempts, 1);
+        assert!(p.unload_handoff.is_some());
+
+        // Same-tick poll must stay deferred without double-counting attempts.
+        assert!(!poll_unload_placer(&mut p, now));
+        assert_eq!(p.pending_unhides[0].attempts, 1);
+
+        // Once the engine deletes g_no_dir and REMOVE_MODEL_HIDE succeeds, poll settles and permits unload.
+        HOST.with_borrow_mut(|h| {
+            h.entities.get_mut(&(g_no_dir.low, g_no_dir.high)).unwrap().exists = false;
+            h.fail_natives.clear();
+        });
+        assert!(poll_unload_placer(&mut p, now + CLEANUP_RETRY_AFTER));
+        assert!(p.pending_deletes.is_empty());
+        assert!(p.pending_unhides.is_empty());
+        assert!(p.unload_handoff.is_none());
+
+        // 2) Failed ledger write (path points to an existing directory): keeps receipts alive and defers unload,
+        // then confirms handoff once the path becomes writable.
+        let g_fail_io = Guid { low: 0x32_0002, high: 95 };
+        let blocked_path = std::env::temp_dir().join(format!(
+            "sixm-map-objects-blocked-{}-{}",
+            std::process::id(),
+            now.elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_file(&blocked_path);
+        let _ = std::fs::remove_dir_all(&blocked_path);
+        std::fs::create_dir_all(&blocked_path).unwrap();
+
+        HOST.with_borrow_mut(|h| {
+            h.delete_immediately = false;
+            h.fail_natives.insert(n::REMOVE_MODEL_HIDE);
+            h.entities.insert(
+                (g_fail_io.low, g_fail_io.high),
+                EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [0.0; 3] },
+            );
+            h.logs.clear();
+        });
+        let mut p_io = Placer::default();
+        p_io.pending_deletes.push(PendingDelete::new(g_fail_io, model, now));
+        p_io.pending_unhides.push(PendingUnhide::new(hide_spec, now));
+        assert!(
+            !unload_placer(&m, &mut p_io, Some(blocked_path.clone()), pid, now),
+            "failed ledger write must defer unload and retain receipts"
+        );
+        assert_eq!(p_io.pending_deletes.len(), 1);
+        assert_eq!(p_io.pending_unhides.len(), 1);
+        assert!(p_io.unload_handoff.is_some());
+        assert!(HOST.with_borrow(|h| h.logs.iter().any(|l| l.contains("failed to persist reload cleanup ledger"))));
+
+        // Still blocked on retry -> stays deferred.
+        assert!(!poll_unload_placer(&mut p_io, now + CLEANUP_RETRY_AFTER));
+        assert_eq!(p_io.pending_deletes.len(), 1);
+        assert_eq!(p_io.pending_unhides.len(), 1);
+
+        // Unblock path -> next retry confirms ledger handoff, clears in-memory receipts, and allows unload.
+        std::fs::remove_dir_all(&blocked_path).unwrap();
+        assert!(
+            poll_unload_placer(&mut p_io, now + CLEANUP_RETRY_AFTER * 2),
+            "confirmed ledger handoff must release deferred unload"
+        );
+        assert!(p_io.pending_deletes.is_empty());
+        assert!(p_io.pending_unhides.is_empty());
+        assert!(p_io.unload_handoff.is_none());
+        let text = std::fs::read_to_string(&blocked_path).unwrap();
+        let parsed = parse_cleanup_ledger(&text, pid);
+        assert_eq!(parsed.deletes.len(), 1);
+        assert_eq!(parsed.deletes[0].0, g_fail_io);
+        assert_eq!(parsed.unhides.len(), 1);
+        assert_eq!(parsed.unhides[0].0, hide_spec);
+        let _ = std::fs::remove_file(&blocked_path);
+
+        // 3) Permanently failing write + permanently failing native stays bounded and eventually allows unload.
+        let blocked_dir2 = std::env::temp_dir().join(format!(
+            "sixm-map-objects-blocked2-{}-{}",
+            std::process::id(),
+            now.elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&blocked_dir2);
+        std::fs::create_dir_all(&blocked_dir2).unwrap();
+        let mut p_bound = Placer::default();
+        p_bound.pending_unhides.push(PendingUnhide::new(hide_spec, now));
+        assert!(!unload_placer(&m, &mut p_bound, Some(blocked_dir2.clone()), pid, now));
+        let mut t = now;
+        let mut allowed = false;
+        for _ in 0..CLEANUP_MAX_ATTEMPTS {
+            t += CLEANUP_RETRY_AFTER;
+            if poll_unload_placer(&mut p_bound, t) {
+                allowed = true;
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&blocked_dir2);
+        assert!(allowed, "bounded cleanup exhaustion must eventually permit DLL unload");
+        assert!(p_bound.unload_handoff.is_none());
     }
 }

@@ -220,10 +220,12 @@ mod game_notice;
 mod unload_release;
 mod leftovers;
 
-/// The host may retry unloading when the game has accepted all texture restores.
+/// The host may retry unloading once pending texture restores and map-object cleanup handoffs settle.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_mod_can_unload() -> bool {
-    map_icons::can_unload()
+    let icons_ready = map_icons::can_unload();
+    let objects_ready = map_objects::can_unload();
+    icons_ready && objects_ready
 }
 
 #[unsafe(no_mangle)]
