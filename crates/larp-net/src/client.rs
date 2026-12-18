@@ -603,19 +603,25 @@ impl Client {
 
     /// Only the listed join button with a disclosure may opt into sharing.
     pub fn connect_listed(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool) -> Result<Client, Error> {
-        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, None, crate::world::GRAPPLE | crate::world::SCRIPT_PROPS)
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, None, crate::world::GRAPPLE | crate::world::KEYED_MODELS | crate::world::SCRIPT_PROPS)
     }
 
     /// As [`Client::connect_listed`], and takes the files a server offers (see [`crate::streams`]),
     /// kept in `cache`.
     pub fn connect_streaming(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
-        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), crate::world::GRAPPLE | crate::world::SCRIPT_PROPS)
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), crate::world::GRAPPLE | crate::world::KEYED_MODELS | crate::world::SCRIPT_PROPS)
     }
 
     /// As [`Client::connect_streaming`], for the PC game that runs grapple playback
     /// and the `map_objects` server-prop placer. Other callers, including the bridge, leave them off.
     pub fn connect_game(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
-        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), 0)
+        Self::connect_game_with_model_keys(addr, name, identity, fingerprint, build, share, cache, false)
+    }
+
+    /// Only a game that can safely register keyed models should offer the bit.
+    pub fn connect_game_with_model_keys(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf, keyed: bool) -> Result<Client, Error> {
+        let withheld = if keyed { 0 } else { crate::world::KEYED_MODELS };
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), withheld)
     }
 
     fn connect_listed_with(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, downloads: Option<Arc<crate::streams::Downloads>>, withheld: u32) -> Result<Client, Error> {
@@ -928,6 +934,7 @@ impl Client {
                         | crate::world::STATION_AUDIO
                         | crate::world::GESTURES
                         | crate::world::GRAPPLE
+                        | crate::world::KEYED_MODELS
                         | crate::world::SCRIPT_PROPS,
                 ),
             },
@@ -1471,6 +1478,7 @@ async fn run(
             things: offer.things.then_some(true),
             mod_v1: offered_mod_v1,
             fluxer: None,
+            client: crate::CLIENT.get().cloned(),
         },
     )
     .await?;

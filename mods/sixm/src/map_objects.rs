@@ -2386,10 +2386,15 @@ fn create_object(m: &Mod, s: &Spec) -> bool {
 }
 
 /// Ensures grown-model boxes and (when `s.solid`) solid collision boxes are prepared
-/// before `CREATE_OBJECT`. Returns the confirmed [`crate::own_models::SolidStatus`] when `s.solid`.
+/// before `CREATE_OBJECT`. Returns [`crate::own_models::SolidStatus::RefusedPlacement`]
+/// if a keyed model has no verified keyed shape (never falling back to stock placement).
 fn prepare_solid_default(m: &Mod, s: &Spec) -> crate::own_models::SolidStatus {
     // A grown shape's boxes first: an object keeps the box it was made with.
     let (grown, grown_solid) = crate::own_models::fit_model(m, s.model);
+    if crate::own_models::is_keyed(s.model) && !grown {
+        m.log(&format!("map objects: {:016x} has no verified keyed shape; placement refused", s.model));
+        return crate::own_models::SolidStatus::RefusedPlacement;
+    }
     if !s.solid {
         return crate::own_models::SolidStatus::Ready;
     }
@@ -2406,7 +2411,7 @@ enum AskOutcome {
     Asked,
     /// Collision installation or `CREATE_OBJECT` is transiently pending: stay in `State::Loading`.
     Pending,
-    /// Timed out waiting for collision or `CREATE_OBJECT`: moved to `State::Wait`.
+    /// Timed out waiting for collision or `CREATE_OBJECT`, or refused unverified keyed model: moved to `State::Wait`.
     TimedOut,
 }
 
@@ -2418,8 +2423,14 @@ fn try_ask_entry(
     prepare_solid: &mut impl FnMut(&Mod, &Spec) -> crate::own_models::SolidStatus,
 ) -> AskOutcome {
     let spec = entry.spec;
+    let prep = prepare_solid(m, &spec);
+    if prep == crate::own_models::SolidStatus::RefusedPlacement {
+        entry.solid_state = SolidState::Refused;
+        entry.state = State::Wait(now + RETRY_AFTER);
+        return AskOutcome::TimedOut;
+    }
     let solid_state = if spec.solid {
-        match prepare_solid(m, &spec) {
+        match prep {
             crate::own_models::SolidStatus::Ready => SolidState::Ready,
             crate::own_models::SolidStatus::Pending => {
                 entry.solid_state = SolidState::Pending;
@@ -2435,10 +2446,11 @@ fn try_ask_entry(
                 }
                 return AskOutcome::Pending;
             }
-            crate::own_models::SolidStatus::Refused => SolidState::Refused,
+            crate::own_models::SolidStatus::Refused | crate::own_models::SolidStatus::RefusedPlacement => {
+                SolidState::Refused
+            }
         }
     } else {
-        let _ = prepare_solid(m, &spec);
         SolidState::NotRequested
     };
     if !create_object(m, &spec) {
@@ -3329,7 +3341,12 @@ fn look_with(
             }
             p.entries[i].state = State::Loading(now);
             if world::load_model(m, spec.model) {
-                let _ = try_ask_entry(m, &mut p.entries[i], now, now, &mut prepare_solid);
+                if matches!(try_ask_entry(m, &mut p.entries[i], now, now, &mut prepare_solid), AskOutcome::TimedOut)
+                    && !model_in_use_in(&p.entries, &look, spec.model, Some(i))
+                    && !unload_model(m, spec.model)
+                {
+                    push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
+                }
             }
         }
     }

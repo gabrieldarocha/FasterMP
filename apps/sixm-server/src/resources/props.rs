@@ -114,7 +114,8 @@ struct Entry {
 
 impl Entry {
     fn visible_to(&self, zone: u32, bits: u32) -> bool {
-        self.spec.visible_in(zone) && (!self.named || (bits & larp_net::world::BIG_BUNDLES != 0))
+        let named_bits = larp_net::world::BIG_BUNDLES | larp_net::world::KEYED_MODELS;
+        self.spec.visible_in(zone) && (!self.named || (bits & named_bits) == named_bits)
     }
 
     fn to_wire(&self) -> Json {
@@ -352,8 +353,9 @@ impl Props {
                 let dels: Vec<u64> = pending_dels
                     .iter()
                     .filter(|(_, (zone, named))| {
+                        let named_bits = larp_net::world::BIG_BUNDLES | larp_net::world::KEYED_MODELS;
                         zone.is_none_or(|z| z == viewer.zone)
-                            && (!named || (viewer.bits & larp_net::world::BIG_BUNDLES != 0))
+                            && (!named || (viewer.bits & named_bits) == named_bits)
                     })
                     .map(|(&id, _)| id)
                     .collect();

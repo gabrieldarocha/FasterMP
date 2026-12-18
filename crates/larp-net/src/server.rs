@@ -904,6 +904,7 @@ struct Hub {
     /// For games without [`crate::world::BIG_BUNDLES`]: the files of a resource whose own are
     /// past [`crate::proto::LEGACY_BUNDLE`], within it.
     legacy: BTreeMap<String, Bundle>,
+    keyless: BTreeMap<String, Bundle>,
     streams: Arc<crate::streams::Store>,
     voice_policy: Option<VoicePolicy>,
     scripts: Option<Arc<dyn Scripts>>,
@@ -2787,20 +2788,32 @@ impl Handle {
     /// As [`Server::start_resource`]; games without [`crate::world::BIG_BUNDLES`] run `legacy`
     /// instead when there is one (it must be within [`crate::proto::LEGACY_BUNDLE`]).
     pub fn start_resource_with_legacy(&self, bundle: Bundle, legacy: Option<Bundle>) {
+        self.start_resource_variants(bundle, legacy, None);
+    }
+
+    /// Resources containing keyed models always supply an unkeyed variant.
+    /// The legacy variant, when needed, is also safe without keyed support.
+    pub fn start_resource_variants(&self, bundle: Bundle, legacy: Option<Bundle>, keyless: Option<Bundle>) {
         let legacy = legacy.filter(|l| l.name == bundle.name && l.size() <= crate::proto::LEGACY_BUNDLE);
         let name = bundle.name.clone();
         let mut h = hub(&self.hub);
-        let before = [h.resources.get(&name).map(|b| b.hash.clone()), h.legacy.get(&name).map(|b| b.hash.clone())];
+        const BIG: u32 = crate::world::BIG_BUNDLES;
+        const KEYED: u32 = crate::world::KEYED_MODELS;
+        let groups = [0, BIG, KEYED, BIG | KEYED];
+        let before = groups.map(|bits| bundle_for(&h, &name, bits).map(|b| b.hash.clone()));
         h.resources.insert(name.clone(), bundle);
         match legacy {
             Some(l) => h.legacy.insert(name.clone(), l),
             None => h.legacy.remove(&name),
         };
+        match keyless {
+            Some(l) => h.keyless.insert(name.clone(), l),
+            None => h.keyless.remove(&name),
+        };
         for p in h.peers.values() {
-            let big = p.mod_bits & crate::world::BIG_BUNDLES != 0;
             let Some(b) = bundle_for(&h, &name, p.mod_bits) else { continue };
-            let old = if big { before[0].clone() } else { before[1].clone().or_else(|| before[0].clone()) };
-            if old.as_deref() != Some(b.hash.as_str()) {
+            let idx = usize::from(p.mod_bits & BIG != 0) + 2 * usize::from(p.mod_bits & KEYED != 0);
+            if before[idx].as_deref() != Some(b.hash.as_str()) {
                 let _ = p.tx.send(ServerMsg::Started { resource: b.reference() });
             }
         }
@@ -2810,6 +2823,7 @@ impl Handle {
     pub fn stop_resource(&self, name: &str) {
         let mut h = hub(&self.hub);
         h.legacy.remove(name);
+        h.keyless.remove(name);
         let gone = h.resources.remove(name).is_some();
         drop(h);
         if gone {
@@ -2833,6 +2847,11 @@ fn bundle_for<'a>(h: &'a Hub, name: &str, bits: u32) -> Option<&'a Bundle> {
         && let Some(l) = h.legacy.get(name)
     {
         return Some(l);
+    }
+    if bits & crate::world::KEYED_MODELS == 0
+        && let Some(b) = h.keyless.get(name)
+    {
+        return Some(b);
     }
     h.resources.get(name)
 }
@@ -2903,6 +2922,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         fluxer: options.fluxer.clone().map(Arc::new),
         resources: BTreeMap::new(),
         legacy: BTreeMap::new(),
+        keyless: BTreeMap::new(),
         held: options.held,
         console: options.console,
         discord: options.discord,
@@ -4487,7 +4507,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     };
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
-    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
+    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer, client }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
         return Err(Error::Protocol("no hello".into()));
     };
     let key = key.to_ascii_lowercase();
@@ -4772,7 +4792,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
     let me = PlayerInfo { id, name, key, fluxer: fluxer_id };
     let reported = build.map_or_else(|| "old".to_owned(), |n| n.to_string());
-    log(format!("{from}: #{id} {} ({}) in; {} players build={reported}", me.name, me.short_key(), count));
+    // M15b51m: the client program it reports (PS5 bridge players are marked, whatever name they end up with)
+    let client: String = client.unwrap_or_default().chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(48).collect();
+    let client = if client.is_empty() { String::new() } else if client.to_ascii_lowercase().contains("ps5") { format!(" PS5 client ({client})") } else { format!(" client={client}") };
+    log(format!("{from}: #{id} {} ({}) in; {} players build={reported}{client}", me.name, me.short_key(), count));
     if let Some(account) = &account {
         if crate::fluxer::valid_id(&account.id) {
             log(format!("Fluxer account accepted: {}", account.id));
@@ -5853,6 +5876,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::GESTURE_READY
                 | crate::world::VOICE_EFFECTS
                 | crate::world::BIG_BUNDLES
+                | crate::world::KEYED_MODELS
                 | crate::world::SCRIPT_PROPS
         )
     );

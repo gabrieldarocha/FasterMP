@@ -113,6 +113,12 @@ fn ped_args(model:u64,at:Vector3,heading_degrees:f32,d:[u32;3]) -> Args {
         .u64(first).u64(u64::from(d[2])).u64(0).u64(0).u64(0).u64(ID_BOX)
 }
 
+/// [`request_ped`], in a look made to measure (`crate::outfit::made`).
+pub(crate) fn request_ped_made(m: &Mod, model: u64, at: Vector3, heading_degrees: f32, name: [u32; 3]) -> bool {
+    let args = ped_args(model, at, heading_degrees, name);
+    crate::spawn_trace::trace(m, crate::spawn_trace::Operation::Ped, || m.call(n::CREATE_PED, &args).is_some())
+}
+
 pub(crate) fn request_ped_with_preset(m:&Mod, model:u64, at:Vector3, heading_degrees:f32, key:Option<u32>) -> (bool,Option<u32>) {
     let descriptor=key.and_then(|k|crate::outfit::spawn_preset_descriptor(model,k));
     let actual=key.filter(|_|descriptor.is_some());

@@ -53,6 +53,8 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 /// game gets the resource's legacy files ([`crate::server::Server::start_resource_with_legacy`]),
 /// within the limits games had before: [`crate::proto::LEGACY_BUNDLE`].
 pub const BIG_BUNDLES: u32 = 1 << 27;
+/// The client accepts models with a dedicated key and template.
+pub const KEYED_MODELS: u32 = 1 << 28;
 /// A game that places and removes map objects a server resource puts down (`sixm:props1`).
 /// Without it the server sends none.
 pub const SCRIPT_PROPS: u32 = 1 << 31;
@@ -106,10 +108,11 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | SCRIPT_PROPS; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | SCRIPT_PROPS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 26] = [
+const FEATURES: [u32; 27] = [
     BIG_BUNDLES,
+    KEYED_MODELS,
     SCRIPT_PROPS,
     MAP,
     SHOVE,
@@ -299,7 +302,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | SCRIPT_PROPS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | SCRIPT_PROPS
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -382,7 +385,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | SCRIPT_PROPS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | SCRIPT_PROPS
             )
         );
     }

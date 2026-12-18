@@ -435,7 +435,7 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         let n = net();
         (n.pin.clone(), n.share_fluxer)
     };
-    let client = Client::connect_game(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache")).map_err(|e| format!("Check the address and port with the host. {e}"))?;
+    let client = Client::connect_game_with_model_keys(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache"), crate::own_models::keyed_model_support()).map_err(|e| format!("Check the address and port with the host. {e}"))?;
     DELIVERY.lock().unwrap_or_else(|e| e.into_inner()).start(None);
     crate::things::stop();
     // Mutes use this server's session numbers, not global player identities.

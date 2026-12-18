@@ -748,6 +748,50 @@ fn legacy_bundle(bundle: &Bundle, manifest: &Manifest, named: bool) -> Option<Bu
     (legacy.size() <= larp_net::proto::LEGACY_BUNDLE).then_some(legacy)
 }
 
+/// Strip keyed model files and their map rows; keep stock content and scripts.
+fn keyless_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
+    use serde_json::Value;
+    let keyed: std::collections::HashSet<_> = manifest.models.iter().filter_map(|p| {
+        let v: Value = serde_json::from_str(bundle.files.get(p)?).ok()?;
+        let key = v.get("key")?.as_str()?.to_ascii_lowercase();
+        Some((p.clone(), key))
+    }).collect();
+    if keyed.is_empty() { return None; }
+    let keys: std::collections::HashSet<_> = keyed.iter().map(|(_, key)| key.as_str()).collect();
+    let mut files = bundle.files.clone();
+    let mut kept = sixm_script::content::Declared { maps: Vec::new(), models: manifest.models.clone() };
+    for (p, _) in &keyed { files.remove(p); }
+    kept.models.retain(|p| files.contains_key(p));
+    for p in &manifest.maps {
+        let Some(text) = files.get(p) else { continue };
+        // The full bundle is validated before publication. Omit any map that
+        // cannot be read here rather than sending unfiltered data.
+        let Ok(mut map) = serde_json::from_str::<Value>(text) else {
+            files.remove(p);
+            continue;
+        };
+        let mut count = 0;
+        let mut changed = false;
+        for group in ["objects", "hide"] {
+            if let Some(rows) = map.get_mut(group).and_then(Value::as_array_mut) {
+                let before = rows.len();
+                rows.retain(|row| !row.get("model").and_then(Value::as_str)
+                    .is_some_and(|key| keys.contains(key.to_ascii_lowercase().as_str())));
+                count += rows.len();
+                changed |= rows.len() != before;
+            }
+        }
+        if count == 0 { files.remove(p); continue; }
+        if changed { files.insert(p.clone(), map.to_string()); }
+        kept.maps.push(p.clone());
+    }
+    files.remove(sixm_script::content::INDEX);
+    if let Some(index) = kept.index() {
+        files.insert(sixm_script::content::INDEX.into(), index);
+    }
+    Some(Bundle::new(&bundle.name, bundle.scripts.clone(), files))
+}
+
 fn client_bundle(
     name: &str,
     dir: &Path,
@@ -809,7 +853,13 @@ fn client_bundle_picked(
         nui::package(page, assets, &mut files)?;
     } else {
         for p in &manifest.files {
-            files.insert(p.clone(), read(dir, p)?);
+            if p.to_ascii_lowercase().ends_with(".png") {
+                use base64::Engine as _;
+                let bytes = bounded_file(dir, p, 300 * 1024, "PNG exceeds 300 KiB")?;
+                files.insert(p.clone(), base64::engine::general_purpose::STANDARD.encode(bytes));
+            } else {
+                files.insert(p.clone(), read(dir, p)?);
+            }
         }
     }
     if let Some(fx) = fx {
@@ -1619,7 +1669,8 @@ impl Host {
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
                 let legacy = legacy_bundle(&bundle, &manifest, !picks.is_empty());
-                self.handle.start_resource_with_legacy(bundle, legacy);
+                let keyless = keyless_bundle(&bundle, &manifest);
+                self.handle.start_resource_variants(bundle, legacy, keyless);
             }
             Ok(Running {
                 db,

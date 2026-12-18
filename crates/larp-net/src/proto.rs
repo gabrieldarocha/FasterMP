@@ -953,6 +953,9 @@ pub enum ClientMsg {
         /// Only read from pre-release games. New clients wait for Challenge.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fluxer: Option<crate::fluxer::Pass>,
+        /// M15b51m: the client program, self-reported (`sixm-ps5-bridge M15b51m`); older servers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
     },
     /// The server's challenge signed with the key (hex).
     Proof {
@@ -2114,13 +2117,21 @@ mod tests {
         let pass = crate::fluxer::Pass::issue(&issuer, account, &"f".repeat(64), u64::MAX / 2);
         let msg = ClientMsg::Hello {
             name: "\u{1f600}".repeat(32), key: "f".repeat(64), version: VERSION,
-            outfits: Some(true), street: Some(true), build: Some(u32::MAX), mod_v1: Some(1), things: None, fluxer: Some(pass),
+            outfits: Some(true), street: Some(true), build: Some(u32::MAX), mod_v1: Some(1), things: None, fluxer: Some(pass), client: Some("x".repeat(64)),
         };
         let bytes = serde_json::to_vec(&msg).unwrap();
         assert!(bytes.len() <= MAX_HELLO && MAX_HELLO == 4096, "{} bytes", bytes.len());
         let Legacy::Hello { name, key, version, outfits, street } = serde_json::from_slice(&bytes).unwrap();
         assert_eq!((name, key, version, outfits, street), ("\u{1f600}".repeat(32), "f".repeat(64), 11, Some(true), Some(true)));
         assert_eq!(serde_json::from_slice::<ClientMsg>(&bytes).unwrap(), msg);
+    }
+
+    /// M15b51m: a Hello with a field this server doesn't know (the PS5 bridge's `client`) is still read.
+    #[test]
+    fn hello_with_an_unknown_field_is_accepted() {
+        let j = r#"{"t":"hello","name":"Sam [PS5]","key":"ab","version":11,"build":199,"client":"sixm-ps5-bridge M15b51m","future":{"x":1}}"#;
+        let msg: ClientMsg = serde_json::from_str(j).unwrap();
+        assert!(matches!(msg, ClientMsg::Hello { ref name, build: Some(199), .. } if name == "Sam [PS5]"));
     }
 
     #[test]

@@ -43,12 +43,19 @@ Before you start, some scripts won't work whatever you do:
 | Events | `AddEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent`, `CancelEvent` |
 | Commands and keys | `RegisterCommand`, `ExecuteCommand`, `RegisterKeyMapping` (keyboard) |
 | Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (`license:`, and `fluxer:` for a player signed in with Fluxer), `DropPlayer`, `IsPlayerAceAllowed` (true for FasterMP admins) |
+| Routing buckets | `SetPlayerRoutingBucket`, `GetPlayerRoutingBucket`, their `Entity` kin for a player's ped, and `SetRoutingBucketPopulationEnabled`: FasterMP's zones |
+| Deaths | `baseevents:onPlayerKilled` and `baseevents:onPlayerDied` on the server, from the player's own game (a claim, as `player_died`); `playerDropped` says why they went |
 | Exports | `exports("name", fn)` and `exports.other:name(...)` between resources on the same side: server to server, and game to game. Never across the network. See `exports` in the [reference](reference.md) |
+| spawnmanager | `exports.spawnmanager:spawnPlayer`, `setAutoSpawn`, `setAutoSpawnCallback`, `forceRespawn`, `addSpawnPoint`, `removeSpawnPoint` and `loadSpawns` in the game, answered by FasterMP itself ([reference](reference.md#spawnmanager-exports)) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
 | Settings | `GetConvar`, `GetConvarInt`, `GetConvarFloat`, `GetConvarBool`: the host's `[convars]` (server only) and `[convars_players]` (players too) tables in `server.toml` |
+| Player state bags | `Player(id).state`, `LocalPlayer.state` and `AddStateBagChangeHandler`, as FasterMP's player data: the server's replicated sets reach every game. `GlobalState` and `Entity(e).state` aren't here yet ([reference](reference.md#state-bags)) |
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |
 | Text | `chat:addMessage`; `chat:addSuggestion`, `chat:removeSuggestion` and `chat:clear` for the chat box ([reference](reference.md#bundled-resource-events)); help text and notifications come as FasterMP notices |
 | Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityMaxHealth`, `GetPedMaxHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
+| Your own character | `SetEntityCoords`, `SetPedIntoVehicle`, `TaskLeaveVehicle`, `SetEntityHealth`, `NetworkResurrectLocalPlayer`, `GetSelectedPedWeapon`, `RemoveWeaponFromPed`, the ammo ones and their kin, for `PlayerPedId()` only, made from FasterMP's functions in section 3. A seat only in a car the server shares |
+| The map | `RequestIpl` and its kin, `SetNewWaypoint`, `SetWaypointOff`, `IsWaypointActive`, and the waypoint as `GetFirstBlipInfoId(8)` |
+| Controls | `IsControlJustPressed` and its kin: the key GTA V gives the control on a keyboard, so `38` is `E`. Mouse controls are never pressed. `DisableControlAction` for jump, enter, attack, aim, punches and the weapon wheel |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 
 Some answers are fixed: `GetPlayerEndpoint` is empty, a
@@ -60,6 +67,11 @@ and give your default for a name the host did not set. A script in the game
 sees only `[convars_players]`: a name from `[convars]` gives your default there. `SetConvar` is ignored.
 
 ## 3. What to use instead
+
+The first rows also work under their FiveM names, for the player's own
+character ([reference](reference.md#client-changes-and-controls)). The
+FasterMP function says more: why a move or a seat was refused, and options
+FiveM's don't have.
 
 | FiveM | FasterMP |
 |---|---|
@@ -73,11 +85,11 @@ sees only `[convars_players]`: a name from `[convars]` gives your default there.
 | `SetPlayerModel` | `skin.set(model)` in the game |
 | `SetPedAmmo`, `AddAmmoToPed` | `ammo.fill(amount)` in the game, for the weapon in the player's hands |
 | `GetAmmoInPedWeapon` | `ammo.count()` in the game, for the weapon in the player's hands |
-| `SetPlayerRoutingBucket` | `set_zone(player, n)` on the server |
+| `SetPlayerRoutingBucket` | works; `set_zone(player, n)` on the server is the same |
 | `weaponDamageEvent` + `CancelEvent` | `on("impact", ...)` and return `false` |
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |
 | `DrawText`, `AddTextEntry` | `ui.show`, `ui.notify`, or a page |
-| `GiveWeaponToPed`, `SetEntityHealth`, `SetPedComponentVariation`, `AddBlipForCoord`, `CreatePed`, `CreateObject` | nothing yet |
+| `GiveWeaponToPed`, `SetPedComponentVariation`, `AddBlipForCoord`, `CreatePed`, `CreateObject` | nothing yet |
 
 **Models are different.** This is another game: `sultan` isn't in it, and
 hashes are 64 bits. Take one from the [`car`](../../apps/sixm-server/resources/car/server.luau)

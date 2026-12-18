@@ -44,6 +44,8 @@ pub mod station;
 pub mod streams;
 pub mod update;
 pub mod tls;
+/// M15b51m: what this client is, sent in Hello as `client` when set (the PS5 bridge sets it; the game doesn't).
+pub static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The FasterMP build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
@@ -1486,6 +1488,29 @@ mod tests {
         handle.stop_resource("big");
         events(&a, 100);
 
+        // Key support is independent of whether the client accepts large bundles.
+        let keyless = Bundle::new("keys", vec![], Default::default());
+        let keyed = Bundle::new("keys", vec![], [("models/key.model.json".into(), "{}".into())].into());
+        handle.start_resource_variants(keyed.clone(), None, Some(keyless.clone()));
+        let join = |name, bits| Client::connect_with_mod_bits(&server.addr.to_string(), name, Identity::generate().unwrap(), Some(bits)).unwrap();
+        let old = join("keyless", world::BIG_BUNDLES);
+        let new = join("keyed", world::KEYED_MODELS);
+        for (peer, expected, other) in [(&old, &keyless, &keyed), (&new, &keyed, &keyless)] {
+            let mut seen = events(peer, 300);
+            peer.fetch("keys");
+            for _ in 0..20 {
+                seen.extend(events(peer, 100));
+                if seen.iter().any(|e| matches!(e, Event::Bundle(_))) { break; }
+            }
+            assert!(seen.iter().any(|e| matches!(e, Event::Resources(r) if r.contains(&expected.reference()))), "{seen:?}");
+            assert!(seen.iter().any(|e| matches!(e, Event::Bundle(b) if b.hash == expected.hash)), "{seen:?}");
+            assert!(!seen.iter().any(|e| matches!(e, Event::Bundle(b) if b.hash == other.hash)), "{seen:?}");
+        }
+        old.close();
+        new.close();
+        handle.stop_resource("keys");
+        events(&a, 100);
+
         // A changed resource and a stopped one reach those in.
         let mut files = bundle.files.clone();
         files.insert("client.luau".into(), "print('changed')".into());
@@ -2788,7 +2813,7 @@ mod tests {
         let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
         let addr = server.addr.to_string();
         // Legacy Build 193 client (no WANTED bit): SHARED_WANTED is stripped so police stay off.
-        let legacy_offer = world::offer().unwrap() & !world::WANTED;
+        let legacy_offer = world::offer_without(world::WANTED | world::KEYED_MODELS).unwrap();
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
