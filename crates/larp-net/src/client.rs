@@ -603,17 +603,17 @@ impl Client {
 
     /// Only the listed join button with a disclosure may opt into sharing.
     pub fn connect_listed(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool) -> Result<Client, Error> {
-        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, None, crate::world::GRAPPLE)
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, None, crate::world::GRAPPLE | crate::world::SCRIPT_PROPS)
     }
 
     /// As [`Client::connect_listed`], and takes the files a server offers (see [`crate::streams`]),
     /// kept in `cache`.
     pub fn connect_streaming(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
-        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), crate::world::GRAPPLE)
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), crate::world::GRAPPLE | crate::world::SCRIPT_PROPS)
     }
 
-    /// As [`Client::connect_streaming`], for the game that captures and plays
-    /// the held player's pose. Other callers, including the bridge, leave it off.
+    /// As [`Client::connect_streaming`], for the PC game that runs grapple playback
+    /// and the `map_objects` server-prop placer. Other callers, including the bridge, leave them off.
     pub fn connect_game(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
         Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), 0)
     }

@@ -1425,7 +1425,7 @@ pub fn tick(m: &Mod) {
             }
             if let Event::Script { name, .. } = &e
                 && name == crate::map_objects::SERVER_EVENT
-                && view_now.mod_bits & larp_net::world::SCRIPT_PROPS == 0
+                && client.with_view(|v| v.mod_bits) & larp_net::world::SCRIPT_PROPS == 0
             {
                 continue;
             }

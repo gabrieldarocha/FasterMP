@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use larp_net::server::{Handle, Target};
+use larp_net::server::{Handle, MapViewer};
 use mlua::{Table, Value};
 use serde_json::json;
 use sixm_script::{Json, Vm};
@@ -134,7 +134,9 @@ impl Entry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewerState {
     session: u64,
-    zone: u32,
+    /// `Some(zone)` once synced for that zone; `None` when a send failed mid-session
+    /// so the next tick forces a full reset snapshot (even if the new zone is empty).
+    zone: Option<u32>,
 }
 
 pub(super) struct Props {
@@ -248,6 +250,14 @@ impl Props {
     /// snapshots to late-joiners, reconnects, and players who changed zone.
     pub(super) fn sync(&mut self, h: &Handle) {
         let live = h.map_viewers();
+        self.sync_with(&live, |viewer, payload| emit_to(h, viewer, payload));
+    }
+
+    fn sync_with(
+        &mut self,
+        live: &[MapViewer],
+        mut send: impl FnMut(MapViewer, Json) -> bool,
+    ) {
         let live_ids: BTreeSet<u32> = live.iter().map(|v| v.id).collect();
         self.viewers.retain(|id, _| live_ids.contains(id));
 
@@ -258,18 +268,17 @@ impl Props {
         let pending_dels = std::mem::take(&mut self.pending_dels);
 
         let mut sent_ids: Vec<u64> = Vec::new();
-        for viewer in &live {
+        for viewer in live {
             if viewer.bits & larp_net::world::SCRIPT_PROPS == 0 {
                 continue;
             }
             let now_state = ViewerState {
                 session: viewer.session,
-                zone: viewer.zone,
+                zone: Some(viewer.zone),
             };
             let prev = self.viewers.get(&viewer.id).copied();
             if prev != Some(now_state) {
                 let same_session = prev.is_some_and(|p| p.session == viewer.session);
-                self.viewers.insert(viewer.id, now_state);
                 let visible: Vec<&Entry> = self
                     .entries
                     .values()
@@ -277,34 +286,68 @@ impl Props {
                     .collect();
                 if visible.is_empty() {
                     if same_session {
-                        emit_to(
-                            h,
-                            viewer.id,
+                        if send(
+                            *viewer,
                             json!({ "op": "snap", "reset": true, "done": true, "items": [] }),
-                        );
+                        ) {
+                            self.viewers.insert(viewer.id, now_state);
+                        } else {
+                            // Keep session recorded with `zone: None` so the next tick still
+                            // sends an empty reset snapshot if this session stays in an empty zone.
+                            self.viewers.insert(
+                                viewer.id,
+                                ViewerState {
+                                    session: viewer.session,
+                                    zone: None,
+                                },
+                            );
+                        }
+                    } else {
+                        self.viewers.insert(viewer.id, now_state);
                     }
                     continue;
                 }
-                for e in &visible {
-                    sent_ids.push(e.id);
-                }
                 let total_chunks = visible.len().div_ceil(SNAPSHOT_CHUNK);
+                let mut all_ok = true;
+                let mut emitted_any = false;
                 for (i, chunk) in visible.chunks(SNAPSHOT_CHUNK).enumerate() {
                     let items: Vec<Json> = chunk.iter().map(|e| e.to_wire()).collect();
-                    emit_to(
-                        h,
-                        viewer.id,
+                    if !send(
+                        *viewer,
                         json!({
                             "op": "snap",
                             "reset": i == 0,
                             "done": i + 1 == total_chunks,
                             "items": items,
                         }),
+                    ) {
+                        all_ok = false;
+                        break;
+                    }
+                    emitted_any = true;
+                    for e in chunk {
+                        sent_ids.push(e.id);
+                    }
+                }
+                if all_ok {
+                    self.viewers.insert(viewer.id, now_state);
+                } else if same_session || emitted_any {
+                    // Client may hold a partial `server_snap` or previous-zone props on this
+                    // session: force a full reset snapshot (even if empty) on the next tick.
+                    self.viewers.insert(
+                        viewer.id,
+                        ViewerState {
+                            session: viewer.session,
+                            zone: None,
+                        },
                     );
+                } else {
+                    self.viewers.remove(&viewer.id);
                 }
                 continue;
             }
 
+            let mut viewer_ok = true;
             if !pending_dels.is_empty() {
                 let dels: Vec<u64> = pending_dels
                     .iter()
@@ -315,22 +358,37 @@ impl Props {
                     .map(|(&id, _)| id)
                     .collect();
                 for chunk in dels.chunks(DEL_CHUNK) {
-                    emit_to(h, viewer.id, json!({ "op": "del", "ids": chunk }));
+                    if !send(*viewer, json!({ "op": "del", "ids": chunk })) {
+                        viewer_ok = false;
+                        break;
+                    }
                 }
             }
-            if !pending_sets.is_empty() {
+            if viewer_ok && !pending_sets.is_empty() {
                 let sets: Vec<&Entry> = pending_sets
                     .iter()
                     .filter_map(|id| self.entries.get(id))
                     .filter(|e| e.visible_to(viewer.zone, viewer.bits))
                     .collect();
-                for e in &sets {
-                    sent_ids.push(e.id);
-                }
                 for chunk in sets.chunks(SNAPSHOT_CHUNK) {
                     let items: Vec<Json> = chunk.iter().map(|e| e.to_wire()).collect();
-                    emit_to(h, viewer.id, json!({ "op": "set", "items": items }));
+                    if !send(*viewer, json!({ "op": "set", "items": items })) {
+                        viewer_ok = false;
+                        break;
+                    }
+                    for e in chunk {
+                        sent_ids.push(e.id);
+                    }
                 }
+            }
+            if !viewer_ok {
+                self.viewers.insert(
+                    viewer.id,
+                    ViewerState {
+                        session: viewer.session,
+                        zone: None,
+                    },
+                );
             }
         }
         for id in sent_ids {
@@ -339,13 +397,8 @@ impl Props {
     }
 }
 
-fn emit_to(h: &Handle, player_id: u32, payload: Json) {
-    h.emit_for_feature(
-        Target::Player(player_id),
-        larp_net::world::SCRIPT_PROPS,
-        EVENT,
-        vec![payload],
-    );
+fn emit_to(h: &Handle, viewer: MapViewer, payload: Json) -> bool {
+    h.emit_to_viewer(viewer, larp_net::world::SCRIPT_PROPS, EVENT, vec![payload])
 }
 
 fn table_number(t: &Table, caller: &str, key: &str, default: Option<f64>) -> mlua::Result<f64> {
@@ -546,5 +599,62 @@ mod tests {
         assert!(p.entries.is_empty());
         assert!(p.pending_sets.is_empty());
         assert!(p.pending_dels.is_empty());
+    }
+
+    #[test]
+    fn failed_partial_snap_or_delta_forces_empty_reset_on_next_sync() {
+        let viewer = |session: u64, zone: u32| MapViewer {
+            id: 1,
+            session,
+            view: 0,
+            zone,
+            bits: larp_net::world::SCRIPT_PROPS,
+            pos: None,
+            driving: false,
+            walking: false,
+        };
+        // Trace A: 2-chunk snap (>256 props) fails on chunk 1 due to concurrent zone switch to empty zone 7.
+        let mut p = Props::default();
+        for i in 0..(SNAPSHOT_CHUNK + 2) {
+            p.place(1, "big", false, sample(0x100 + i as u64, Some(0))).unwrap();
+        }
+        let mut sent = Vec::new();
+        let mut calls = 0usize;
+        p.sync_with(&[viewer(10, 0)], |_, payload| {
+            calls += 1;
+            if calls == 1 {
+                sent.push(payload);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["reset"], true);
+        assert_eq!(sent[0]["done"], false);
+
+        // Next tick: same session is now in empty zone 7 -> MUST send empty reset snap to un-wedge `server_snap`.
+        sent.clear();
+        p.sync_with(&[viewer(10, 7)], |_, payload| {
+            sent.push(payload);
+            true
+        });
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0], json!({ "op": "snap", "reset": true, "done": true, "items": [] }));
+
+        // Trace B: synced viewer in zone 0 has its `del` fail due to zone move to empty zone 7 -> next tick resets.
+        let mut p2 = Props::default();
+        let id = p2.place(1, "res", false, sample(0x200, Some(0))).unwrap();
+        p2.sync_with(&[viewer(20, 0)], |_, _| true);
+        assert!(p2.remove(1, id).unwrap());
+        p2.sync_with(&[viewer(20, 0)], |_, _| false);
+
+        sent.clear();
+        p2.sync_with(&[viewer(20, 7)], |_, payload| {
+            sent.push(payload);
+            true
+        });
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0], json!({ "op": "snap", "reset": true, "done": true, "items": [] }));
     }
 }

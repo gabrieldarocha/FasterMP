@@ -2399,15 +2399,20 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             rt.hud_visible = Some(visible);
         }
         // No connection (disconnected, joining another): nothing of the last
-        // server's runs (including server-placed props when no client resource ran).
-        if client.is_none() && (!rt.running.is_empty() || crate::map_objects::has_any()) {
+        // server's runs (including server-placed props or pending downloads when no client resource ran).
+        if client.is_none()
+            && (!rt.running.is_empty()
+                || !rt.wanted.is_empty()
+                || !rt.wanted_at.is_empty()
+                || crate::map_objects::has_any())
+        {
             let names: Vec<String> = rt.running.keys().cloned().collect();
             for n in names {
                 rt.stop(m, &n);
             }
             rt.wanted.clear();
             rt.wanted_at.clear();
-            // The map tick runs only while connected: the map's objects and hides go now.
+            // Clear active entries and hides now; unconfirmed cleanups continue retrying on subsequent ticks.
             crate::map_objects::clear(m);
             crate::map_parts::clear(m);
             #[cfg(windows)]
@@ -2529,11 +2534,13 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         rt.god.also(asked.invincible);
         rt.god.tick(m);
         crate::car_tune::tick(m, rt.shared.borrow().view.as_deref(), std::time::Instant::now());
-        let defer_server_spawns = rt
+        let defer_server_owners: Vec<String> = rt
             .wanted_at
-            .values()
-            .any(|since| since.elapsed() < std::time::Duration::from_secs(5));
-        crate::map_objects::tick(m, std::time::Instant::now(), defer_server_spawns);
+            .iter()
+            .filter(|(_, since)| since.elapsed() < std::time::Duration::from_secs(5))
+            .map(|(name, _)| name.clone())
+            .collect();
+        crate::map_objects::tick(m, std::time::Instant::now(), &defer_server_owners);
         rt.ped_flags.tick(m, &asked);
         // The keys changed hands: the left shows the panel of the one on top.
         apply_all(m, &mut rt.shared.borrow_mut());
@@ -2730,6 +2737,7 @@ pub fn stop_all(m: &Mod) {
             s.fx.apply(m);
         }
         rt.wanted.clear();
+        rt.wanted_at.clear();
         rt.queue.clear();
         let _ = drain_local_wanted();
         crate::fivem::new_frame();

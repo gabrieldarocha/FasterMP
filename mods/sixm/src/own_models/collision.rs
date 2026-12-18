@@ -33,6 +33,7 @@
 //! already exists, is left as it is. `models collision off` stops it for models not yet done.
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::game_notice::{Code, holds};
 
@@ -328,6 +329,8 @@ struct Published {
     arch: usize,
     /// Times the game's maker ran for it and made no archetype, or our flags didn't hold.
     failed: u32,
+    /// When the last failed attempt ran, so multiple props loading in one tick share one retry.
+    last_fail: Option<Instant>,
     /// Its size.
     bytes: usize,
 }
@@ -337,6 +340,9 @@ static PUBLISHED: Mutex<Vec<Published>> = Mutex::new(Vec::new());
 
 /// Times the maker may run for one composite and make no archetype before it is left alone.
 const MOST_TRIES: u32 = 3;
+/// Minimum interval between failed attempts for the same model so concurrent props on one tick
+/// cannot burn all [`MOST_TRIES`] in 0 ms.
+const RETRY_COOLDOWN: Duration = Duration::from_millis(150);
 /// All the composites published this run together: past it, a new shape gets no collision. One
 /// composite is made per model and shape, and used again each time the model streams back in.
 const MOST_PUBLISHED: usize = 64 << 20;
@@ -365,36 +371,124 @@ enum Step {
     /// Ours, with no archetype (the maker made none, or the install stopped half way): the
     /// maker again, with this composite (`Some`) or this shape's for a new shape (`None`).
     Retry(Option<usize>),
-    /// Not ours, or ours and given up on: left as it is.
-    Keep(&'static str),
+    /// Confirmed native collision bound already present on the model/archetype: kept.
+    NativeBound(&'static str),
+    /// Cannot install collision (bound-less physics already built, stale composite, or retries exhausted).
+    Refused(&'static str),
 }
 
 fn step(published: &[Published], key: u64, generation: u64, on: usize, arch: usize, bound: usize, flagged: bool) -> Step {
     let ours = published.iter().find(|p| p.key == key && p.comp == on && on != 0);
+    let on_is_any_ours = on != 0 && published.iter().any(|p| p.comp == on);
+    let bound_is_ours = bound != 0 && published.iter().any(|p| p.comp == bound);
     match (on, arch, ours) {
         (0, 0, _) => Step::Fresh,
-        (0, _, _) => Step::Keep("the model's physics is made already: no collision for it this run"),
-        (_, _, None) => Step::Keep("the model has collision of its own: kept"),
-        (_, 0, Some(p)) if p.failed >= MOST_TRIES => Step::Keep("the game made no archetype for it: left alone"),
+        (0, _, _) => {
+            if bound != 0 && !bound_is_ours {
+                Step::NativeBound("the model has collision of its own: kept")
+            } else {
+                Step::Refused("the model's physics is made already: no collision for it this run")
+            }
+        }
+        (_, _, None) => {
+            if !on_is_any_ours && (arch == 0 || (bound != 0 && !bound_is_ours)) {
+                Step::NativeBound("the model has collision of its own: kept")
+            } else {
+                Step::Refused("the model's physics is made already: no collision for it this run")
+            }
+        }
+        (_, 0, Some(p)) if p.failed >= MOST_TRIES => Step::Refused("the game made no archetype for it: left alone"),
         (_, 0, Some(p)) => Step::Retry((p.generation == generation).then_some(p.comp)),
-        (_, _, Some(_)) if bound != on => Step::Keep("its archetype holds a bound not ours: kept"),
+        (_, _, Some(_)) if bound != on => {
+            if bound != 0 && !bound_is_ours {
+                Step::NativeBound("its archetype holds a bound not ours: kept")
+            } else {
+                Step::Refused("its archetype holds a bound not ours: left alone")
+            }
+        }
         (_, _, Some(p)) if p.generation == generation && flagged => Step::Done,
-        (_, _, Some(p)) if p.generation == generation && p.failed >= MOST_TRIES => Step::Keep("our flags don't hold on its archetype: left alone"),
+        (_, _, Some(p)) if p.generation == generation && p.failed >= MOST_TRIES => {
+            Step::Refused("our flags don't hold on its archetype: left alone")
+        }
         (_, _, Some(p)) if p.generation == generation => Step::Flags,
         (_, _, Some(_)) => Step::Swap,
     }
 }
 
-/// Confirmed outcome of installing collision on a model.
+/// Detail for a confirmed [`InstallStatus::Ready`] receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReadyNote {
+    /// Fresh composite installed or flags restored.
+    Installed(String),
+    /// Existing native bound kept on the model or archetype.
+    NativeKept(&'static str),
+    /// Already installed and verified on an earlier call.
+    AlreadyDone,
+}
+
+/// Confirmed outcome of installing or checking collision on a model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum InstallStatus {
-    /// Collision is confirmed active on the model (`Some(msg)` describes a fresh install or kept native bound; `None` when already done).
-    Ready(Option<String>),
-    /// Transient failure (`MAKE_ARCHETYPE` or flags didn't hold, below [`MOST_TRIES`]): retryable.
+    /// Collision is confirmed active on the model.
+    Ready(ReadyNote),
+    /// Transient failure (`MAKE_ARCHETYPE` or flags didn't hold, below [`MOST_TRIES`], or in retry cooldown).
     Pending(&'static str),
     /// Permanently unavailable for this model or run (`off`, wrong build, unwritable, memory full,
     /// empty built physics, or [`MOST_TRIES`] exhausted).
     Refused(&'static str),
+}
+
+/// Read-only check for whether a model already has confirmed collision (a native bound or an
+/// already-installed flagged composite of ours) without mutating memory or calling `MAKE_ARCHETYPE`.
+pub(super) fn existing_status(base: usize, key: u64, info: usize, drawable: usize) -> InstallStatus {
+    if !(crate::pool::title() == Some(base) && [&LOCK, &UNLOCK].into_iter().all(holds)) {
+        return InstallStatus::Refused("off");
+    }
+    let slot = drawable + 0xC8;
+    if !(crate::pool::readable(base + NATIVE_LOCK, 0x20)
+        && crate::pool::readable(slot, 8)
+        && crate::pool::readable(info + 8, 8))
+    {
+        return InstallStatus::Refused("off");
+    }
+    let published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: LOCK/UNLOCK verified against build bytes; read-only inspection under native lock.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK.rva);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.rva);
+        lock(base + NATIVE_LOCK);
+        let r = locked_existing(base, &published, key, info, slot);
+        unlock(base + NATIVE_LOCK);
+        r
+    }
+}
+
+fn locked_existing(base: usize, published: &[Published], key: u64, info: usize, slot: usize) -> InstallStatus {
+    let Some(on) = read::<usize>(slot) else {
+        return InstallStatus::Refused("off");
+    };
+    let Some(arch) = read::<usize>(info + 8) else {
+        return InstallStatus::Refused("off");
+    };
+    let archetype = |a: usize| a != 0 && read::<usize>(a) == Some(base + ARCHETYPE_VTABLE);
+    let bound = if archetype(arch) { read::<usize>(arch + 0x20).unwrap_or(0) } else { 0 };
+    let flagged = archetype(arch) && read::<[u32; 2]>(arch + 0x28) == Some([TYPE_FLAGS, INCLUDE_FLAGS]);
+    let ours = published.iter().find(|p| p.key == key && p.comp == on && on != 0);
+    let on_is_any_ours = on != 0 && published.iter().any(|p| p.comp == on);
+    let bound_is_ours = bound != 0 && published.iter().any(|p| p.comp == bound);
+    match (on, arch, ours) {
+        (_, _, Some(_)) if arch != 0 && bound == on && flagged => InstallStatus::Ready(ReadyNote::AlreadyDone),
+        (_, _, Some(_)) if bound != 0 && bound != on && !bound_is_ours => {
+            InstallStatus::Ready(ReadyNote::NativeKept("its archetype holds a bound not ours: kept"))
+        }
+        (0, _, _) if arch != 0 && bound != 0 && !bound_is_ours => {
+            InstallStatus::Ready(ReadyNote::NativeKept("the model has collision of its own: kept"))
+        }
+        (_, _, None) if on != 0 && !on_is_any_ours && (arch == 0 || (bound != 0 && !bound_is_ours)) => {
+            InstallStatus::Ready(ReadyNote::NativeKept("the model has collision of its own: kept"))
+        }
+        _ => InstallStatus::Refused("off"),
+    }
 }
 
 /// Gives the model (`info`, its `drawable`) the collision `pieces`, if it has none of its own:
@@ -402,7 +496,7 @@ pub(super) enum InstallStatus {
 /// objects made from then on (the old stays held for the objects that have it).
 pub(super) fn install_status(base: usize, key: u64, info: usize, drawable: usize, pieces: &[Piece]) -> InstallStatus {
     if !ON.load(Ordering::Relaxed) || pieces.is_empty() {
-        return InstallStatus::Refused("off");
+        return existing_status(base, key, info, drawable);
     }
     if !(crate::pool::title() == Some(base) && [&MAKE_ARCHETYPE, &LOCK, &UNLOCK].into_iter().all(holds)) {
         return InstallStatus::Refused("not this game build: no collision");
@@ -425,7 +519,7 @@ pub(super) fn install_status(base: usize, key: u64, info: usize, drawable: usize
         let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.rva);
         let make: extern "system" fn(usize, u32) -> u8 = std::mem::transmute(base + MAKE_ARCHETYPE.rva);
         lock(base + NATIVE_LOCK);
-        let r = locked_status(base, &mut published, key, generation, info, slot, pieces, make);
+        let r = locked_status_at(base, &mut published, key, generation, info, slot, pieces, make, Some(Instant::now()));
         unlock(base + NATIVE_LOCK);
         r
     }
@@ -434,8 +528,9 @@ pub(super) fn install_status(base: usize, key: u64, info: usize, drawable: usize
 #[cfg(test)]
 pub(super) fn install(base: usize, key: u64, info: usize, drawable: usize, pieces: &[Piece]) -> Result<String, &'static str> {
     match install_status(base, key, info, drawable, pieces) {
-        InstallStatus::Ready(Some(msg)) => Ok(msg),
-        InstallStatus::Ready(None) => Err("done"),
+        InstallStatus::Ready(ReadyNote::Installed(msg)) => Ok(msg),
+        InstallStatus::Ready(ReadyNote::NativeKept(why)) => Err(why),
+        InstallStatus::Ready(ReadyNote::AlreadyDone) => Err("done"),
         InstallStatus::Pending(why) | InstallStatus::Refused(why) => Err(why),
     }
 }
@@ -446,7 +541,7 @@ pub(super) fn install(base: usize, key: u64, info: usize, drawable: usize, piece
 /// The native lock held; `slot` (the drawable's +C8) and `info` + 8 writable; `make` the checked
 /// archetype maker.
 #[allow(clippy::too_many_arguments)]
-unsafe fn locked_status(
+unsafe fn locked_status_at(
     base: usize,
     published: &mut Vec<Published>,
     key: u64,
@@ -455,12 +550,25 @@ unsafe fn locked_status(
     slot: usize,
     pieces: &[Piece],
     make: extern "system" fn(usize, u32) -> u8,
+    now: Option<Instant>,
 ) -> InstallStatus {
-    let on = read::<usize>(slot).unwrap_or(usize::MAX);
-    let arch = read::<usize>(info + 8).unwrap_or(usize::MAX);
+    let Some(on) = read::<usize>(slot) else {
+        return InstallStatus::Refused("drawable bound unreadable: no collision");
+    };
+    let Some(arch) = read::<usize>(info + 8) else {
+        return InstallStatus::Refused("model archetype unreadable: no collision");
+    };
     let archetype = |a: usize| a != 0 && read::<usize>(a) == Some(base + ARCHETYPE_VTABLE) && super::hook::writable(a + 0x20, 0x10);
     let bound = if archetype(arch) { read::<usize>(arch + 0x20).unwrap_or(0) } else { 0 };
     let flagged = archetype(arch) && read::<[u32; 2]>(arch + 0x28) == Some([TYPE_FLAGS, INCLUDE_FLAGS]);
+    let in_cooldown = |published: &[Published], comp: usize| -> bool {
+        let Some(t) = now else { return false };
+        published
+            .iter()
+            .find(|p| p.comp == comp)
+            .and_then(|p| p.last_fail)
+            .is_some_and(|at| t.saturating_duration_since(at) < RETRY_COOLDOWN)
+    };
     // This model's composite for this shape: the one made before, else a new one in budget.
     let shape = |published: &mut Vec<Published>| -> Result<usize, &'static str> {
         if let Some(p) = published.iter().find(|p| p.key == key && p.generation == generation) {
@@ -472,21 +580,28 @@ unsafe fn locked_status(
             return Err("this run's collision memory is used up: no collision for this shape");
         }
         let comp = block.publish();
-        published.push(Published { key, generation, comp, arch: 0, failed: 0, bytes });
+        published.push(Published { key, generation, comp, arch: 0, failed: 0, last_fail: None, bytes });
         Ok(comp)
     };
-    // Records how it went for `comp`: on `a` with our flags, or one more failure (returning total failures).
+    // Records how it went for `comp`: resets failure count on confirmed success, or records a failure.
     let note = |published: &mut Vec<Published>, comp: usize, a: Option<usize>| -> u32 {
         if let Some(p) = published.iter_mut().find(|p| p.comp == comp) {
             p.arch = a.unwrap_or(0);
-            if a.is_none() {
+            if a.is_some() {
+                p.failed = 0;
+                p.last_fail = None;
+            } else {
                 p.failed += 1;
+                p.last_fail = now;
             }
             return p.failed;
         }
         MOST_TRIES
     };
     let made = |published: &mut Vec<Published>, comp: usize| -> InstallStatus {
+        if in_cooldown(published, comp) {
+            return InstallStatus::Pending("the game made no archetype for it, or our flags didn't hold: collision may not hold the player");
+        }
         // SAFETY: the caller's: under the native lock, writable, the checked maker.
         unsafe { (slot as *mut usize).write_volatile(comp) };
         make(info, 1);
@@ -494,34 +609,29 @@ unsafe fn locked_status(
         let held = archetype(a) && read::<usize>(a + 0x20) == Some(comp) && flags(a);
         let fails = note(published, comp, held.then_some(a));
         if held {
-            InstallStatus::Ready(Some(format!("{} box(es)", pieces.len())))
+            InstallStatus::Ready(ReadyNote::Installed(format!("{} box(es)", pieces.len())))
         } else {
             let why = "the game made no archetype for it, or our flags didn't hold: collision may not hold the player";
             if fails >= MOST_TRIES { InstallStatus::Refused(why) } else { InstallStatus::Pending(why) }
         }
     };
     match step(published, key, generation, on, arch, bound, flagged) {
-        Step::Done => InstallStatus::Ready(None),
-        Step::Keep(why) => {
-            // A model that already carries its own native bound is genuinely solid.
-            let has_native_bound = (on != 0 && !published.iter().any(|p| p.key == key && p.comp == on))
-                || (bound != 0 && bound != on);
-            if has_native_bound {
-                InstallStatus::Ready(Some(why.to_owned()))
-            } else {
-                InstallStatus::Refused(why)
-            }
-        }
+        Step::Done => InstallStatus::Ready(ReadyNote::AlreadyDone),
+        Step::NativeBound(why) => InstallStatus::Ready(ReadyNote::NativeKept(why)),
+        Step::Refused(why) => InstallStatus::Refused(why),
         Step::Fresh | Step::Retry(None) => match shape(published) {
             Ok(comp) => made(published, comp),
             Err(why) => InstallStatus::Refused(why),
         },
         Step::Retry(Some(comp)) => made(published, comp),
         Step::Flags => {
+            if in_cooldown(published, on) {
+                return InstallStatus::Pending("our flags don't hold on its archetype");
+            }
             let held = flags(arch);
             let fails = note(published, on, held.then_some(arch));
             if held {
-                InstallStatus::Ready(Some("our flags put back on its archetype".into()))
+                InstallStatus::Ready(ReadyNote::Installed("our flags put back on its archetype".into()))
             } else {
                 let why = "our flags don't hold on its archetype";
                 if fails >= MOST_TRIES { InstallStatus::Refused(why) } else { InstallStatus::Pending(why) }
@@ -529,6 +639,9 @@ unsafe fn locked_status(
         }
         Step::Swap => match shape(published) {
             Ok(comp) => {
+                if in_cooldown(published, comp) {
+                    return InstallStatus::Pending("its flags didn't hold");
+                }
                 // SAFETY: the caller's; the archetype checked writable just above.
                 unsafe {
                     (slot as *mut usize).write_volatile(comp);
@@ -537,7 +650,7 @@ unsafe fn locked_status(
                 let held = flags(arch);
                 let fails = note(published, comp, held.then_some(arch));
                 if held {
-                    InstallStatus::Ready(Some(format!("{} box(es), a new shape: objects made from now on have it", pieces.len())))
+                    InstallStatus::Ready(ReadyNote::Installed(format!("{} box(es), a new shape: objects made from now on have it", pieces.len())))
                 } else {
                     let why = "its flags didn't hold";
                     if fails >= MOST_TRIES { InstallStatus::Refused(why) } else { InstallStatus::Pending(why) }
@@ -560,10 +673,10 @@ unsafe fn locked(
     pieces: &[Piece],
     make: extern "system" fn(usize, u32) -> u8,
 ) -> Result<String, &'static str> {
-    match unsafe { locked_status(base, published, key, generation, info, slot, pieces, make) } {
-        InstallStatus::Ready(Some(msg)) if msg.contains("kept") => Err("kept"),
-        InstallStatus::Ready(Some(msg)) => Ok(msg),
-        InstallStatus::Ready(None) => Err("done"),
+    match unsafe { locked_status_at(base, published, key, generation, info, slot, pieces, make, None) } {
+        InstallStatus::Ready(ReadyNote::Installed(msg)) => Ok(msg),
+        InstallStatus::Ready(ReadyNote::NativeKept(_)) => Err("kept"),
+        InstallStatus::Ready(ReadyNote::AlreadyDone) => Err("done"),
         InstallStatus::Pending(why) | InstallStatus::Refused(why) => Err(why),
     }
 }
@@ -699,7 +812,7 @@ mod tests {
     }
 
     fn record(key: u64, generation: u64, comp: usize, arch: usize, failed: u32) -> Published {
-        Published { key, generation, comp, arch, failed, bytes: 0x100 }
+        Published { key, generation, comp, arch, failed, last_fail: None, bytes: 0x100 }
     }
 
     #[test]
@@ -712,14 +825,18 @@ mod tests {
         assert_eq!(step(&p, 7, 9, 0x100, 0x200, 0x100, true), Step::Swap);
         assert_eq!(step(&p, 7, 1, 0x100, 0x200, 0x100, false), Step::Flags, "ours without our flags: the flags again, not Done");
         let tried = [record(7, 1, 0x100, 0, MOST_TRIES)];
-        assert!(matches!(step(&tried, 7, 1, 0x100, 0x200, 0x100, false), Step::Keep(_)), "flags tried enough");
+        assert!(matches!(step(&tried, 7, 1, 0x100, 0x200, 0x100, false), Step::Refused(_)), "flags tried enough");
         assert_eq!(step(&p, 7, 2, 0x300, 0, 0, true), Step::Retry(Some(0x300)), "half made: the maker again, same composite");
         assert_eq!(step(&p, 7, 9, 0x300, 0, 0, true), Step::Retry(None), "half made, a new shape: a new composite");
-        assert!(matches!(step(&p, 7, 3, 0x500, 0, 0, true), Step::Keep(_)), "tried enough");
-        assert!(matches!(step(&p, 7, 1, 0x900, 0, 0, true), Step::Keep(_)), "a bound not ours");
-        assert!(matches!(step(&p, 8, 1, 0x100, 0x200, 0x100, true), Step::Keep(_)), "ours, but another model's");
-        assert!(matches!(step(&p, 7, 1, 0x100, 0x200, 0x999, true), Step::Keep(_)), "its archetype holds another bound");
-        assert!(matches!(step(&p, 7, 1, 0, 0x200, 0, true), Step::Keep(_)), "physics made without us");
+        assert!(matches!(step(&p, 7, 3, 0x500, 0, 0, true), Step::Refused(_)), "tried enough");
+        assert!(matches!(step(&p, 7, 1, 0x900, 0, 0, true), Step::NativeBound(_)), "a native bound not ours");
+        assert!(matches!(step(&p, 7, 1, 0x900, 0x200, 0, true), Step::Refused(_)), "native drawable bound but bound-less existing archetype");
+        assert!(matches!(step(&p, 8, 1, 0x100, 0x200, 0x100, true), Step::Refused(_)), "ours, but another model's");
+        assert!(matches!(step(&p, 7, 1, 0x100, 0x200, 0x999, true), Step::NativeBound(_)), "its archetype holds a native bound not ours");
+        assert!(matches!(step(&p, 7, 1, 0x100, 0x200, 0x300, true), Step::Refused(_)), "archetype holds another of our own composites");
+        assert!(matches!(step(&p, 7, 1, 0, 0x200, 0, true), Step::Refused(_)), "physics made without us and no bound");
+        assert!(matches!(step(&p, 7, 1, 0, 0x200, 0x300, true), Step::Refused(_)), "reloaded drawable with our stale composite on archetype");
+        assert!(matches!(step(&p, 7, 1, 0, 0x200, 0x999, true), Step::NativeBound(_)), "physics already has native bound");
     }
 
     extern "system" fn makes_nothing(_info: usize, _x: u32) -> u8 {
@@ -769,22 +886,37 @@ mod tests {
         let (info, slot) = (model.as_mut_ptr() as usize, model.as_mut_ptr() as usize + 0x100);
         let ps = [Piece { low: [0.; 3], high: [1.; 3] }];
         let mut published = Vec::new();
-        // Failures below MOST_TRIES are Pending (retryable); reaching MOST_TRIES becomes Refused.
-        for attempt in 1..MOST_TRIES {
-            let s = unsafe { locked_status(0x1000, &mut published, 9, generation(&ps), info, slot, &ps, makes_nothing) };
-            assert!(matches!(s, InstallStatus::Pending(_)), "attempt {attempt} should be Pending, got {s:?}");
+        let t0 = Instant::now();
+        // Same-tick concurrent retries hit cooldown and do NOT burn MOST_TRIES in 0 ms.
+        for _ in 0..MOST_TRIES + 3 {
+            let s = unsafe { locked_status_at(0x1000, &mut published, 9, generation(&ps), info, slot, &ps, makes_nothing, Some(t0)) };
+            assert!(matches!(s, InstallStatus::Pending(_)), "same-tick retry should stay Pending, got {s:?}");
         }
-        let exhausted = unsafe { locked_status(0x1000, &mut published, 9, generation(&ps), info, slot, &ps, makes_nothing) };
+        assert_eq!(published[0].failed, 1, "same-tick concurrent props must share a single failed attempt");
+
+        // Spaced retries across RETRY_COOLDOWN exhaust MOST_TRIES cleanly.
+        let mut t = t0 + RETRY_COOLDOWN;
+        for attempt in 2..MOST_TRIES {
+            let s = unsafe { locked_status_at(0x1000, &mut published, 9, generation(&ps), info, slot, &ps, makes_nothing, Some(t)) };
+            assert!(matches!(s, InstallStatus::Pending(_)), "attempt {attempt} should be Pending, got {s:?}");
+            t += RETRY_COOLDOWN;
+        }
+        let exhausted = unsafe { locked_status_at(0x1000, &mut published, 9, generation(&ps), info, slot, &ps, makes_nothing, Some(t)) };
         assert!(matches!(exhausted, InstallStatus::Refused(_)), "attempt {MOST_TRIES} should be Refused, got {exhausted:?}");
-        let after = unsafe { locked_status(0x1000, &mut published, 9, generation(&ps), info, slot, &ps, makes_nothing) };
+        let after = unsafe { locked_status_at(0x1000, &mut published, 9, generation(&ps), info, slot, &ps, makes_nothing, Some(t + RETRY_COOLDOWN)) };
         assert!(matches!(after, InstallStatus::Refused(_)));
 
-        // A model that already holds a native bound of its own is Ready (genuinely solid).
+        // Unreadable slot/info pointers NEVER yield false-positive Ready.
+        let unreadable = unsafe { locked_status_at(0x1000, &mut published, 9, generation(&ps), 0, 0, &ps, makes_nothing, None) };
+        assert!(matches!(unreadable, InstallStatus::Refused(_)), "unreadable pointer must be Refused, got {unreadable:?}");
+
+        // A model that already holds a native bound of its own is Ready (both in install and read-only existing check).
         let mut native_bound = vec![0usize; 0x40];
         native_bound[0x20] = 0xDEAD_0000;
         let (n_info, n_slot) = (native_bound.as_mut_ptr() as usize, native_bound.as_mut_ptr() as usize + 0x100);
-        let kept = unsafe { locked_status(0x1000, &mut published, 10, generation(&ps), n_info, n_slot, &ps, makes_nothing) };
-        assert!(matches!(kept, InstallStatus::Ready(_)), "native bound should be Ready, got {kept:?}");
+        let kept = unsafe { locked_status_at(0x1000, &mut published, 10, generation(&ps), n_info, n_slot, &ps, makes_nothing, None) };
+        assert!(matches!(kept, InstallStatus::Ready(ReadyNote::NativeKept(_))), "native bound should be Ready, got {kept:?}");
+        assert!(matches!(locked_existing(0x1000, &published, 10, n_info, n_slot), InstallStatus::Ready(ReadyNote::NativeKept(_))));
 
         // Install on an unknown build / off is Refused without writing.
         assert!(matches!(install_status(0x1_4000_0000, 11, info, slot, &ps), InstallStatus::Refused(_)));

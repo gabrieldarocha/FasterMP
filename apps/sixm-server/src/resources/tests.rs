@@ -3665,9 +3665,10 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
             .collect()
     };
 
-    // Modern client joins in zone 0: receives late-join snapshot with ONLY the global prop (not zone 7).
-    let alice = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
-    // Legacy/bot client without SCRIPT_PROPS joins: must receive zero sixm:props1 messages.
+    // Modern PC game joins in zone 0: receives late-join snapshot with ONLY the global prop (not zone 7).
+    let alice = Client::connect_game(&addr, "alice", Identity::generate().unwrap(), None, Some(larp_net::BUILD), false, root.join("cache-alice")).unwrap();
+    // Non-game client (e.g. PS5 bridge via connect_build) and bot without SCRIPT_PROPS receive zero sixm:props1 messages.
+    let bridge = Client::connect(&addr, "bridge", Identity::generate().unwrap()).unwrap();
     let legacy = Client::connect_bot(&addr, "legacy", Identity::generate().unwrap()).unwrap();
 
     let mut snap = Vec::new();
@@ -3686,6 +3687,7 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
     assert_eq!(items[0]["m"], "0x29d36e3922988b3d");
     assert_eq!(items[0]["rot"], json!([0.0, 0.0, 90.0]));
     assert_eq!(items[0]["s"], true);
+    assert!(prop_msgs(&wait(&bridge, 200)).is_empty(), "non-game peer without SCRIPT_PROPS gets nothing");
     assert!(prop_msgs(&wait(&legacy, 200)).is_empty(), "peer without SCRIPT_PROPS gets nothing");
 
     // Another resource cannot remove roadblocks' prop.
@@ -3778,9 +3780,11 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
         }
     }
     assert!(stop_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().unwrap().contains(&json!(new_global_id))));
+    assert!(prop_msgs(&wait(&bridge, 150)).is_empty(), "non-game peer never receives any sixm:props1");
     assert!(prop_msgs(&wait(&legacy, 150)).is_empty(), "legacy peer never receives any sixm:props1");
 
     alice.close();
+    bridge.close();
     legacy.close();
     drop(host);
     let _ = std::fs::remove_dir_all(root);
@@ -3830,7 +3834,7 @@ fn server_props_resolve_named_own_models_from_resource() {
     assert_eq!(given.len(), 1);
     let expected_hash = format!("0x{:016x}", given[0].1);
 
-    let alice = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    let alice = Client::connect_game(&server.addr.to_string(), "alice", Identity::generate().unwrap(), None, Some(larp_net::BUILD), false, root.join("cache-alice")).unwrap();
     let mut found = None;
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {

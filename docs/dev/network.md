@@ -35,7 +35,7 @@ An object's zone follows its owner. The server tracks ownership; a client simula
 | Vehicle appearance parts | 64 |
 | Per-player object, shared NPC and parked-car limits | 16, 96 and 96 respectively |
 | Wanted events (`WantedChanged` / `PedKilled` / `Busted`) | 10/200 ms, 10/200 ms, 2 s cooldown (gated by `world::WANTED` (`16777216`, `1 << 24`) & active `wanted`) |
-| Server-placed script props (`sixm:props1`) | 512 per resource, 2,048 across all resources, 256 items/chunk (gated by `world::SCRIPT_PROPS` (`268435456`, `1 << 28`); older games receive none) |
+| Server-placed script props (`sixm:props1`) | 512 per resource, 2,048 across all resources, 256 items/chunk (gated by `world::SCRIPT_PROPS` (`268435456`, `1 << 28`), PC game only; named-model props also require `world::BIG_BUNDLES` (`1 << 27`); older games and non-game bridges receive none) |
 | Same resource files sent to one connection | At most 4 times |
 
 See `proto.rs` for encoding limits and `server.rs` for ownership and resource counters. File totals and encoded JSON sizes are different measurements. For compatible extensions, exercise old readers and missing optional fields as in the protocol tests.

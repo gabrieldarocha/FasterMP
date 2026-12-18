@@ -65,13 +65,38 @@ fn info(base: usize, index: u32) -> Option<usize> {
     let (data, stride, bits) = (ptr(t)?, get::<u32>(t + 8)?, ptr(t + 0x28)?);
     ptr(slot(data, stride as usize, bits, index)?)
 }
-fn drawable(base: usize, info: usize) -> Option<usize> {
-    if get::<u8>(info + 0x84)? & 0xF != 0xA {
-        return None;
+/// Whether a stock model's standalone (`0xA`) drawable is available to inspect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StockDrawable {
+    /// Standalone `0xA` drawable currently paged in.
+    Ready { info: usize, drawable: usize },
+    /// Standalone `0xA` model found, drawable slot not paged in yet.
+    Loading,
+    /// Valid model info, but not a standalone `0xA` drawable (e.g. fragment/breakable prop
+    /// or drawable-dictionary model; our `0xA` bound installer does not apply to it).
+    OtherType,
+    /// Model table / drawable table unreadable or key absent (unsupported build/layout).
+    Unavailable,
+}
+
+fn drawable_state(base: usize, info: usize) -> StockDrawable {
+    let Some(flags) = get::<u8>(info + 0x84) else {
+        return StockDrawable::Unavailable;
+    };
+    if flags & 0xF != 0xA {
+        return StockDrawable::OtherType;
     }
     let t = base + DRAWABLES;
-    let (data, stride, bits) = (ptr(t + 0x38)?, get::<u32>(t + 0x40)?, ptr(t + 0x60)?);
-    ptr(slot(data, stride as usize, bits, get::<u32>(info + 0x58)?)?)
+    let (Some(data), Some(stride), Some(bits)) = (ptr(t + 0x38), get::<u32>(t + 0x40), ptr(t + 0x60)) else {
+        return StockDrawable::Unavailable;
+    };
+    let Some(index) = get::<u32>(info + 0x58) else {
+        return StockDrawable::Unavailable;
+    };
+    match slot(data, stride as usize, bits, index).and_then(ptr) {
+        Some(drawable) => StockDrawable::Ready { info, drawable },
+        None => StockDrawable::Loading,
+    }
 }
 
 /// Grows the box (min at `at`, max at `at + 0x10`) to hold `low..high`. Whether it changed.
@@ -140,27 +165,44 @@ fn fit_sphere(at: usize) -> Option<()> {
 }
 
 /// The grown shape in the part whose corner buffer is `v`, if any.
-/// Every shape of the buffer's length is tried: two parts may grow to the same length.
-fn shape_at(v: usize, shapes: &[Shape]) -> Option<&Shape> {
+/// Returns `None` only when buffer metadata is unreadable or a length-matched candidate's
+/// bytes cannot be read (`v + 0x18` is never dereferenced unless a grown shape has `len`),
+/// `Some(None)` if not grown, or `Some(Some(shape))` on a match.
+fn shape_at_checked<'a>(v: usize, shapes: &'a [Shape]) -> Option<Option<&'a Shape>> {
     let len = get::<u32>(v + 8)? as usize * usize::from(get::<u16>(v + 12)? & 0xFFF);
-    let memory = ptr(v + 0x18)?;
     let mut read: Option<Vec<u8>> = None;
-    shapes.iter().filter(|s| s.len == len).find(|s| {
-        let head = read.get_or_insert_with(|| {
-            let mut b = vec![0; shapes.iter().filter(|s| s.len == len).map(|s| s.head.len()).max().unwrap_or(0)];
-            if !crate::pool::copy(memory, &mut b) {
-                b.clear();
+    for s in shapes.iter().filter(|s| s.len == len) {
+        let head = match &mut read {
+            Some(buf) => buf,
+            None => {
+                let memory = ptr(v + 0x18)?;
+                let need = shapes.iter().filter(|s| s.len == len).map(|s| s.head.len()).max().unwrap_or(0);
+                let mut b = vec![0; need];
+                if !crate::pool::copy(memory, &mut b) {
+                    return None;
+                }
+                read.insert(b)
             }
-            b
-        });
-        head.len() >= s.head.len() && head[..s.head.len()] == s.head[..]
-    })
+        };
+        if head.len() >= s.head.len() && head[..s.head.len()] == s.head[..] {
+            return Some(Some(s));
+        }
+    }
+    Some(None)
 }
 
-/// A stock model's info and loaded drawable (0, 0 when it isn't found or loaded): a few reads.
-pub(super) fn stock_drawable(base: usize, key: u64) -> (usize, usize) {
-    let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return (0, 0) };
-    (info, drawable(base, info).unwrap_or(0))
+#[cfg(test)]
+fn shape_at<'a>(v: usize, shapes: &'a [Shape]) -> Option<&'a Shape> {
+    shape_at_checked(v, shapes).flatten()
+}
+
+/// Inspects a stock model's info and standalone `0xA` drawable, distinguishing not-yet-loaded
+/// drawables from non-`0xA` model types (e.g. fragment/breakable props) and table misses.
+pub(super) fn stock_drawable_state(base: usize, key: u64) -> StockDrawable {
+    let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else {
+        return StockDrawable::Unavailable;
+    };
+    drawable_state(base, info)
 }
 
 /// What a part's box at `at` (min at +0, max at +0x10) reads as.
@@ -188,13 +230,6 @@ fn part_box(at: usize) -> PartBox {
         return PartBox::Empty;
     }
     PartBox::Solid(super::collision::thick(super::collision::Piece { low, high }))
-}
-
-fn piece_at(at: usize) -> Option<super::collision::Piece> {
-    match part_box(at) {
-        PartBox::Solid(p) => Some(p),
-        _ => None,
-    }
 }
 
 /// At most this many part slots are looked at in one model's walk.
@@ -268,10 +303,11 @@ pub(super) fn stock_pieces(d: usize) -> (Vec<super::collision::Piece>, Walk) {
         Walk::Complete
     };
     if out.is_empty() || walk != Walk::Complete {
-        let whole: Vec<_> = piece_at(d + 0x30).into_iter().collect();
-        // No box of its own to stand for it: nothing found yet.
-        let walk = if whole.is_empty() { Walk::NotYet } else { walk };
-        return (whole, walk);
+        return match part_box(d + 0x30) {
+            PartBox::Solid(p) => (vec![p], walk),
+            PartBox::Empty => (Vec::new(), walk),
+            PartBox::Unread => (Vec::new(), Walk::NotYet),
+        };
     }
     if out.len() > MOST_PIECES {
         out = merged(out, MOST_PIECES);
@@ -326,6 +362,10 @@ pub(super) struct Fitted {
     /// The model info and drawable walked (0 if not found).
     pub info: usize,
     pub drawable: usize,
+    /// Whether this `0xA` model's drawable is not paged in yet (`StockDrawable::Loading`).
+    pub loading: bool,
+    /// Whether LOD 0 had unreadable part pointers or length-matched corner buffers while walking.
+    pub unread: bool,
     /// The collision pieces of its grown parts, each part once.
     pub pieces: Vec<super::collision::Piece>,
 }
@@ -334,20 +374,80 @@ pub(super) struct Fitted {
 pub(super) fn fit(base: usize, key: u64, shapes: &[Shape]) -> Fitted {
     let mut out = Fitted::default();
     let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return out };
-    let Some(d) = drawable(base, info) else { return out };
+    let d = match drawable_state(base, info) {
+        StockDrawable::Ready { drawable, .. } => drawable,
+        StockDrawable::Loading => {
+            out.info = info;
+            out.loading = true;
+            return out;
+        }
+        StockDrawable::OtherType | StockDrawable::Unavailable => return out,
+    };
     (out.info, out.drawable) = (info, d);
     let mut solid: Vec<&std::sync::Arc<Vec<super::collision::Piece>>> = Vec::new();
     let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
     for level in 0..4 {
-        let Some(list) = ptr(d + 0x50 + 8 * level) else { continue };
-        let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8)) else { continue };
+        let Some(list) = ptr(d + 0x50 + 8 * level) else {
+            if level == 0 {
+                out.unread = true;
+            }
+            continue;
+        };
+        let Some(count) = get::<u16>(list + 8) else {
+            if level == 0 {
+                out.unread = true;
+            }
+            continue;
+        };
+        if count == 0 {
+            continue;
+        }
+        let Some(models) = ptr(list) else {
+            if level == 0 {
+                out.unread = true;
+            }
+            continue;
+        };
         for i in 0..usize::from(count).min(64) {
-            let Some(model) = ptr(models + 8 * i) else { continue };
-            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { continue };
+            let Some(model) = ptr(models + 8 * i) else {
+                if level == 0 {
+                    out.unread = true;
+                }
+                continue;
+            };
+            let Some(n) = get::<u16>(model + 0x36) else {
+                if level == 0 {
+                    out.unread = true;
+                }
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let Some(parts) = ptr(model + 8) else {
+                if level == 0 {
+                    out.unread = true;
+                }
+                continue;
+            };
             let n = usize::from(n).min(256);
             for j in 0..n {
-                let Some(v) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)) else { continue };
-                let Some(s) = shape_at(v, shapes) else { continue };
+                let Some(v) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)) else {
+                    if level == 0 {
+                        out.unread = true;
+                    }
+                    continue;
+                };
+                let s = match shape_at_checked(v, shapes) {
+                    Some(Some(s)) => s,
+                    Some(None) => continue,
+                    None => {
+                        if level == 0 {
+                            out.unread = true;
+                        }
+                        continue;
+                    }
+                };
                 out.parts += 1;
                 if !s.pieces.is_empty() && !solid.iter().any(|p| std::sync::Arc::ptr_eq(p, &s.pieces)) {
                     solid.push(&s.pieces);
@@ -461,8 +561,12 @@ mod tests {
         // No part with a box: the drawable's own, and that is the whole model.
         let d = f.drawable(Some(([-1., -2., 0.], [1., 2., 3.])), &[vec![([0.; 3], [0.; 3])]]);
         assert_eq!(stock_pieces(d), (vec![super::super::collision::Piece { low: [-1., -2., 0.], high: [1., 2., 3.] }], Walk::Complete));
-        // Nothing at all: no pieces.
-        assert!(stock_pieces(f.drawable(None, &[])).0.is_empty());
+        // Nothing at all: no pieces, complete walk (not stuck NotYet).
+        assert_eq!(stock_pieces(f.drawable(None, &[])), (vec![], Walk::Complete));
+        // Non-0xA model info (e.g. fragment/breakable prop) classifies as OtherType, never Loading.
+        let mut non_drawable = vec![0u8; 0x90];
+        non_drawable[0x84] = 0x0B;
+        assert_eq!(drawable_state(0, non_drawable.as_ptr() as usize), StockDrawable::OtherType);
     }
 
     #[test]
@@ -602,5 +706,17 @@ mod tests {
         assert_eq!(shape_at(buffer.as_ptr() as usize, &both).map(|s| s.low), Some([2.; 3]));
         buffer[0x18..0x20].copy_from_slice(&(block.as_ptr() as usize).to_le_bytes());
         assert_eq!(shape_at(buffer.as_ptr() as usize, &both).map(|s| s.low), Some([0.; 3]));
+
+        // A stock part whose byte length does NOT match any grown shape must return Some(None)
+        // even with a null CPU pointer at +0x18, so stock solid props never stall as `unread`.
+        let mut stock_gpu_only = [0u8; 0x20];
+        stock_gpu_only[8..12].copy_from_slice(&12u32.to_le_bytes());
+        stock_gpu_only[12..14].copy_from_slice(&0xF004u16.to_le_bytes());
+        assert_eq!(shape_at_checked(stock_gpu_only.as_ptr() as usize, &both), Some(None));
+        // Only a length-matched candidate with an unreadable pointer reports None (`unread`).
+        let mut matched_unreadable = [0u8; 0x20];
+        matched_unreadable[8..12].copy_from_slice(&50u32.to_le_bytes());
+        matched_unreadable[12..14].copy_from_slice(&0xF004u16.to_le_bytes());
+        assert_eq!(shape_at_checked(matched_unreadable.as_ptr() as usize, &both), None);
     }
 }
