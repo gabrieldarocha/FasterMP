@@ -1375,6 +1375,92 @@ mod tests {
         }
     }
 
+    /// Scripts that let joining players in, refuse them, or hold them until
+    /// the test answers.
+    #[derive(Default)]
+    struct Door {
+        asked: std::sync::Mutex<Vec<server::Joining>>,
+        held: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+        /// How each attempt ended: `(attempt, Some(name))` in, `(attempt, None)` not.
+        ended: std::sync::Mutex<Vec<(u32, Option<String>)>>,
+    }
+
+    impl server::Scripts for Door {
+        fn connecting(&self, who: server::Joining, verdict: tokio::sync::oneshot::Sender<Result<(), String>>) {
+            match who.name.as_str() {
+                "mallory" => { let _ = verdict.send(Err("not on the list".into())); }
+                "bob" => self.held.lock().unwrap().push(verdict),
+                _ => { let _ = verdict.send(Ok(())); }
+            }
+            self.asked.lock().unwrap().push(who);
+        }
+        fn joined_after(&self, p: &PlayerInfo, attempt: Option<u32>) {
+            self.ended.lock().unwrap().push((attempt.unwrap_or(0), Some(p.name.clone())));
+        }
+        fn connect_ended(&self, attempt: u32) {
+            self.ended.lock().unwrap().push((attempt, None));
+        }
+        fn joined(&self, _: &PlayerInfo) {}
+        fn left(&self, _: &PlayerInfo, _: &'static str) {}
+        fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
+        fn command(&self, _: u32, _: String) {}
+    }
+
+    /// The server's scripts are asked about each joining player, with their
+    /// proven key, before they are let in: they may refuse them with a reason,
+    /// or hold them until they answer.
+    #[test]
+    fn scripts_decide_who_comes_in() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let door = std::sync::Arc::new(Door::default());
+        server.set_scripts(door.clone());
+        let addr = server.addr.to_string();
+
+        let alice_id = Identity::generate().unwrap();
+        let alice_key = alice_id.public_hex();
+        let alice = Client::connect(&addr, "alice", alice_id).unwrap();
+        assert!(wait_for(&alice, |v| v.id.is_some()).id.is_some(), "alice is let in");
+        let asked = door.asked.lock().unwrap().clone();
+        assert_eq!(asked, vec![server::Joining { attempt: 1, name: "alice".into(), key: Some(alice_key), fluxer: None }]);
+
+        let mallory = Client::connect(&addr, "mallory", Identity::generate().unwrap()).unwrap();
+        let refused = event(&mallory, |e| matches!(e, Event::Refused(_)));
+        assert_eq!(refused, Some(Event::Refused("not on the list".into())));
+        assert!(mallory.view().id.is_none());
+
+        let bob = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while door.held.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(bob.view().id.is_none(), "bob waits for the answer");
+        let verdict = door.held.lock().unwrap().pop().expect("bob was held");
+        verdict.send(Ok(())).unwrap();
+        assert!(wait_for(&bob, |v| v.id.is_some()).id.is_some(), "bob is let in once answered");
+        assert_eq!(server.players().len(), 2);
+        // Held again, then gone before the answer: that attempt ends too.
+        let carol = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while door.held.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Its game is gone without a word: the server stops waiting after
+        // CONNECTING_WAIT at the latest.
+        carol.close();
+        let until = Instant::now() + server::CONNECTING_WAIT + Duration::from_secs(3);
+        while door.ended.lock().unwrap().len() < 4 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Each attempt ended once, the right way, under its own number.
+        let mut ended = door.ended.lock().unwrap().clone();
+        ended.sort();
+        assert_eq!(ended, [(1, Some("alice".into())), (2, None), (3, Some("bob".into())), (4, None)]);
+        drop((alice, mallory, bob, server));
+    }
+
     /// Resources: a player is told which to run at the welcome, fetches
     /// the bundle, hears of changes; events and commands reach the
     /// server's scripts, which hear of joins and leaves; too many events

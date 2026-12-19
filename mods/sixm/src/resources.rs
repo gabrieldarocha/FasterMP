@@ -1255,7 +1255,15 @@ fn screen_fade(
     shared: &Rc<RefCell<Shared>>,
     now: Rc<dyn Fn() -> f64>,
     can_draw: fn() -> bool,
+    shown: fn() -> bool,
 ) -> Result<(), String> {
+    // `screen.faded()`: this resource's own cover as it is drawn now, how
+    // dark (0 to 1) and where it is going. Nothing while nothing is drawn:
+    // before the first frame, or once drawing failed.
+    let (faded, owner, clock) = (shared.clone(), vm.name().to_owned(), now.clone());
+    vm.function("screen", "faded", move |_, ()| {
+        Ok(if shown() { faded.borrow().fades.state(&owner, clock()) } else { (0.0, 0.0) })
+    })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("screen", "fade", move |_, (to, ms): (f64, f64)| {
         let (to, ms) = fade_args(to, ms).map_err(mlua::Error::runtime)?;
@@ -4016,7 +4024,7 @@ impl Runtime {
         seat_leave(vm, m)?;
 
         let clock = m.clone();
-        screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade)?;
+        screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade, crate::ui::fade_shown)?;
         screen_effects(vm, &self.shared, crate::screen_fx::supported(m))?;
 
         // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
@@ -4885,7 +4893,7 @@ fn map_waypoint_leaves_the_waypoint_alone_on_a_bad_call() {
 }
 
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
-/// `anim.stop([blend])` and `anim.playing()`: a clip on our own ped only, by
+/// `anim.stop([blend, dict, clip])`, `anim.playing()` and `anim.is(dict, clip)`: a clip on our own ped only, by
 /// its names. The others see it through the pose; which clips a server
 /// allows is the server's to say.
 fn anim_api(vm: &Vm) -> Result<(), String> {
@@ -4903,12 +4911,31 @@ fn anim_api(vm: &Vm) -> Result<(), String> {
         },
     )?;
     let owner = vm.name().to_owned();
-    vm.function("anim", "stop", move |_, blend: Option<f32>| {
-        Ok(crate::anim::request_stop(&owner, blend.unwrap_or(1.)))
-    })?;
+    vm.function(
+        "anim",
+        "stop",
+        move |_, (blend, dict, clip): (Option<f32>, Option<String>, Option<String>)| {
+            let blend = blend.unwrap_or(1.);
+            Ok(match (dict, clip) {
+                (None, None) => crate::anim::request_stop(&owner, blend),
+                (Some(dict), Some(clip)) => {
+                    crate::anim::request_stop_named(&owner, blend, &dict, &clip)
+                }
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "anim.stop: a dictionary and a clip, or neither",
+                    ));
+                }
+            })
+        },
+    )?;
     let owner = vm.name().to_owned();
     vm.function("anim", "playing", move |_, ()| {
         Ok(crate::anim::playing_for(&owner))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("anim", "is", move |_, (dict, clip): (String, String)| {
+        Ok(crate::anim::is_for(&owner, &dict, &clip))
     })
 }
 
@@ -6750,8 +6777,13 @@ mod input_tests {
         let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
         let clock = Rc::new(std::cell::Cell::new(0.0));
         let now = clock.clone();
-        super::screen_fade(&vm, shared, Rc::new(move || now.get()), can).unwrap();
+        super::screen_fade(&vm, shared, Rc::new(move || now.get()), can, || SHOWN.with(|s| s.get())).unwrap();
         (vm, clock)
+    }
+
+    thread_local! {
+        /// Whether the test's egui draws frames now.
+        static SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     fn dark(shared: &Rc<RefCell<Shared>>, now: f64) -> f32 {
@@ -6798,6 +6830,51 @@ mod input_tests {
         assert!((dark(&shared, 8.0) - 0.5).abs() < 1e-4);
         assert_eq!(dark(&shared, 9.0), 0.0);
         assert!(shared.borrow().fades.is_empty(), "clear again keeps nothing");
+    }
+
+    /// `screen.faded()` is the cover as drawn: none when it could not be
+    /// drawn, the same after a repeated ask, and clear once it lifts itself.
+    #[test]
+    fn screen_faded_is_the_cover_as_it_is_drawn() {
+        let read = |vm: &Vm| -> (f64, f64) {
+            let v = vm.eval("return { screen.faded() }").unwrap();
+            (v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
+        };
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (vm, clock) = fader("scene", &shared, || true);
+        assert_eq!(read(&vm), (0.0, 0.0));
+        vm.load("a", "screen.fade(1, 1000)").unwrap();
+        clock.set(0.5);
+        assert_eq!(read(&vm), (0.5, 1.0));
+        // Asked again, the cover goes on as it was.
+        vm.load("b", "screen.fade(1, 1000)").unwrap();
+        clock.set(1.0);
+        assert_eq!(read(&vm), (1.0, 1.0));
+        // Held past the safety bound, it lifts: clearing, and going clear.
+        clock.set(1.0 + crate::ui::fade::HOLD + 0.5);
+        let (a, to) = read(&vm);
+        assert!(a > 0.0 && a < 1.0 && to == 0.0, "lifting: {a} {to}");
+        clock.set(1.0 + crate::ui::fade::HOLD + 2.0);
+        assert_eq!(read(&vm), (0.0, 0.0));
+        // Another resource's cover is not this one's.
+        let (other, _) = fader("other", &shared, || true);
+        assert_eq!(read(&other), (0.0, 0.0));
+        // Where egui does not draw, nothing is asked and nothing shows.
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (blind, _) = fader("scene", &shared, || false);
+        assert_eq!(blind.eval("return screen.fade(1, 0)").unwrap(), serde_json::json!(false));
+        assert_eq!(read(&blind), (0.0, 0.0));
+        // Taken before the first frame, and drawing then fails: never black.
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (early, _) = fader("scene", &shared, || true);
+        SHOWN.with(|s| s.set(false));
+        assert_eq!(early.eval("return screen.fade(1, 0)").unwrap(), serde_json::json!(true));
+        assert_eq!(read(&early), (0.0, 0.0), "taken is not drawn");
+        SHOWN.with(|s| s.set(true));
+        assert_eq!(read(&early), (1.0, 1.0), "drawn from the first frame");
+        SHOWN.with(|s| s.set(false));
+        assert_eq!(read(&early), (0.0, 0.0), "drawing failed: not black");
+        SHOWN.with(|s| s.set(true));
     }
 
     #[test]
