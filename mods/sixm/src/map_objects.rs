@@ -855,20 +855,23 @@ enum AskOutcome {
     TimedOut,
 }
 
-fn try_ask_entry(
+/// Grows the model's boxes ([`crate::own_models::fit_model`], through `prepare_solid`) and
+/// readies its collision: what the entry's object is made with. Before [`model_height`] is read,
+/// as on main: a grown model is taller than its stock part, and its new object comes out raised
+/// by part of that height. `Err` when it can't be asked for now.
+fn prepare_entry(
     m: &Mod,
     entry: &mut Entry,
     now: Instant,
     load_since: Instant,
-    height: f32,
     prepare_solid: &mut impl FnMut(&Mod, &Spec) -> crate::own_models::SolidStatus,
-) -> AskOutcome {
+) -> Result<SolidState, AskOutcome> {
     let spec = entry.spec;
     let prep = prepare_solid(m, &spec);
     if prep == crate::own_models::SolidStatus::RefusedPlacement {
         entry.solid_state = SolidState::Refused;
         entry.state = State::Wait(now + RETRY_AFTER);
-        return AskOutcome::TimedOut;
+        return Err(AskOutcome::TimedOut);
     }
     let solid_state = if spec.solid {
         match prep {
@@ -883,9 +886,9 @@ fn try_ask_entry(
                         LOAD_FOR.as_secs()
                     ));
                     entry.state = State::Wait(now + RETRY_AFTER);
-                    return AskOutcome::TimedOut;
+                    return Err(AskOutcome::TimedOut);
                 }
-                return AskOutcome::Pending;
+                return Err(AskOutcome::Pending);
             }
             crate::own_models::SolidStatus::Refused | crate::own_models::SolidStatus::RefusedPlacement => {
                 SolidState::Refused
@@ -894,9 +897,14 @@ fn try_ask_entry(
     } else {
         SolidState::NotRequested
     };
+    Ok(solid_state)
+}
+
+/// `CREATE_OBJECT` for a prepared entry, matched afterwards in `height`'s column.
+fn dispatch_entry(m: &Mod, entry: &mut Entry, now: Instant, height: f32, solid_state: SolidState) -> AskOutcome {
     // A create is never repeated: one without a reply may have made its object all the same,
     // and a second would leave the first holding a script-entity row for good.
-    let dispatched = create_object(m, &spec);
+    let dispatched = create_object(m, &entry.spec);
     entry.solid_state = solid_state;
     entry.state = State::Asked(Pending::new(now, height));
     if dispatched { AskOutcome::Asked } else { AskOutcome::Uncertain }
@@ -1284,6 +1292,13 @@ fn ask_loaded(
 ) -> LoadedStep {
     let spec = p.entries[i].spec;
     let late = now.saturating_duration_since(since) > LOAD_FOR;
+    // Main's order (#800): prepare_model, then model_height, then crowding and the site, then
+    // the admission check right before the create.
+    let solid_state = match prepare_entry(m, &mut p.entries[i], now, since, prepare_solid) {
+        Ok(s) => s,
+        Err(AskOutcome::Pending) => return LoadedStep::Busy,
+        Err(_) => return LoadedStep::Wait,
+    };
     let Some(height) = model_height(m, spec.model) else {
         // Do not publish an object without a meaningful match envelope.
         if late {
@@ -1300,22 +1315,28 @@ fn ask_loaded(
     let shown: Vec<Guid> = look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
     let doomed: Vec<Guid> = p.pending_deletes.iter().map(|d| d.guid).collect();
     match site_status(m, &spec, &shown, &doomed, height) {
-        Site::Empty => match try_ask_entry(m, &mut p.entries[i], now, since, height, prepare_solid) {
-            AskOutcome::Asked => {
-                p.lifecycle.sent = p.lifecycle.sent.saturating_add(1);
-                LoadedStep::Asked
-            }
-            AskOutcome::Uncertain => {
-                p.lifecycle.uncertain = p.lifecycle.uncertain.saturating_add(1);
-                LoadedStep::Asked
-            }
-            AskOutcome::Pending => LoadedStep::Busy,
-            AskOutcome::TimedOut => LoadedStep::Wait,
-        },
-        Site::Deleting if !late => LoadedStep::Busy,
+        Site::Empty => {}
+        Site::Deleting if !late => return LoadedStep::Busy,
         Site::Deleting | Site::Occupied => {
             p.entries[i].state = State::Wait(now + RETRY_AFTER);
-            LoadedStep::Wait
+            return LoadedStep::Wait;
+        }
+    }
+    // Admission right before the create, as main's `ask(.., admit)`: shown and being deleted
+    // hold rows; dispatched creates (asked, and given up on but maybe coming) may soon.
+    let occupied = shown.len() + p.pending_deletes.len();
+    let pending = look.iter().filter(|&&j| matches!(p.entries[j].state, State::Asked(_))).count() + p.late.len();
+    if row_room(tracker_count(), occupied, pending) == 0 {
+        return LoadedStep::Busy;
+    }
+    match dispatch_entry(m, &mut p.entries[i], now, height, solid_state) {
+        AskOutcome::Uncertain => {
+            p.lifecycle.uncertain = p.lifecycle.uncertain.saturating_add(1);
+            LoadedStep::Asked
+        }
+        _ => {
+            p.lifecycle.sent = p.lifecycle.sent.saturating_add(1);
+            LoadedStep::Asked
         }
     }
 }
@@ -1592,10 +1613,12 @@ fn look_with(
                     }
                 } else if r.expired(now) {
                     // Never asked for a second time: a second create would leave the first
-                    // holding a script-entity row for good if it turns up.
+                    // holding a script-entity row for good if it turns up. It goes to the late
+                    // list instead: looked for (with its model's height now) and deleted if it
+                    // turns up, which gives its row back; counted lost when that runs out.
                     m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking; lost", p.entries[i].owner, spec.model, spec.pos, LOST_AFTER.as_secs()));
                     p.entries[i].state = State::Lost;
-                    p.lifecycle.lost = p.lifecycle.lost.saturating_add(1);
+                    push_late(&mut p.late, spec, now);
                     maybe_unload_model(m, p, &look, spec.model, i, now);
                 } else {
                     p.entries[i].state = State::Asked(r);
@@ -4449,9 +4472,12 @@ mod tests {
             look_with(&m, &mut p, t, &[], |_, _| crate::own_models::SolidStatus::Ready);
         }
         assert_eq!(p.entries[0].state, State::Lost);
-        assert_eq!(p.lifecycle.lost, 1);
+        assert_eq!(p.late.len(), 1, "still looked for, to be deleted if it turns up");
         look_with(&m, &mut p, t + RETRY_AFTER + LOOK_EVERY, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        look_with(&m, &mut p, t + LATE_FOR, &[], |_, _| crate::own_models::SolidStatus::Ready);
         assert!(!HOST.with_borrow(|h| h.calls.contains(&n::CREATE_OBJECT)), "a create is never repeated");
+        assert!(p.late.is_empty());
+        assert_eq!((p.lifecycle.lost, p.lifecycle.late_expired), (1, 1));
         assert!(format_status(&p).contains("1 lost"));
     }
 
@@ -4505,12 +4531,60 @@ mod tests {
         assert!(p.late.is_empty());
         assert!(p.pending_deletes.iter().any(|d| d.guid == g2), "deleted through the delete queue");
 
-        // The other create never turns up: lost after LOST_AFTER, and its admission is given back.
+        // The other create isn't found in LOST_AFTER: lost, and still looked for. When its object
+        // turns up late it is deleted (its row given back) and it holds no admission any more.
         HOST.with_borrow_mut(|h| h.closest = None);
         look_with(&m, &mut p, now + LOST_AFTER, &[], |_, _| crate::own_models::SolidStatus::Ready);
         assert_eq!(p.entries[0].state, State::Lost);
-        assert_eq!(p.lifecycle.lost, 1);
+        assert_eq!(p.late.len(), 1);
+        let g3 = Guid { low: 0x52_0003, high: 98 };
+        HOST.with_borrow_mut(|h| {
+            h.entities.insert((g3.low, g3.high), EntityInfo::owned(model, [5.0, 40.0, 1.0]));
+            h.closest = Some((g3.low, g3.high));
+        });
+        look_with(&m, &mut p, now + LOST_AFTER + LOOK_EVERY, &[], |_, _| crate::own_models::SolidStatus::Ready);
         assert!(p.late.is_empty());
+        assert!(p.pending_deletes.iter().any(|d| d.guid == g3), "the lost create's object is deleted");
+        assert_eq!(p.lifecycle.late_found, 2);
+        assert_eq!(p.lifecycle.lost, 0, "found late, not lost");
+        assert_eq!(row_room(None, 0, p.late.len()), FALLBACK_MAX, "no admission held");
+        assert_eq!(p.entries[0].state, State::Lost, "and never made again");
+    }
+
+    #[test]
+    fn a_grown_model_is_measured_after_its_boxes_grow_and_its_raised_spawn_matched() {
+        use native_harness::{EntityInfo, HOST, MockHost, with_mock};
+        let now = Instant::now();
+        let model = 0x5353;
+        let mut host = MockHost::default();
+        // The stock part is 2 m tall until fit_model (prepare) grows it to 10 m.
+        host.dimensions_z = Some((0.0, 2.0));
+        let m = with_mock(host);
+        let mut p = Placer::default();
+        let spec = Spec::new(model, [5.0, 0.0, 0.0], [0.0; 3], false, true, 150.0).unwrap();
+        p.set_server_prop("res", 1, spec, now).unwrap();
+        index(&mut p);
+        look_with(&m, &mut p, now, &[], |_, _| {
+            HOST.with_borrow_mut(|h| h.dimensions_z = Some((0.0, 10.0)));
+            crate::own_models::SolidStatus::Ready
+        });
+        let State::Asked(r) = p.entries[0].state else { panic!("{:?}", p.entries[0].state) };
+        assert_eq!(r.height, 10.0, "the grown height, read after prepare");
+        // The game lifts the new object 6 m: beyond the old 2 m sphere, inside the column.
+        let g = Guid { low: 0x53_0001, high: 98 };
+        HOST.with_borrow_mut(|h| {
+            h.entities.insert((g.low, g.high), EntityInfo::owned(model, [5.5, 0.0, 6.0]));
+            h.closest = Some((g.low, g.high));
+        });
+        look_with(&m, &mut p, now + LOOK_EVERY, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        assert!(matches!(p.entries[0].state, State::Shown { guid, .. } if guid == g));
+        assert_eq!((p.lifecycle.found, p.lifecycle.height_found), (1, 1));
+        // Too far sideways or above the model's height: never taken.
+        let mut r = Pending::new(now, 10.0);
+        for at in [[7.6, 0.0, 6.0], [5.0, 0.0, 10.5], [5.0, 0.0, -2.5]] {
+            HOST.with_borrow_mut(|h| h.entities.get_mut(&(g.low, g.high)).unwrap().pos = at);
+            assert_eq!(made(&m, &spec, &[], &mut r), None, "{at:?}");
+        }
     }
 
     #[test]
@@ -4817,6 +4891,8 @@ mod tests {
             pub(super) delete_immediately: bool,
             /// What GET_CLOSEST_OBJECT_OF_TYPE answers (none when unset).
             pub(super) closest: Option<(u64, u64)>,
+            /// GET_MODEL_DIMENSIONS' (min z, max z); 0..2 m when unset.
+            pub(super) dimensions_z: Option<(f32, f32)>,
             pub(super) calls: Vec<u64>,
             pub(super) logs: Vec<String>,
         }
@@ -4830,6 +4906,7 @@ mod tests {
                     fail_counts: HashMap::new(),
                     delete_immediately: false,
                     closest: None,
+                    dimensions_z: None,
                     calls: Vec::new(),
                     logs: Vec::new(),
                 }
@@ -4871,16 +4948,17 @@ mod tests {
                         } else {
                             return false;
                         };
+                        // As the host returns a vector: x and y packed in one slot, z in the next.
                         unsafe {
-                            out.write(u64::from(pos[0].to_bits()));
-                            out.add(1).write(u64::from(pos[1].to_bits()));
-                            out.add(2).write(u64::from(pos[2].to_bits()));
+                            out.write(u64::from(pos[0].to_bits()) | (u64::from(pos[1].to_bits()) << 32));
+                            out.add(1).write(u64::from(pos[2].to_bits()));
                         }
                     }
                     n::IS_SCREEN_FADED_IN | n::IS_MODEL_VALID | n::HAS_MODEL_LOADED => unsafe { out.write(1); },
                     n::GET_MODEL_DIMENSIONS => unsafe {
                         let (min, max) = (args[1] as *mut f32, args[2] as *mut f32);
-                        for (k, (lo, hi)) in [(-1.0f32, 1.0f32), (-1.0, 1.0), (0.0, 2.0)].into_iter().enumerate() {
+                        let z = h.dimensions_z.unwrap_or((0.0, 2.0));
+                        for (k, (lo, hi)) in [(-1.0f32, 1.0f32), (-1.0, 1.0), z].into_iter().enumerate() {
                             min.add(k).write(lo);
                             max.add(k).write(hi);
                         }
