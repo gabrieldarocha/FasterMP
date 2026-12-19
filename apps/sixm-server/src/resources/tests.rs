@@ -3598,39 +3598,26 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Atomically created (`mkdir` fails if pre-existing) temporary directory owned
-/// solely by the current test, removed recursively only on drop.
 struct OwnedTempDir(std::path::PathBuf);
-
 impl OwnedTempDir {
     fn new(prefix: &str) -> Self {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let (base, pid) = (std::env::temp_dir(), std::process::id());
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         for _ in 0..64 {
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+            let path = base.join(format!("{prefix}-{pid}-{ns}-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
             match std::fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("failed to create owned temp dir {}: {e}", path.display()),
+                Err(e) => panic!("create_dir {}: {e}", path.display()),
             }
         }
-        panic!("could not allocate unique temp dir with prefix {prefix}");
+        panic!("unique temp dir {prefix}");
     }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
+    fn path(&self) -> &std::path::Path { &self.0 }
 }
-
 impl Drop for OwnedTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
 #[test]

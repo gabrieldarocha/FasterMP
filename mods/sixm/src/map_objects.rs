@@ -504,12 +504,64 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug)]
+enum BgLedgerOutcome {
+    /// File read & parsed for `proc_id`; `unlinked` is false if canceled before unlink.
+    Loaded { ledger: CleanupLedger, unlinked: bool },
+    NotFound,
+    /// Oversized or invalid UTF-8; unlinked on the background worker.
+    Corrupt(&'static str),
+    /// Recoverable filesystem I/O error; file preserved untouched on disk.
+    Io(String),
+    /// Canceled before reading/unlinking; file remains untouched on disk.
+    Canceled,
+}
+
+struct BgLedgerReply {
+    generation: u64,
+    outcome: BgLedgerOutcome,
+}
+
+struct LedgerReadJob {
+    generation: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<BgLedgerReply>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LedgerReadJob {
+    fn cancel(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Non-blocking poll: returns `Some(reply)` only after the worker thread has finished
+    /// and been joined, so the game frame never waits and the DLL never unloads while
+    /// a background thread is still executing.
+    fn poll_finished(&mut self) -> Option<BgLedgerReply> {
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return None;
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let reply = match self.rx.try_recv() {
+            Ok(reply) => reply,
+            Err(_) => BgLedgerReply {
+                generation: self.generation,
+                outcome: BgLedgerOutcome::Io("ledger background request ended without result".into()),
+            },
+        };
+        Some(reply)
+    }
+}
+
 struct PendingLedgerLoad {
+    generation: u64,
     path: std::path::PathBuf,
     proc_id: ProcessInstance,
     next_try: Instant,
     attempts: u8,
+    logged_io_err: bool,
+    in_flight: Option<LedgerReadJob>,
 }
 
 struct UnloadHandoff {
@@ -573,9 +625,13 @@ struct Placer {
     /// True once a non-empty reload cleanup ledger has been atomically committed during unload,
     /// so a repeated `unload()` call cannot unlink the committed ledger.
     ledger_handed_off: bool,
-    /// Set when reading a reload cleanup ledger hit a recoverable I/O error; keeps the file
-    /// preserved on disk and retries reading on subsequent ticks and before unload.
+    /// Set when a reload cleanup ledger is being read/retried off the game frame; preserves
+    /// the file on recoverable I/O errors and applies only generation-matched results.
     pending_ledger_load: Option<PendingLedgerLoad>,
+    /// Monotonic generation tag for background cleanup-ledger requests.
+    ledger_gen: u64,
+    /// Superseded background ledger jobs kept until finished & joined (never detached).
+    retired_ledger_jobs: Vec<LedgerReadJob>,
 }
 
 fn cell_of(pos: [f32; 3]) -> (i32, i32) {
@@ -1381,6 +1437,7 @@ fn has_unsettled_work(p: &Placer) -> bool {
         || !p.pending_unloads.is_empty()
         || !p.late.is_empty()
         || p.pending_ledger_load.is_some()
+        || !p.retired_ledger_jobs.is_empty()
         || p.entries
             .iter()
             .any(|e| matches!(e.state, State::Shown { .. } | State::Asked(_) | State::Loading(_)))
@@ -1433,10 +1490,14 @@ fn take_all_for_cleanup(p: &mut Placer, now: Instant) -> UnloadSurvivors {
     let unload_handoff = p.unload_handoff.take();
     let ledger_handed_off = p.ledger_handed_off;
     let pending_ledger_load = p.pending_ledger_load.take();
+    let ledger_gen = p.ledger_gen;
+    let retired_ledger_jobs = std::mem::take(&mut p.retired_ledger_jobs);
     *p = Placer::default();
     p.unload_handoff = unload_handoff;
     p.ledger_handed_off = ledger_handed_off;
     p.pending_ledger_load = pending_ledger_load;
+    p.ledger_gen = ledger_gen;
+    p.retired_ledger_jobs = retired_ledger_jobs;
     UnloadSurvivors {
         deletes,
         unhides,
@@ -2056,18 +2117,145 @@ fn sweep_late_for_unload(
     *late = kept;
 }
 
+fn run_ledger_read_bg(
+    path: &std::path::Path,
+    proc_id: ProcessInstance,
+    stop: &std::sync::atomic::AtomicBool,
+) -> BgLedgerOutcome {
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return BgLedgerOutcome::Canceled;
+    }
+    match read_cleanup_ledger_bounded(path) {
+        Ok(text) => {
+            let ledger = parse_cleanup_ledger(&text, proc_id);
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return BgLedgerOutcome::Loaded { ledger, unlinked: false };
+            }
+            let _ = std::fs::remove_file(path);
+            BgLedgerOutcome::Loaded { ledger, unlinked: true }
+        }
+        Err(LedgerReadError::NotFound) => BgLedgerOutcome::NotFound,
+        Err(LedgerReadError::Corrupt(why)) => {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return BgLedgerOutcome::Canceled;
+            }
+            let _ = std::fs::remove_file(path);
+            BgLedgerOutcome::Corrupt(why)
+        }
+        Err(LedgerReadError::Io(e)) => BgLedgerOutcome::Io(e.to_string()),
+    }
+}
+
+fn spawn_ledger_read_job(
+    generation: u64,
+    path: std::path::PathBuf,
+    proc_id: ProcessInstance,
+) -> Result<LedgerReadJob, std::io::Error> {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::clone(&cancel);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<BgLedgerReply>(1);
+    let thread = std::thread::Builder::new()
+        .name("map-objects-ledger".into())
+        .spawn(move || {
+            let outcome = run_ledger_read_bg(&path, proc_id, &stop);
+            let _ = tx.send(BgLedgerReply { generation, outcome });
+        })?;
+    Ok(LedgerReadJob {
+        generation,
+        cancel,
+        rx,
+        thread: Some(thread),
+    })
+}
+
+fn settle_pending_load_for_unload(
+    m: &Mod,
+    mut pl: PendingLedgerLoad,
+    queues: &mut UnloadSurvivors,
+    defer_unlink: bool,
+    force_read_now: bool,
+    now: Instant,
+) -> Option<PendingLedgerLoad> {
+    if let Some(mut job) = pl.in_flight.take() {
+        job.cancel();
+        let Some(reply) = job.poll_finished() else {
+            pl.in_flight = Some(job);
+            return Some(pl);
+        };
+        if reply.generation == pl.generation {
+            match reply.outcome {
+                BgLedgerOutcome::Loaded { ledger, unlinked } => {
+                    if !ledger.is_empty() {
+                        m.log(&format!(
+                            "map objects: merged {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s) from background reload ledger before unload",
+                            ledger.deletes.len(),
+                            ledger.unhides.len(),
+                            ledger.unloads.len(),
+                            ledger.late.len()
+                        ));
+                        merge_ledger_into_queues(ledger, queues, now);
+                    }
+                    if !unlinked && !defer_unlink {
+                        let _ = std::fs::remove_file(&pl.path);
+                    }
+                    return None;
+                }
+                BgLedgerOutcome::NotFound => return None,
+                BgLedgerOutcome::Corrupt(why) => {
+                    m.log(&format!("map objects: ignoring corrupt cleanup ledger: {why}"));
+                    return None;
+                }
+                BgLedgerOutcome::Io(err) => {
+                    if !pl.logged_io_err {
+                        pl.logged_io_err = true;
+                        m.log(&format!(
+                            "map objects: temporarily could not read cleanup ledger ({err}); preserving file and retrying"
+                        ));
+                    }
+                    if force_read_now {
+                        return merge_pending_ledger_into_queues(m, pl, queues, defer_unlink, now);
+                    }
+                    pl.attempts = pl.attempts.saturating_add(1);
+                    pl.next_try = now + cleanup_retry_delay(pl.attempts);
+                    return Some(pl);
+                }
+                BgLedgerOutcome::Canceled => {
+                    return merge_pending_ledger_into_queues(m, pl, queues, defer_unlink, now);
+                }
+            }
+        }
+    }
+    if force_read_now || now >= pl.next_try {
+        merge_pending_ledger_into_queues(m, pl, queues, defer_unlink, now)
+    } else {
+        Some(pl)
+    }
+}
+
+struct UnloadCtx<'a> {
+    path: Option<&'a std::path::Path>,
+    proc_id: Option<ProcessInstance>,
+    preserve_existing_if_empty: bool,
+    retired_in_flight: bool,
+}
+
 fn unload_drain_outcome(
     m: &Mod,
     mut queues: UnloadSurvivors,
-    path: Option<&std::path::Path>,
-    proc_id: Option<ProcessInstance>,
-    preserve_existing_if_empty: bool,
+    ctx: UnloadCtx<'_>,
     mut pending_load: Option<PendingLedgerLoad>,
     now: Instant,
 ) -> UnloadOutcome {
-    if let Some(pl) = pending_load.take() {
-        let defer_unlink = path == Some(pl.path.as_path()) && proc_id.is_some() && !preserve_existing_if_empty;
-        pending_load = merge_pending_ledger_into_queues(m, pl, &mut queues, defer_unlink, now);
+    if ctx.retired_in_flight {
+        if let Some(pl) = pending_load.as_mut()
+            && let Some(job) = pl.in_flight.as_ref()
+        {
+            job.cancel();
+        }
+    } else if let Some(pl) = pending_load.take() {
+        let defer_unlink =
+            ctx.path == Some(pl.path.as_path()) && ctx.proc_id.is_some() && !ctx.preserve_existing_if_empty;
+        pending_load = settle_pending_load_for_unload(m, pl, &mut queues, defer_unlink, true, now);
     }
     sweep_late_for_unload(m, &mut queues.deletes, &mut queues.late, now);
 
@@ -2174,28 +2362,34 @@ fn unload_drain_outcome(
 
     let ledger = build_cleanup_ledger(&survivors, now);
     let non_empty = !ledger.is_empty();
-    let (handoff_confirmed, persisted_ledger) = if pending_load.is_some() {
-        if non_empty {
-            // Never overwrite an unread reload ledger on disk: defer unload and keep retrying
-            // until the prior ledger can be read and merged (or local survivors settle natively).
-            m.log(&format!(
-                "map objects: previous reload cleanup ledger is still unreadable; deferring unload to preserve unread receipts alongside {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s)",
-                ledger.deletes.len(),
-                ledger.unhides.len(),
-                ledger.unloads.len(),
-                ledger.late.len()
-            ));
+    let (handoff_confirmed, persisted_ledger) =
+        if ctx.retired_in_flight || pending_load.as_ref().is_some_and(|pl| pl.in_flight.is_some()) {
             (false, false)
+        } else if pending_load.is_some() {
+            if non_empty {
+                m.log(&format!(
+                    "map objects: previous reload cleanup ledger is still unreadable; deferring unload to preserve unread receipts alongside {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s)",
+                    ledger.deletes.len(),
+                    ledger.unhides.len(),
+                    ledger.unloads.len(),
+                    ledger.late.len()
+                ));
+                (false, false)
+            } else {
+                pending_load = None;
+                (true, true)
+            }
         } else {
-            // No local survivors of our own: leave the prior load's untouched ledger on disk.
-            pending_load = None;
-            (true, true)
-        }
-    } else {
-        let confirmed =
-            try_commit_ledger(m, path, proc_id, &ledger, preserve_existing_if_empty, true);
-        (confirmed, confirmed && non_empty)
-    };
+            let confirmed = try_commit_ledger(
+                m,
+                ctx.path,
+                ctx.proc_id,
+                &ledger,
+                ctx.preserve_existing_if_empty,
+                true,
+            );
+            (confirmed, confirmed && non_empty)
+        };
     UnloadOutcome {
         #[cfg(test)]
         ledger,
@@ -2214,7 +2408,13 @@ fn unload_drain(
     proc_id: Option<ProcessInstance>,
     now: Instant,
 ) -> CleanupLedger {
-    unload_drain_outcome(m, queues, path, proc_id, false, None, now).ledger
+    let ctx = UnloadCtx {
+        path,
+        proc_id,
+        preserve_existing_if_empty: false,
+        retired_in_flight: false,
+    };
+    unload_drain_outcome(m, queues, ctx, None, now).ledger
 }
 
 enum PollUnload {
@@ -2227,22 +2427,25 @@ fn poll_unload_step(
     handoff: &mut UnloadHandoff,
     mut queues: UnloadSurvivors,
     preserve_existing_if_empty: bool,
+    retired_in_flight: bool,
     now: Instant,
 ) -> PollUnload {
     let m = &handoff.m;
-    if let Some(pl) = handoff.pending_load.take() {
-        handoff.pending_load = if now >= pl.next_try {
-            let defer_unlink = handoff.path.as_deref() == Some(pl.path.as_path())
-                && handoff.proc_id.is_some()
-                && !preserve_existing_if_empty;
-            let next = merge_pending_ledger_into_queues(m, pl, &mut queues, defer_unlink, now);
-            if next.is_none() {
-                handoff.next_write_try = now;
-            }
-            next
-        } else {
-            Some(pl)
-        };
+    if retired_in_flight {
+        if let Some(pl) = handoff.pending_load.as_mut()
+            && let Some(job) = pl.in_flight.as_ref()
+        {
+            job.cancel();
+        }
+    } else if let Some(pl) = handoff.pending_load.take() {
+        let defer_unlink = handoff.path.as_deref() == Some(pl.path.as_path())
+            && handoff.proc_id.is_some()
+            && !preserve_existing_if_empty;
+        let next = settle_pending_load_for_unload(m, pl, &mut queues, defer_unlink, false, now);
+        if next.is_none() {
+            handoff.next_write_try = now;
+        }
+        handoff.pending_load = next;
     }
     sweep_late_for_unload(m, &mut queues.deletes, &mut queues.late, now);
 
@@ -2255,9 +2458,11 @@ fn poll_unload_step(
     queues.unhides.retain_mut(|uh| now < uh.next_try || !step_unhide(m, uh, now));
     queues.unloads.retain_mut(|ul| now < ul.next_try || !step_unload(m, ul, now));
 
+    if retired_in_flight || handoff.pending_load.as_ref().is_some_and(|pl| pl.in_flight.is_some()) {
+        return PollUnload::Deferred(queues);
+    }
     if queues.is_empty() {
         if handoff.pending_load.is_some() {
-            // Prior load's unread ledger remains intact on disk; keep it untouched.
             handoff.pending_load = None;
             return PollUnload::HandedOff;
         }
@@ -2290,6 +2495,21 @@ fn poll_unload_step(
     PollUnload::Deferred(queues)
 }
 
+fn take_pending_for_unload(p: &mut Placer) -> Option<PendingLedgerLoad> {
+    let handoff_pending = p.unload_handoff.take().and_then(|h| h.pending_load);
+    match (p.pending_ledger_load.take(), handoff_pending) {
+        (Some(newer), Some(mut older)) => {
+            if let Some(job) = older.in_flight.take() {
+                job.cancel();
+                p.retired_ledger_jobs.push(job);
+            }
+            Some(newer)
+        }
+        (Some(pl), None) | (None, Some(pl)) => Some(pl),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 fn unload_placer(
     m: &Mod,
@@ -2298,30 +2518,29 @@ fn unload_placer(
     proc_id: Option<ProcessInstance>,
     now: Instant,
 ) -> bool {
+    p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
     if p.unload_handoff.is_some() && p.entries.is_empty() && p.hides.is_empty() {
         return false;
     }
     let queues = take_all_for_cleanup(p, now);
-    let handoff_pending = p.unload_handoff.take().and_then(|h| h.pending_load);
-    let pending_load = p.pending_ledger_load.take().or(handoff_pending);
+    let pending_load = take_pending_for_unload(p);
     let already_handed_off = p.ledger_handed_off;
-    if already_handed_off && pending_load.is_none() && queues.is_empty() {
+    let retired_in_flight = !p.retired_ledger_jobs.is_empty();
+    if already_handed_off && !retired_in_flight && pending_load.is_none() && queues.is_empty() {
         return true;
     }
-    let outcome = unload_drain_outcome(
-        m,
-        queues,
-        path.as_deref(),
+    let ctx = UnloadCtx {
+        path: path.as_deref(),
         proc_id,
-        already_handed_off,
-        pending_load,
-        now,
-    );
+        preserve_existing_if_empty: already_handed_off,
+        retired_in_flight,
+    };
+    let outcome = unload_drain_outcome(m, queues, ctx, pending_load, now);
     if outcome.handoff_confirmed {
         if outcome.persisted_ledger {
             p.ledger_handed_off = true;
         }
-        true
+        !has_unsettled_work(p)
     } else {
         restore_unload_survivors(
             p,
@@ -2341,6 +2560,7 @@ fn unload_placer(
 
 #[cfg(test)]
 fn poll_unload_placer(p: &mut Placer, now: Instant) -> bool {
+    p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
     let Some(mut handoff) = p.unload_handoff.take() else {
         return !has_unsettled_work(p);
     };
@@ -2351,11 +2571,12 @@ fn poll_unload_placer(p: &mut Placer, now: Instant) -> bool {
         late: std::mem::take(&mut p.late),
     };
     let preserve_existing = p.ledger_handed_off;
-    match poll_unload_step(&mut handoff, queues, preserve_existing, now) {
-        PollUnload::Settled => true,
+    let retired_in_flight = !p.retired_ledger_jobs.is_empty();
+    match poll_unload_step(&mut handoff, queues, preserve_existing, retired_in_flight, now) {
+        PollUnload::Settled => !has_unsettled_work(p),
         PollUnload::HandedOff => {
             p.ledger_handed_off = true;
-            true
+            !has_unsettled_work(p)
         }
         PollUnload::Deferred(survivors) => {
             restore_unload_survivors(p, survivors, handoff, now);
@@ -2364,40 +2585,37 @@ fn poll_unload_placer(p: &mut Placer, now: Instant) -> bool {
     }
 }
 
-/// FasterMP unloading: extracts active and pending entries/hides in a single pass,
-/// runs immediate retries for any unconfirmed cleanup, and atomically hands off
-/// surviving receipts to a process-instance-bound ledger. If no data directory or
-/// verified process identity is available, or atomic replacement fails, remaining
-/// receipts are kept alive and [`can_unload`] defers final DLL unload until every
-/// receipt settles or ownership transfer is confirmed.
 pub fn unload(m: &Mod) {
     let now = Instant::now();
-    let Some((queues, already_handed_off, pending_load)) = with(|p| {
+    let Some((queues, already_handed_off, pending_load, retired_in_flight)) = with(|p| {
+        p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
         if p.unload_handoff.is_some() && p.entries.is_empty() && p.hides.is_empty() {
             return None;
         }
         let queues = take_all_for_cleanup(p, now);
-        let handoff_pending = p.unload_handoff.take().and_then(|h| h.pending_load);
-        let pending_load = p.pending_ledger_load.take().or(handoff_pending);
-        Some((queues, p.ledger_handed_off, pending_load))
+        let pending_load = take_pending_for_unload(p);
+        Some((
+            queues,
+            p.ledger_handed_off,
+            pending_load,
+            !p.retired_ledger_jobs.is_empty(),
+        ))
     }) else {
         return;
     };
-    if already_handed_off && pending_load.is_none() && queues.is_empty() {
+    if already_handed_off && !retired_in_flight && pending_load.is_none() && queues.is_empty() {
         return;
     }
     let dir = m.data_dir();
     let path = (!dir.as_os_str().is_empty()).then(|| dir.join(CLEANUP_LEDGER));
     let proc_id = current_process_instance().or_else(|| pending_load.as_ref().map(|pl| pl.proc_id));
-    let outcome = unload_drain_outcome(
-        m,
-        queues,
-        path.as_deref(),
+    let ctx = UnloadCtx {
+        path: path.as_deref(),
         proc_id,
-        already_handed_off,
-        pending_load,
-        now,
-    );
+        preserve_existing_if_empty: already_handed_off,
+        retired_in_flight,
+    };
+    let outcome = unload_drain_outcome(m, queues, ctx, pending_load, now);
     if outcome.handoff_confirmed {
         if outcome.persisted_ledger {
             with(|p| p.ledger_handed_off = true);
@@ -2420,11 +2638,9 @@ pub fn unload(m: &Mod) {
     }
 }
 
-/// Called by the host (`larp_mod_can_unload`) after unload callbacks, before releasing
-/// the DLL. Returns `true` only once every cleanup receipt has confirmed retirement or
-/// been atomically handed off to the process-instance reload ledger.
 pub(crate) fn can_unload() -> bool {
     let taken = with(|p| {
+        p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
         let Some(handoff) = p.unload_handoff.take() else {
             return Err(!has_unsettled_work(p));
         };
@@ -2437,19 +2653,24 @@ pub(crate) fn can_unload() -> bool {
                 late: std::mem::take(&mut p.late),
             },
             p.ledger_handed_off,
+            !p.retired_ledger_jobs.is_empty(),
         ))
     });
-    let (mut handoff, queues, preserve_existing) = match taken {
+    let (mut handoff, queues, preserve_existing, retired_in_flight) = match taken {
         Ok(v) => v,
         Err(ready) => return ready,
     };
     let now = Instant::now();
-    match poll_unload_step(&mut handoff, queues, preserve_existing, now) {
-        PollUnload::Settled => true,
-        PollUnload::HandedOff => {
-            with(|p| p.ledger_handed_off = true);
-            true
-        }
+    match poll_unload_step(&mut handoff, queues, preserve_existing, retired_in_flight, now) {
+        PollUnload::Settled => with(|p| {
+            p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
+            !has_unsettled_work(p)
+        }),
+        PollUnload::HandedOff => with(|p| {
+            p.ledger_handed_off = true;
+            p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
+            !has_unsettled_work(p)
+        }),
         PollUnload::Deferred(survivors) => {
             with(|p| restore_unload_survivors(p, survivors, handoff, now));
             false
@@ -2463,22 +2684,56 @@ enum LedgerLoadOutcome {
     NotFound,
     Corrupt,
     RetryLater,
+    Stale,
 }
 
-fn apply_ledger_read_into_placer(
-    m: &Mod,
+fn schedule_ledger_load(
     p: &mut Placer,
-    path: &std::path::Path,
+    path: std::path::PathBuf,
     proc_id: ProcessInstance,
     now: Instant,
-    log_first_io_err: bool,
-    res: Result<String, LedgerReadError>,
-) -> (LedgerLoadOutcome, bool) {
-    match res {
-        Ok(text) => {
+) -> u64 {
+    if let Some(mut prev) = p.pending_ledger_load.take()
+        && let Some(job) = prev.in_flight.take()
+    {
+        job.cancel();
+        p.retired_ledger_jobs.push(job);
+    }
+    p.ledger_gen = p.ledger_gen.wrapping_add(1).max(1);
+    let generation = p.ledger_gen;
+    p.pending_ledger_load = Some(PendingLedgerLoad {
+        generation,
+        path,
+        proc_id,
+        next_try: now,
+        attempts: 0,
+        logged_io_err: false,
+        in_flight: None,
+    });
+    generation
+}
+
+fn apply_bg_ledger_reply(
+    m: &Mod,
+    p: &mut Placer,
+    reply: BgLedgerReply,
+    now: Instant,
+) -> LedgerLoadOutcome {
+    let Some(pending) = p.pending_ledger_load.as_mut() else {
+        return LedgerLoadOutcome::Stale;
+    };
+    if reply.generation != pending.generation {
+        return LedgerLoadOutcome::Stale;
+    }
+    match reply.outcome {
+        BgLedgerOutcome::Loaded { ledger, unlinked } => {
+            if !unlinked {
+                pending.next_try = now + cleanup_retry_delay(pending.attempts.max(1));
+                return LedgerLoadOutcome::RetryLater;
+            }
             p.pending_ledger_load = None;
-            let ledger = parse_cleanup_ledger(&text, proc_id);
-            let total = ledger.deletes.len() + ledger.unhides.len() + ledger.unloads.len() + ledger.late.len();
+            let total =
+                ledger.deletes.len() + ledger.unhides.len() + ledger.unloads.len() + ledger.late.len();
             if total > 0 {
                 m.log(&format!(
                     "map objects: continuing {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s) from previous load",
@@ -2489,77 +2744,84 @@ fn apply_ledger_read_into_placer(
                 ));
                 apply_leftovers(p, ledger, now);
             }
-            (LedgerLoadOutcome::Done(total), true)
+            LedgerLoadOutcome::Done(total)
         }
-        Err(LedgerReadError::NotFound) => {
+        BgLedgerOutcome::NotFound => {
             p.pending_ledger_load = None;
-            (LedgerLoadOutcome::NotFound, false)
+            LedgerLoadOutcome::NotFound
         }
-        Err(LedgerReadError::Corrupt(why)) => {
+        BgLedgerOutcome::Corrupt(why) => {
             m.log(&format!("map objects: ignoring corrupt cleanup ledger: {why}"));
             p.pending_ledger_load = None;
-            (LedgerLoadOutcome::Corrupt, true)
+            LedgerLoadOutcome::Corrupt
         }
-        Err(LedgerReadError::Io(e)) => {
-            let same = p
-                .pending_ledger_load
-                .as_ref()
-                .is_some_and(|prev| prev.path == path && prev.proc_id == proc_id);
-            let attempts = p
-                .pending_ledger_load
-                .as_ref()
-                .filter(|prev| prev.path == path && prev.proc_id == proc_id)
-                .map_or(1, |prev| prev.attempts.saturating_add(1));
-            if log_first_io_err && !same {
+        BgLedgerOutcome::Io(err) => {
+            pending.attempts = pending.attempts.saturating_add(1);
+            if !pending.logged_io_err {
+                pending.logged_io_err = true;
                 m.log(&format!(
-                    "map objects: temporarily could not read cleanup ledger ({e}); preserving file and retrying"
+                    "map objects: temporarily could not read cleanup ledger ({err}); preserving file and retrying"
                 ));
             }
-            p.pending_ledger_load = Some(PendingLedgerLoad {
-                path: path.to_path_buf(),
-                proc_id,
-                next_try: now + cleanup_retry_delay(attempts),
-                attempts,
-            });
-            (LedgerLoadOutcome::RetryLater, false)
+            pending.next_try = now + cleanup_retry_delay(pending.attempts);
+            LedgerLoadOutcome::RetryLater
+        }
+        BgLedgerOutcome::Canceled => {
+            pending.next_try = now + cleanup_retry_delay(pending.attempts.max(1));
+            LedgerLoadOutcome::RetryLater
         }
     }
 }
 
-fn try_load_ledger_into_placer(
-    m: &Mod,
-    p: &mut Placer,
-    path: &std::path::Path,
-    proc_id: ProcessInstance,
-    now: Instant,
-    log_first_io_err: bool,
-) -> LedgerLoadOutcome {
-    let res = read_cleanup_ledger_bounded(path);
-    let (outcome, unlink) =
-        apply_ledger_read_into_placer(m, p, path, proc_id, now, log_first_io_err, res);
-    if unlink {
-        let _ = std::fs::remove_file(path);
+/// Non-blocking game-frame step for the reload cleanup ledger: reaps completed background
+/// requests, applies generation-matched results, and launches at most one background read
+/// when retry backoff has elapsed. Never blocks or touches the filesystem on the game frame.
+fn step_ledger_load(m: &Mod, p: &mut Placer, now: Instant) -> Option<LedgerLoadOutcome> {
+    p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
+    let mut outcome = None;
+    let finished = if let Some(pending) = p.pending_ledger_load.as_mut()
+        && let Some(job) = pending.in_flight.as_mut()
+    {
+        match job.poll_finished() {
+            Some(reply) => {
+                pending.in_flight = None;
+                Some(reply)
+            }
+            None => return None,
+        }
+    } else {
+        None
+    };
+    if let Some(reply) = finished {
+        outcome = Some(apply_bg_ledger_reply(m, p, reply, now));
+    }
+    let Some(pending) = p.pending_ledger_load.as_mut() else {
+        return outcome;
+    };
+    if pending.in_flight.is_some() || !p.retired_ledger_jobs.is_empty() || now < pending.next_try {
+        return outcome;
+    }
+    match spawn_ledger_read_job(pending.generation, pending.path.clone(), pending.proc_id) {
+        Ok(job) => pending.in_flight = Some(job),
+        Err(e) => {
+            pending.attempts = pending.attempts.saturating_add(1);
+            if !pending.logged_io_err {
+                pending.logged_io_err = true;
+                m.log(&format!(
+                    "map objects: could not start background cleanup ledger read ({e}); preserving file and retrying"
+                ));
+            }
+            pending.next_try = now + cleanup_retry_delay(pending.attempts);
+            outcome = Some(LedgerLoadOutcome::RetryLater);
+        }
     }
     outcome
 }
 
-fn load_leftovers_from(
-    m: &Mod,
-    path: &std::path::Path,
-    proc_id: ProcessInstance,
-    now: Instant,
-) {
-    let res = read_cleanup_ledger_bounded(path);
-    let (_, unlink) =
-        with(|p| apply_ledger_read_into_placer(m, p, path, proc_id, now, true, res));
-    if unlink {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-/// At DLL load: resumes any unconfirmed map-object cleanup persisted by a previous
-/// load in this exact game process instance (discarding ledgers from earlier processes
-/// or reused PIDs, while preserving and retrying on recoverable I/O errors).
+/// At DLL load: schedules one background request to resume any unconfirmed map-object
+/// cleanup persisted by a previous load in this exact game process instance (discarding
+/// ledgers from earlier processes or reused PIDs, while preserving and retrying on
+/// recoverable I/O errors without blocking the game frame).
 pub fn load_leftovers(m: &Mod) {
     let dir = m.data_dir();
     if dir.as_os_str().is_empty() {
@@ -2569,7 +2831,11 @@ pub fn load_leftovers(m: &Mod) {
         m.log("map objects: could not verify process identity; skipping reload cleanup ledger");
         return;
     };
-    load_leftovers_from(m, &dir.join(CLEANUP_LEDGER), proc_id, Instant::now());
+    let now = Instant::now();
+    with(|p| {
+        schedule_ledger_load(p, dir.join(CLEANUP_LEDGER), proc_id, now);
+        let _ = step_ledger_load(m, p, now);
+    });
 }
 
 /// Checks whether `g` still identifies our script-owned object of `model`.
@@ -3018,11 +3284,7 @@ pub(crate) fn models() -> Vec<u64> {
 /// retries any deferred reload-ledger read, and retries transiently failed `settle()`
 /// native writes with exponential backoff.
 fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
-    if let Some(pending) = p.pending_ledger_load.clone()
-        && now >= pending.next_try
-    {
-        let _ = try_load_ledger_into_placer(m, p, &pending.path, pending.proc_id, now, false);
-    }
+    let _ = step_ledger_load(m, p, now);
     if !p.pending_deletes.is_empty() {
         let mut budget = ASK_A_LOOK * 8;
         p.pending_deletes.retain_mut(|pd| {
@@ -3248,15 +3510,6 @@ fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
 /// Server-placed props whose owning resource is listed in `defer_server_owners`
 /// (its resource bundle is still downloading) stay in `Away` until it arrives or times out.
 pub fn tick(m: &Mod, now: Instant, defer_server_owners: &[String]) {
-    let due_load = with(|p| {
-        p.pending_ledger_load
-            .as_ref()
-            .filter(|l| now >= l.next_try)
-            .cloned()
-    });
-    if let Some(pending) = due_load {
-        load_leftovers_from(m, &pending.path, pending.proc_id, now);
-    }
     with(|p| {
         flush_pending(m, p, now);
         if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY)
@@ -4659,39 +4912,48 @@ mod tests {
         assert!(matches!(p.entries[1].state, State::Asked(_)));
     }
 
-    /// Atomically created (`mkdir` fails if pre-existing) temporary directory owned
-    /// solely by the current test, removed recursively only on drop.
     struct OwnedTempDir(std::path::PathBuf);
-
     impl OwnedTempDir {
         fn new(prefix: &str) -> Self {
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let base = std::env::temp_dir();
-            let pid = std::process::id();
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
+            let (base, pid) = (std::env::temp_dir(), std::process::id());
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             for _ in 0..64 {
-                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let path = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+                let path = base.join(format!("{prefix}-{pid}-{ns}-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
                 match std::fs::create_dir(&path) {
                     Ok(()) => return Self(path),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => panic!("failed to create owned temp dir {}: {e}", path.display()),
+                    Err(e) => panic!("create_dir {}: {e}", path.display()),
                 }
             }
-            panic!("could not allocate unique temp dir with prefix {prefix}");
+            panic!("unique temp dir {prefix}");
         }
+        fn path(&self) -> &std::path::Path { &self.0 }
+    }
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
 
-        fn path(&self) -> &std::path::Path {
-            &self.0
+    fn run_bg_ledger_step_for_test(m: &Mod, p: &mut Placer, now: Instant) -> LedgerLoadOutcome {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(outcome) = step_ledger_load(m, p, now) {
+                return outcome;
+            }
+            assert!(Instant::now() < deadline, "background ledger read timed out");
+            std::thread::yield_now();
         }
     }
 
-    impl Drop for OwnedTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn load_ledger_bg_for_test(
+        m: &Mod,
+        p: &mut Placer,
+        path: &std::path::Path,
+        proc_id: ProcessInstance,
+        now: Instant,
+    ) -> LedgerLoadOutcome {
+        schedule_ledger_load(p, path.to_path_buf(), proc_id, now);
+        run_bg_ledger_step_for_test(m, p, now)
     }
 
     #[test]
@@ -4729,10 +4991,10 @@ mod tests {
             Some(proc_id),
             now,
         );
-        assert!(ledger.is_empty(), "transient 2x failures must retire during unload");
-        assert!(!path.exists(), "clean unload must not leave a ledger file on disk");
+        assert!(ledger.is_empty());
+        assert!(!path.exists());
 
-        // Phase 2: persistent failures + async Asked delete + late spawn persist across same-process reload.
+        // Phase 2: persistent failures + async Asked delete + late spawn persist across reload.
         let g_asked = Guid { low: 0x30_0002, high: 93 };
         let g_failed = Guid { low: 0x30_0003, high: 93 };
         let g_recycled = Guid { low: 0x30_0004, high: 93 };
@@ -4742,14 +5004,9 @@ mod tests {
         HOST.with_borrow_mut(|h| {
             h.delete_immediately = false;
             h.fail_counts.clear();
-            h.fail_natives.insert(n::DELETE_OBJECT);
-            h.fail_natives.insert(n::REMOVE_MODEL_HIDE);
-            h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED);
+            h.fail_natives.extend([n::DELETE_OBJECT, n::REMOVE_MODEL_HIDE, n::SET_MODEL_AS_NO_LONGER_NEEDED]);
             for g in [g_asked, g_failed, g_recycled] {
-                h.entities.insert(
-                    (g.low, g.high),
-                    EntityInfo { exists: true, model: model_p, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] },
-                );
+                h.entities.insert((g.low, g.high), EntityInfo { exists: true, model: model_p, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] });
             }
             h.calls.clear();
         });
@@ -4777,35 +5034,24 @@ mod tests {
         );
         assert_eq!(saved.deletes.len(), 3);
         assert_eq!(saved.deletes[0].4, world::DeleteLedger::AGAIN_AFTER.as_millis() as u64);
-        assert_eq!(saved.deletes[1].4, 0, "failed unasked delete must retry immediately on reload");
-        assert_eq!(saved.deletes[1].3, 1);
+        assert_eq!((saved.deletes[1].4, saved.deletes[1].3), (0, 1));
         assert_eq!(saved.unhides, vec![(hide_p, 1)]);
         assert_eq!(saved.unloads, vec![(0xCAFE_2003, 1)]);
         assert_eq!(saved.late.len(), 1);
         assert!(path.exists());
 
-        // Reload in a PID-reused process (same PID, different creation stamp) discards the ledger.
         let text = read_cleanup_ledger_bounded(&path).unwrap();
         let reused_pid = ProcessInstance { pid: proc_id.pid, created: proc_id.created + 1 };
         let mut reused_placer = Placer::default();
-        assert_eq!(
-            try_load_ledger_into_placer(&m, &mut reused_placer, &path, reused_pid, now, true),
-            LedgerLoadOutcome::Done(0),
-            "PID reuse must discard ledger"
-        );
-        assert!(!path.exists(), "loading a ledger must remove it from disk");
+        assert_eq!(load_ledger_bg_for_test(&m, &mut reused_placer, &path, reused_pid, now), LedgerLoadOutcome::Done(0));
+        assert!(!path.exists());
         let parsed = parse_cleanup_ledger(&text, proc_id);
         assert_eq!(parsed, saved);
 
         let mut reloaded = Placer::default();
         apply_leftovers(&mut reloaded, parsed, now);
-        assert_eq!(reloaded.pending_deletes.len(), 3);
-        assert_eq!(reloaded.pending_unhides.len(), 1);
-        assert_eq!(reloaded.pending_unloads.len(), 1);
-        assert_eq!(reloaded.late.len(), 1);
+        assert_eq!((reloaded.pending_deletes.len(), reloaded.pending_unhides.len(), reloaded.pending_unloads.len(), reloaded.late.len()), (3, 1, 1, 1));
 
-        // On reload tick 1: failed delete retries immediately, unhides/unloads retire, while
-        // g_asked does NOT double-call DELETE_OBJECT before AGAIN_AFTER elapses.
         HOST.with_borrow_mut(|h| {
             h.delete_immediately = true;
             h.fail_natives.clear();
@@ -4813,19 +5059,16 @@ mod tests {
             h.calls.clear();
         });
         flush_pending(&m, &mut reloaded, now);
-        assert!(reloaded.pending_unhides.is_empty());
-        assert!(reloaded.pending_unloads.is_empty());
-        assert!(!HOST.with_borrow(|h| h.entities[&(g_failed.low, g_failed.high)].exists), "failed delete must retire on first reload tick");
-        assert!(HOST.with_borrow(|h| h.entities[&(g_asked.low, g_asked.high)].exists), "in-flight delete must respect AGAIN_AFTER across fast reload");
+        assert!(reloaded.pending_unhides.is_empty() && reloaded.pending_unloads.is_empty());
+        assert!(!HOST.with_borrow(|h| h.entities[&(g_failed.low, g_failed.high)].exists));
+        assert!(HOST.with_borrow(|h| h.entities[&(g_asked.low, g_asked.high)].exists));
         assert_eq!(HOST.with_borrow(|h| h.calls.iter().filter(|&&c| c == n::DELETE_OBJECT).count()), 1);
 
-        // Next look_with probes existence/identity: g_recycled is retired safely untouched; g_asked waits until AGAIN_AFTER.
         look_with(&m, &mut reloaded, now + LOOK_EVERY, &[], |_, _| crate::own_models::SolidStatus::Ready);
-        assert!(HOST.with_borrow(|h| h.entities[&(g_recycled.low, g_recycled.high)].exists), "recycled GUID must stay untouched across reload");
+        assert!(HOST.with_borrow(|h| h.entities[&(g_recycled.low, g_recycled.high)].exists));
         assert_eq!(reloaded.pending_deletes.len(), 1);
         assert_eq!(reloaded.pending_deletes[0].guid, g_asked);
 
-        // Once AGAIN_AFTER elapses, g_asked retries DELETE_OBJECT and retires cleanly.
         look_with(&m, &mut reloaded, now + world::DeleteLedger::AGAIN_AFTER, &[], |_, _| crate::own_models::SolidStatus::Ready);
         assert!(reloaded.pending_deletes.is_empty());
         assert!(!HOST.with_borrow(|h| h.entities[&(g_asked.low, g_asked.high)].exists));
@@ -4909,7 +5152,7 @@ mod tests {
         std::fs::write(&big, vec![b'a'; CLEANUP_LEDGER_MAX_BYTES + 1024]).unwrap();
         assert!(matches!(read_cleanup_ledger_bounded(&big), Err(LedgerReadError::Corrupt(_))));
         assert_eq!(
-            try_load_ledger_into_placer(&m, &mut p_corrupt, &big, proc_id, now, true),
+            load_ledger_bg_for_test(&m, &mut p_corrupt, &big, proc_id, now),
             LedgerLoadOutcome::Corrupt
         );
         assert!(!big.exists(), "oversized ledger must be discarded cleanly");
@@ -4919,7 +5162,7 @@ mod tests {
         std::fs::write(&bad_utf8, [0xFFu8, 0xFE, 0xFD]).unwrap();
         assert!(matches!(read_cleanup_ledger_bounded(&bad_utf8), Err(LedgerReadError::Corrupt(_))));
         assert_eq!(
-            try_load_ledger_into_placer(&m, &mut p_corrupt, &bad_utf8, proc_id, now, true),
+            load_ledger_bg_for_test(&m, &mut p_corrupt, &bad_utf8, proc_id, now),
             LedgerLoadOutcome::Corrupt
         );
         assert!(!bad_utf8.exists());
@@ -5084,143 +5327,84 @@ mod tests {
         let mut p = Placer::default();
         p.pending_deletes.push(PendingDelete::new(g_no_dir, model, now));
         p.pending_unhides.push(PendingUnhide::new(hide_spec, now));
-        assert!(!unload_placer(&m, &mut p, None, Some(proc_id), now), "missing data_dir must defer unload");
-        assert_eq!(p.pending_deletes.len(), 1);
-        assert_eq!(p.pending_unhides.len(), 1);
-        assert_eq!(p.pending_unhides[0].attempts, 1);
+        assert!(!unload_placer(&m, &mut p, None, Some(proc_id), now));
+        assert_eq!((p.pending_deletes.len(), p.pending_unhides.len(), p.pending_unhides[0].attempts), (1, 1, 1));
         assert!(p.unload_handoff.is_some());
-
-        // Same-tick poll must stay deferred without double-counting attempts.
         assert!(!poll_unload_placer(&mut p, now));
         assert_eq!(p.pending_unhides[0].attempts, 1);
 
-        // Once the engine deletes g_no_dir and REMOVE_MODEL_HIDE succeeds, poll settles and permits unload.
         HOST.with_borrow_mut(|h| {
             h.entities.get_mut(&(g_no_dir.low, g_no_dir.high)).unwrap().exists = false;
             h.fail_natives.clear();
         });
         assert!(poll_unload_placer(&mut p, now + CLEANUP_RETRY_AFTER));
-        assert!(p.pending_deletes.is_empty());
-        assert!(p.pending_unhides.is_empty());
-        assert!(p.unload_handoff.is_none());
+        assert!(p.pending_deletes.is_empty() && p.pending_unhides.is_empty() && p.unload_handoff.is_none());
 
-        // 2) Missing process identity (proc_id = None): refuses unverified write and defers until cleanup confirms.
         HOST.with_borrow_mut(|h| h.fail_natives.insert(n::REMOVE_MODEL_HIDE));
         let tmp = OwnedTempDir::new("sixm-map-objects-unload-defer");
         let unverified_path = tmp.path().join("noproc.txt");
         let mut p_noproc = Placer::default();
         p_noproc.pending_unhides.push(PendingUnhide::new(hide_spec, now));
         assert!(!unload_placer(&m, &mut p_noproc, Some(unverified_path.clone()), None, now));
-        assert!(!unverified_path.exists(), "must never write ledger without verified process identity");
+        assert!(!unverified_path.exists());
         assert_eq!(p_noproc.pending_unhides.len(), 1);
         HOST.with_borrow_mut(|h| h.fail_natives.clear());
         assert!(poll_unload_placer(&mut p_noproc, now + CLEANUP_RETRY_AFTER));
         assert!(p_noproc.unload_handoff.is_none());
 
-        // 3) Failed ledger write + exhausted retries past CLEANUP_MAX_ATTEMPTS / DELETE_MAX_ATTEMPTS / DELETE_MAX_AGE:
-        // NEVER drops receipts and NEVER permits unload without confirmed cleanup or confirmed handoff!
         let g_stuck = Guid { low: 0x32_0002, high: 95 };
         let blocked_path = tmp.path().join("blocked");
         std::fs::create_dir(&blocked_path).unwrap();
-
         HOST.with_borrow_mut(|h| {
             h.delete_immediately = false;
-            h.fail_natives.insert(n::DELETE_OBJECT);
-            h.fail_natives.insert(n::REMOVE_MODEL_HIDE);
-            h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED);
-            h.entities.insert(
-                (g_stuck.low, g_stuck.high),
-                EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [0.0; 3] },
-            );
+            h.fail_natives.extend([n::DELETE_OBJECT, n::REMOVE_MODEL_HIDE, n::SET_MODEL_AS_NO_LONGER_NEEDED]);
+            h.entities.insert((g_stuck.low, g_stuck.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [0.0; 3] });
             h.logs.clear();
         });
         let mut p_stuck = Placer::default();
         p_stuck.pending_deletes.push(PendingDelete::new(g_stuck, model, now));
         p_stuck.pending_unhides.push(PendingUnhide::new(hide_spec, now));
         p_stuck.pending_unloads.push(PendingUnload::new(0xCAFE_4003, now));
-        assert!(
-            !unload_placer(&m, &mut p_stuck, Some(blocked_path.clone()), Some(proc_id), now),
-            "failed ledger write must defer unload and retain receipts"
-        );
-        let fail_logs = HOST.with_borrow(|h| {
-            h.logs
-                .iter()
-                .filter(|l| l.contains("failed to persist reload cleanup ledger"))
-                .count()
-        });
-        assert_eq!(fail_logs, 1);
-        assert_eq!(p_stuck.pending_unhides[0].attempts, 1);
-        // A second unload() while deferred (e.g. dedicated on_unload backup hook) must not double-drain or double-log.
         assert!(!unload_placer(&m, &mut p_stuck, Some(blocked_path.clone()), Some(proc_id), now));
-        assert_eq!(p_stuck.pending_unhides[0].attempts, 1);
-        assert_eq!(
-            HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("failed to persist reload cleanup ledger")).count()),
-            1
-        );
+        let fail_logs = || HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("failed to persist reload cleanup ledger")).count());
+        assert_eq!((fail_logs(), p_stuck.pending_unhides[0].attempts), (1, 1));
+        assert!(!unload_placer(&m, &mut p_stuck, Some(blocked_path.clone()), Some(proc_id), now));
+        assert_eq!((fail_logs(), p_stuck.pending_unhides[0].attempts), (1, 1));
 
-        // Advance well past CLEANUP_MAX_ATTEMPTS, DELETE_FAIL_MAX_ATTEMPTS, and DELETE_MAX_AGE.
         let mut t = now;
         for _ in 0..(DELETE_FAIL_MAX_ATTEMPTS as usize + 5) {
             t += DELETE_FAIL_RETRY_MAX + Duration::from_secs(1);
-            assert!(
-                !poll_unload_placer(&mut p_stuck, t),
-                "exhausted cleanup without confirmed handoff must NEVER permit unload"
-            );
+            assert!(!poll_unload_placer(&mut p_stuck, t));
         }
-        assert_eq!(p_stuck.pending_deletes.len(), 1);
-        assert_eq!(p_stuck.pending_unhides.len(), 1);
-        assert_eq!(p_stuck.pending_unloads.len(), 1);
+        assert_eq!((p_stuck.pending_deletes.len(), p_stuck.pending_unhides.len(), p_stuck.pending_unloads.len()), (1, 1, 1));
         assert!(p_stuck.unload_handoff.is_some());
-        assert_eq!(
-            HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("still unconfirmed")).count()),
-            3,
-            "each stuck receipt logs once without spamming"
-        );
+        assert_eq!(HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("still unconfirmed")).count()), 3);
 
-        // Unblock path -> atomic ledger handoff confirms ownership transfer and releases unload;
-        // reloading that ledger preserves all 3 stuck receipts and retires them once natives recover.
         std::fs::remove_dir(&blocked_path).unwrap();
         t += CLEANUP_RETRY_AFTER;
-        assert!(
-            poll_unload_placer(&mut p_stuck, t),
-            "confirmed atomic handoff must release deferred unload"
-        );
-        assert!(p_stuck.pending_deletes.is_empty());
-        assert!(p_stuck.pending_unhides.is_empty());
-        assert!(p_stuck.pending_unloads.is_empty());
-        assert!(p_stuck.unload_handoff.is_none());
-        assert!(p_stuck.ledger_handed_off);
+        assert!(poll_unload_placer(&mut p_stuck, t));
+        assert!(p_stuck.pending_deletes.is_empty() && p_stuck.pending_unhides.is_empty() && p_stuck.pending_unloads.is_empty());
+        assert!(p_stuck.unload_handoff.is_none() && p_stuck.ledger_handed_off);
 
-        // Repeated unload() after confirmed handoff must NOT unlink the committed ledger!
         assert!(unload_placer(&m, &mut p_stuck, Some(blocked_path.clone()), Some(proc_id), t));
-        assert!(blocked_path.exists(), "second unload must preserve committed reload ledger");
-
-        // Empty unload without verified process identity must NOT unlink an existing ledger either.
+        assert!(blocked_path.exists());
         let mut p_empty = Placer::default();
         assert!(unload_placer(&m, &mut p_empty, Some(blocked_path.clone()), None, t));
-        assert!(blocked_path.exists(), "unverified empty unload must not delete existing ledger");
+        assert!(blocked_path.exists());
 
-        let text = read_cleanup_ledger_bounded(&blocked_path).unwrap();
-        let parsed = parse_cleanup_ledger(&text, proc_id);
-        assert_eq!(parsed.deletes.len(), 1);
-        assert_eq!(parsed.unhides.len(), 1);
-        assert_eq!(parsed.unloads.len(), 1);
+        let parsed = parse_cleanup_ledger(&read_cleanup_ledger_bounded(&blocked_path).unwrap(), proc_id);
+        assert_eq!((parsed.deletes.len(), parsed.unhides.len(), parsed.unloads.len()), (1, 1, 1));
 
         let mut reloaded = Placer::default();
         apply_leftovers(&mut reloaded, parsed, t);
-        assert_eq!(reloaded.pending_deletes.len(), 1);
-        assert_eq!(reloaded.pending_unhides.len(), 1);
-        assert_eq!(reloaded.pending_unloads.len(), 1);
-        // Without unload_handoff, poll_unload_placer still fails closed while unsettled receipts remain.
+        assert_eq!((reloaded.pending_deletes.len(), reloaded.pending_unhides.len(), reloaded.pending_unloads.len()), (1, 1, 1));
         assert!(!poll_unload_placer(&mut reloaded, t));
         HOST.with_borrow_mut(|h| {
             h.delete_immediately = true;
             h.fail_natives.clear();
         });
         flush_pending(&m, &mut reloaded, t);
-        assert!(reloaded.pending_deletes.is_empty());
-        assert!(reloaded.pending_unhides.is_empty());
-        assert!(reloaded.pending_unloads.is_empty());
+        assert!(reloaded.pending_deletes.is_empty() && reloaded.pending_unhides.is_empty() && reloaded.pending_unloads.is_empty());
         assert!(poll_unload_placer(&mut reloaded, t));
     }
 
@@ -5244,226 +5428,192 @@ mod tests {
         let dir = OwnedTempDir::new("sixm-map-objects-io-retry");
         let ledger_path = dir.path().join(CLEANUP_LEDGER);
 
-        // 1) Cross-platform Io error (directory at ledger path: PermissionDenied on Windows,
-        // IsADirectory on Linux) is NOT treated as Corrupt: entry is preserved and retried.
+        // 1) Cross-platform Io error (directory at ledger path) preserves file, retries off-frame, and rejects stale gens.
         std::fs::create_dir(&ledger_path).unwrap();
         assert!(matches!(read_cleanup_ledger_bounded(&ledger_path), Err(LedgerReadError::Io(_))));
         let mut p = Placer::default();
-        assert_eq!(
-            try_load_ledger_into_placer(&m, &mut p, &ledger_path, proc_id, now, true),
-            LedgerLoadOutcome::RetryLater
-        );
-        assert!(ledger_path.exists(), "recoverable Io error must never delete the ledger path");
-        assert!(p.pending_ledger_load.is_some());
-        assert!(!poll_unload_placer(&mut p, now), "pending unread ledger must fail closed in can_unload");
-        assert_eq!(
-            HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("preserving file and retrying")).count()),
-            1
-        );
+        assert_eq!(load_ledger_bg_for_test(&m, &mut p, &ledger_path, proc_id, now), LedgerLoadOutcome::RetryLater);
+        assert!(ledger_path.exists() && p.pending_ledger_load.is_some() && !poll_unload_placer(&mut p, now));
+        assert_eq!(HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("preserving file and retrying")).count()), 1);
 
-        // Before retry backoff elapses, flush_pending does not hammer or spam logs.
+        let active_gen = p.pending_ledger_load.as_ref().unwrap().generation;
+        assert_eq!(
+            apply_bg_ledger_reply(&m, &mut p, BgLedgerReply {
+                generation: active_gen + 99,
+                outcome: BgLedgerOutcome::Loaded { ledger: CleanupLedger { unloads: vec![(0xBAD0, 1)], ..CleanupLedger::default() }, unlinked: true },
+            }, now),
+            LedgerLoadOutcome::Stale
+        );
+        assert!(p.pending_unloads.is_empty() && p.pending_ledger_load.is_some());
+
         flush_pending(&m, &mut p, now + Duration::from_millis(100));
         assert_eq!(p.pending_ledger_load.as_ref().unwrap().attempts, 1);
-
-        // Disconnect clear (take_all_for_cleanup) preserves pending_ledger_load.
+        assert!(p.pending_ledger_load.as_ref().unwrap().in_flight.is_none());
         let _ = take_all_for_cleanup(&mut p, now);
-        assert!(p.pending_ledger_load.is_some(), "clear() must not drop a pending reload ledger load");
+        assert_eq!(p.pending_ledger_load.as_ref().unwrap().generation, active_gen);
 
-        // Once the path becomes readable, flush_pending after backoff loads, removes, and retires all receipts.
         std::fs::remove_dir(&ledger_path).unwrap();
-        let prev_ledger = CleanupLedger {
+        write_cleanup_ledger(&ledger_path, proc_id, &CleanupLedger {
             deletes: vec![(g_prev, model, 0, 1, 0)],
             unhides: vec![(hide_prev, 1)],
             unloads: vec![(0xCAFE_5003, 1)],
             late: Vec::new(),
-        };
-        write_cleanup_ledger(&ledger_path, proc_id, &prev_ledger).unwrap();
+        }).unwrap();
+        assert_eq!(run_bg_ledger_step_for_test(&m, &mut p, now + CLEANUP_RETRY_AFTER), LedgerLoadOutcome::Done(3));
         flush_pending(&m, &mut p, now + CLEANUP_RETRY_AFTER);
-        assert!(p.pending_ledger_load.is_none());
-        assert!(!ledger_path.exists(), "successfully loaded ledger must be removed after applying");
-        assert!(p.pending_deletes.is_empty());
-        assert!(p.pending_unhides.is_empty());
-        assert!(p.pending_unloads.is_empty());
+        assert!(p.pending_ledger_load.is_none() && !ledger_path.exists());
+        assert!(p.pending_deletes.is_empty() && p.pending_unhides.is_empty() && p.pending_unloads.is_empty());
         assert!(!HOST.with_borrow(|h| h.entities[&(g_prev.low, g_prev.high)].exists));
 
-        // 2) Cross-platform unload while previous ledger is unreadable:
-        // (a) With no local survivors, unload leaves the unreadable prior ledger untouched and succeeds.
+        // 1b) In-flight & retired background workers never block the frame, prevent a 2nd concurrent worker,
+        // and defer unload without racing disk until joined (merging any Loaded receipts).
+        let (gate, cancel_bg) = (std::sync::Arc::new(std::sync::Barrier::new(2)), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let (tx_bg, rx_bg) = std::sync::mpsc::sync_channel::<BgLedgerReply>(1);
+        let mut p_bg = Placer::default();
+        let in_flight_path = dir.path().join("in_flight.txt");
+        let g_bg = schedule_ledger_load(&mut p_bg, in_flight_path.clone(), proc_id, now);
+        let gate_bg = std::sync::Arc::clone(&gate);
+        let t_bg = std::thread::spawn(move || {
+            gate_bg.wait();
+            let _ = tx_bg.send(BgLedgerReply {
+                generation: g_bg,
+                outcome: BgLedgerOutcome::Loaded { ledger: CleanupLedger { unloads: vec![(0xCAFE_5055, 1)], ..CleanupLedger::default() }, unlinked: true },
+            });
+        });
+        p_bg.pending_ledger_load.as_mut().unwrap().in_flight = Some(LedgerReadJob {
+            generation: g_bg, cancel: std::sync::Arc::clone(&cancel_bg), rx: rx_bg, thread: Some(t_bg),
+        });
+        assert_eq!(step_ledger_load(&m, &mut p_bg, now), None);
+        assert!(p_bg.pending_ledger_load.as_ref().unwrap().in_flight.is_some());
+        HOST.with_borrow_mut(|h| h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED));
+        assert!(!unload_placer(&m, &mut p_bg, Some(in_flight_path.clone()), Some(proc_id), now));
+        assert!(cancel_bg.load(std::sync::atomic::Ordering::Acquire) && !poll_unload_placer(&mut p_bg, now));
+        gate.wait();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !poll_unload_placer(&mut p_bg, now) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(parse_cleanup_ledger(&read_cleanup_ledger_bounded(&in_flight_path).unwrap(), proc_id).unloads.iter().any(|&(id, _)| id == 0xCAFE_5055));
+
+        // Superseded retired job blocks spawning a 2nd worker AND defers unload until joined.
+        let gate2 = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (tx2, rx2) = std::sync::mpsc::sync_channel::<BgLedgerReply>(1);
+        let mut p_ret = Placer::default();
+        let ret_path = dir.path().join("retired.txt");
+        let g1 = schedule_ledger_load(&mut p_ret, ret_path.clone(), proc_id, now);
+        let gate2_bg = std::sync::Arc::clone(&gate2);
+        p_ret.pending_ledger_load.as_mut().unwrap().in_flight = Some(LedgerReadJob {
+            generation: g1,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx: rx2,
+            thread: Some(std::thread::spawn(move || {
+                gate2_bg.wait();
+                let _ = tx2.send(BgLedgerReply { generation: g1, outcome: BgLedgerOutcome::NotFound });
+            })),
+        });
+        let g2 = schedule_ledger_load(&mut p_ret, ret_path.clone(), proc_id, now);
+        assert_ne!(g1, g2);
+        assert_eq!(step_ledger_load(&m, &mut p_ret, now), None);
+        assert!(p_ret.pending_ledger_load.as_ref().unwrap().in_flight.is_none() && p_ret.retired_ledger_jobs.len() == 1);
+        assert!(!unload_placer(&m, &mut p_ret, Some(ret_path), Some(proc_id), now));
+        gate2.wait();
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while !poll_unload_placer(&mut p_ret, now) {
+            assert!(Instant::now() < deadline2);
+            std::thread::yield_now();
+        }
+        assert!(p_ret.retired_ledger_jobs.is_empty());
+        HOST.with_borrow_mut(|h| h.fail_natives.clear());
+
+        // 2) Cross-platform unload while prior ledger is unreadable: empty, merge+re-unload, local-settle, settle-all.
         let path_empty = dir.path().join("unload_empty_io.txt");
         std::fs::create_dir(&path_empty).unwrap();
         let mut p_empty = Placer::default();
-        assert_eq!(
-            try_load_ledger_into_placer(&m, &mut p_empty, &path_empty, proc_id, now, true),
-            LedgerLoadOutcome::RetryLater
-        );
+        assert_eq!(load_ledger_bg_for_test(&m, &mut p_empty, &path_empty, proc_id, now), LedgerLoadOutcome::RetryLater);
         assert!(unload_placer(&m, &mut p_empty, Some(path_empty.clone()), Some(proc_id), now));
-        assert!(p_empty.ledger_handed_off);
-        assert!(path_empty.exists(), "empty unload must leave prior unreadable ledger intact");
-        assert!(unload_placer(&m, &mut p_empty, Some(path_empty.clone()), Some(proc_id), now));
-        assert!(path_empty.exists(), "repeated empty unload must still leave prior ledger intact");
+        assert!(p_empty.ledger_handed_off && path_empty.exists());
+        assert!(unload_placer(&m, &mut p_empty, Some(path_empty.clone()), Some(proc_id), now) && path_empty.exists());
 
-        // (b) With a local stuck survivor, unload refuses to clobber the unread ledger, defers,
-        // preserves pending_load across a second unload with newly added entries, and merges
-        // old + new receipts atomically once readable.
         HOST.with_borrow_mut(|h| h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED));
         let path_merge = dir.path().join("unload_merge_io.txt");
         std::fs::create_dir(&path_merge).unwrap();
         let mut p_merge = Placer::default();
-        assert_eq!(
-            try_load_ledger_into_placer(&m, &mut p_merge, &path_merge, proc_id, now, true),
-            LedgerLoadOutcome::RetryLater
-        );
+        assert_eq!(load_ledger_bg_for_test(&m, &mut p_merge, &path_merge, proc_id, now), LedgerLoadOutcome::RetryLater);
         p_merge.pending_unloads.push(PendingUnload::new(0xCAFE_5099, now));
-        assert!(
-            !unload_placer(&m, &mut p_merge, Some(path_merge.clone()), Some(proc_id), now),
-            "must defer unload rather than overwriting unread reload ledger with local survivors"
-        );
-        assert!(p_merge.unload_handoff.as_ref().unwrap().pending_load.is_some());
-        assert_eq!(p_merge.pending_unloads.len(), 1);
+        assert!(!unload_placer(&m, &mut p_merge, Some(path_merge.clone()), Some(proc_id), now));
+        assert!(p_merge.unload_handoff.as_ref().unwrap().pending_load.is_some() && p_merge.pending_unloads.len() == 1);
 
-        // Regression: a second unload while deferred with non-empty entries must preserve handoff.pending_load!
         p_merge.entries.push(Entry {
-            owner: "res".to_owned(),
-            origin: Origin::ServerProp { id: 1 },
+            owner: "res".to_owned(), origin: Origin::ServerProp { id: 1 },
             spec: Spec::new(0xCAFE_5098, [0.0; 3], [0.0; 3], false, true, 150.0).unwrap(),
-            state: State::Loading(now),
-            dirty: DirtyProps::default(),
-            dirty_retry_at: None,
-            dirty_failures: 0,
-            solid_state: SolidState::NotRequested,
+            state: State::Loading(now), dirty: DirtyProps::default(),
+            dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested,
         });
-        assert!(
-            !unload_placer(&m, &mut p_merge, Some(path_merge.clone()), Some(proc_id), now),
-            "second unload with new entries while deferred must preserve pending_load and stay deferred"
-        );
+        assert!(!unload_placer(&m, &mut p_merge, Some(path_merge.clone()), Some(proc_id), now));
         assert!(p_merge.unload_handoff.as_ref().unwrap().pending_load.is_some());
 
-        // Replace obstruction with a valid prior ledger containing 0xCAFE_5088; poll merges all receipts!
         std::fs::remove_dir(&path_merge).unwrap();
-        let prior = CleanupLedger { unloads: vec![(0xCAFE_5088, 2)], ..CleanupLedger::default() };
-        write_cleanup_ledger(&path_merge, proc_id, &prior).unwrap();
+        write_cleanup_ledger(&path_merge, proc_id, &CleanupLedger { unloads: vec![(0xCAFE_5088, 2)], ..CleanupLedger::default() }).unwrap();
         let retry_at = p_merge.unload_handoff.as_ref().unwrap().pending_load.as_ref().unwrap().next_try;
-        assert!(
-            poll_unload_placer(&mut p_merge, retry_at),
-            "once readable, poll_unload must merge old + new receipts and commit atomically"
-        );
-        assert!(p_merge.ledger_handed_off);
+        assert!(poll_unload_placer(&mut p_merge, retry_at) && p_merge.ledger_handed_off);
         let merged = parse_cleanup_ledger(&read_cleanup_ledger_bounded(&path_merge).unwrap(), proc_id);
-        assert!(merged.unloads.iter().any(|&(m_id, _)| m_id == 0xCAFE_5088), "prior receipt preserved: {merged:?}");
-        assert!(merged.unloads.iter().any(|&(m_id, _)| m_id == 0xCAFE_5099), "new receipt preserved: {merged:?}");
-        assert!(merged.unloads.iter().any(|&(m_id, _)| m_id == 0xCAFE_5098), "re-unloaded receipt preserved: {merged:?}");
+        for id in [0xCAFE_5088, 0xCAFE_5099, 0xCAFE_5098] {
+            assert!(merged.unloads.iter().any(|&(m_id, _)| m_id == id), "missing {id:x} in {merged:?}");
+        }
 
-        // (c) Deferred unload where local survivors settle natively while pending_load stays unreadable
-        // permits unload and leaves the unreadable prior ledger untouched on disk.
         let path_still_locked = dir.path().join("unload_settle_local_io.txt");
         std::fs::create_dir(&path_still_locked).unwrap();
         let mut p_settle_local = Placer::default();
-        assert_eq!(
-            try_load_ledger_into_placer(&m, &mut p_settle_local, &path_still_locked, proc_id, now, true),
-            LedgerLoadOutcome::RetryLater
-        );
+        assert_eq!(load_ledger_bg_for_test(&m, &mut p_settle_local, &path_still_locked, proc_id, now), LedgerLoadOutcome::RetryLater);
         p_settle_local.pending_unloads.push(PendingUnload::new(0xCAFE_5097, now));
         assert!(!unload_placer(&m, &mut p_settle_local, Some(path_still_locked.clone()), Some(proc_id), now));
         HOST.with_borrow_mut(|h| h.fail_natives.clear());
         let local_retry = p_settle_local.pending_unloads[0].next_try;
-        assert!(poll_unload_placer(&mut p_settle_local, local_retry));
-        assert!(p_settle_local.ledger_handed_off);
-        assert!(path_still_locked.exists(), "prior unreadable ledger stays intact when local survivors settle");
+        assert!(poll_unload_placer(&mut p_settle_local, local_retry) && p_settle_local.ledger_handed_off && path_still_locked.exists());
 
-        // (d) Deferred unload where pending_load becomes readable and ALL merged receipts settle natively
-        // unlinks the consumed ledger (both with proc_id = Some and proc_id = None!).
         for pass_proc_id in [Some(proc_id), None] {
             HOST.with_borrow_mut(|h| h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED));
-            let path_settle_all = dir.path().join(if pass_proc_id.is_some() {
-                "unload_settle_all_some.txt"
-            } else {
-                "unload_settle_all_none.txt"
-            });
-            std::fs::create_dir(&path_settle_all).unwrap();
+            let path_all = dir.path().join(if pass_proc_id.is_some() { "all_some.txt" } else { "all_none.txt" });
+            std::fs::create_dir(&path_all).unwrap();
             let mut p_all = Placer::default();
-            assert_eq!(
-                try_load_ledger_into_placer(&m, &mut p_all, &path_settle_all, proc_id, now, true),
-                LedgerLoadOutcome::RetryLater
-            );
+            assert_eq!(load_ledger_bg_for_test(&m, &mut p_all, &path_all, proc_id, now), LedgerLoadOutcome::RetryLater);
             p_all.pending_unloads.push(PendingUnload::new(0xCAFE_5096, now));
-            assert!(!unload_placer(&m, &mut p_all, Some(path_settle_all.clone()), pass_proc_id, now));
-            std::fs::remove_dir(&path_settle_all).unwrap();
-            write_cleanup_ledger(
-                &path_settle_all,
-                proc_id,
-                &CleanupLedger { unloads: vec![(0xCAFE_5095, 1)], ..CleanupLedger::default() },
-            )
-            .unwrap();
+            assert!(!unload_placer(&m, &mut p_all, Some(path_all.clone()), pass_proc_id, now));
+            std::fs::remove_dir(&path_all).unwrap();
+            write_cleanup_ledger(&path_all, proc_id, &CleanupLedger { unloads: vec![(0xCAFE_5095, 1)], ..CleanupLedger::default() }).unwrap();
             HOST.with_borrow_mut(|h| h.fail_natives.clear());
-            let poll_at = p_all
-                .unload_handoff
-                .as_ref()
-                .unwrap()
-                .pending_load
-                .as_ref()
-                .unwrap()
-                .next_try
-                .max(p_all.pending_unloads[0].next_try);
-            assert!(poll_unload_placer(&mut p_all, poll_at));
-            assert!(
-                !path_settle_all.exists(),
-                "consumed ledger must be unlinked once all merged receipts settle natively (proc_id={pass_proc_id:?})"
-            );
+            let poll_at = p_all.unload_handoff.as_ref().unwrap().pending_load.as_ref().unwrap().next_try.max(p_all.pending_unloads[0].next_try);
+            assert!(poll_unload_placer(&mut p_all, poll_at) && !path_all.exists());
         }
         HOST.with_borrow_mut(|h| h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED));
 
-        // 3) Windows exclusive sharing lock (real transient file lock on an intact readable ledger):
+        // 3) Windows exclusive sharing lock (ERROR_SHARING_VIOLATION on a readable ledger):
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             let locked_path = dir.path().join("locked_real.txt");
-            let saved = CleanupLedger { unloads: vec![(0xCAFE_5077, 1)], ..CleanupLedger::default() };
-            write_cleanup_ledger(&locked_path, proc_id, &saved).unwrap();
-
-            // Exclusive handle (share_mode = 0) causes ERROR_SHARING_VIOLATION on File::open.
-            let lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(0)
-                .open(&locked_path)
-                .unwrap();
-
+            write_cleanup_ledger(&locked_path, proc_id, &CleanupLedger { unloads: vec![(0xCAFE_5077, 1)], ..CleanupLedger::default() }).unwrap();
+            let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&locked_path).unwrap();
             let mut p_win = Placer::default();
-            assert_eq!(
-                try_load_ledger_into_placer(&m, &mut p_win, &locked_path, proc_id, now, true),
-                LedgerLoadOutcome::RetryLater
-            );
-            assert!(locked_path.exists(), "locked readable ledger must be preserved");
-
-            // Unload with a new stuck receipt defers rather than dropping or clobbering the locked ledger.
+            assert_eq!(load_ledger_bg_for_test(&m, &mut p_win, &locked_path, proc_id, now), LedgerLoadOutcome::RetryLater);
+            assert!(locked_path.exists());
             p_win.pending_unloads.push(PendingUnload::new(0xCAFE_5066, now));
             assert!(!unload_placer(&m, &mut p_win, Some(locked_path.clone()), Some(proc_id), now));
             let win_retry = p_win.unload_handoff.as_ref().unwrap().pending_load.as_ref().unwrap().next_try;
-
-            // Release the exclusive lock -> poll_unload reads, merges both receipts, and commits atomically!
             drop(lock);
             assert!(poll_unload_placer(&mut p_win, win_retry));
             let merged_win = parse_cleanup_ledger(&read_cleanup_ledger_bounded(&locked_path).unwrap(), proc_id);
-            assert!(merged_win.unloads.iter().any(|&(m_id, _)| m_id == 0xCAFE_5077));
-            assert!(merged_win.unloads.iter().any(|&(m_id, _)| m_id == 0xCAFE_5066));
+            assert!(merged_win.unloads.iter().any(|&(id, _)| id == 0xCAFE_5077) && merged_win.unloads.iter().any(|&(id, _)| id == 0xCAFE_5066));
 
-            // Now verify normal tick recovery on a transiently locked readable ledger:
             HOST.with_borrow_mut(|h| h.fail_natives.clear());
-            let lock2 = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(0)
-                .open(&locked_path)
-                .unwrap();
+            let lock2 = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&locked_path).unwrap();
             let mut p_tick = Placer::default();
-            assert_eq!(
-                try_load_ledger_into_placer(&m, &mut p_tick, &locked_path, proc_id, now, true),
-                LedgerLoadOutcome::RetryLater
-            );
+            assert_eq!(load_ledger_bg_for_test(&m, &mut p_tick, &locked_path, proc_id, now), LedgerLoadOutcome::RetryLater);
             drop(lock2);
+            assert_eq!(run_bg_ledger_step_for_test(&m, &mut p_tick, now + CLEANUP_RETRY_AFTER), LedgerLoadOutcome::Done(2));
             flush_pending(&m, &mut p_tick, now + CLEANUP_RETRY_AFTER);
-            assert!(p_tick.pending_ledger_load.is_none());
-            assert!(!locked_path.exists());
-            assert!(p_tick.pending_unloads.is_empty());
+            assert!(p_tick.pending_ledger_load.is_none() && !locked_path.exists() && p_tick.pending_unloads.is_empty());
         }
     }
 }
