@@ -210,8 +210,9 @@ fn region_named(what: &str, base: usize, count: usize, stride: usize, align: usi
     if base <= 0x1_0000
         || base % align != 0
         || base.checked_add(len).is_none()
-        || !super::hook::writable_data(base, len)
+        || !super::hook::writable_key_data(base, len)
     {
+        super::hook::forget_key_regions();
         return Err(format!("the {what} at {base:#x} ({count} x {stride} bytes) is not a fully writable range"));
     }
     Ok(())
@@ -396,7 +397,7 @@ impl MapPlan {
         row[..8].copy_from_slice(&key.to_le_bytes());
         row[8..12].copy_from_slice(&file.to_le_bytes());
         all.splice(i * 16..i * 16, row);
-        let room = if n < room && entries & 7 == 0 && super::hook::writable_data(entries, all.len())
+        let room = if n < room && entries & 7 == 0 && super::hook::writable_key_data(entries, all.len())
         {
             None
         } else {

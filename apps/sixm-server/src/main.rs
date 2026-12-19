@@ -2522,7 +2522,7 @@ fn bot(
                     let off = hat_tick.is_some_and(|(_, off): (Instant, bool)| !off);
                     hat_tick = Some((now, off));
                     let extra = off.then(|| larp_net::proto::LookVariants {
-                        model, pairs: vec![], preset: None, knocked_off: vec![item],
+                        model, pairs: vec![], preset: None, knocked_off: vec![item], whole: false,
                     });
                     client.look_with_variants(if off { vec![] } else { vec![item] }, extra);
                 }

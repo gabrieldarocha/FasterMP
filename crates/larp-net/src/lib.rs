@@ -1630,6 +1630,61 @@ mod tests {
         drop((b, c, server));
     }
 
+    #[test]
+    fn large_model_packs_are_negotiated_on_join_restart_and_fetch() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let old_bits = world::BIG_BUNDLES | world::KEYED_MODELS;
+        let connect = |name, bits| Client::connect_with_mod_bits(
+            &server.addr.to_string(), name, Identity::generate().unwrap(), Some(bits),
+        ).unwrap();
+        let map = "maps/city.map.json";
+        let compatible = Bundle::new("city", vec![], [(map.into(), "{}".into())].into());
+        let mut files = compatible.files.clone();
+        for i in 0..17 { files.insert(format!("models/{i}.model.json"), "{}".into()); }
+        let large = Bundle::new("city", vec![], files);
+        let collect = |c: &Client, until: &dyn Fn(&Event) -> bool| {
+            let end = Instant::now() + Duration::from_secs(4);
+            let mut got = Vec::new();
+            while Instant::now() < end {
+                got.extend(c.events());
+                if got.iter().any(until) { break; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            got
+        };
+        let refusal = |e: &Event| matches!(e, Event::Notice(t) if t.contains("city") && t.contains("update"));
+        handle.start_resource(compatible.clone());
+        let old = connect("previous", old_bits);
+        let original = collect(&old, &|e| matches!(e, Event::Resources(_)));
+        assert!(original.contains(&Event::Resources(vec![compatible.reference()])), "{original:?}");
+        handle.start_resource_for_packs(large.clone(), None, None, true);
+        let changed = collect(&old, &refusal);
+        assert!(changed.contains(&Event::Stopped("city".into())), "{changed:?}");
+        assert!(changed.iter().any(refusal), "{changed:?}");
+        assert!(!changed.contains(&Event::Started(large.reference())));
+        let joining_old = connect("older", old_bits);
+        let denied = collect(&joining_old, &refusal);
+        assert!(denied.contains(&Event::Resources(vec![])) && denied.iter().any(refusal), "{denied:?}");
+        old.fetch("city");
+        let denied_fetch = collect(&old, &|e| matches!(e, Event::Notice(t) if t.contains("city")));
+        assert!(denied_fetch.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("city"))), "{denied_fetch:?}");
+        assert!(!denied_fetch.iter().any(|e| matches!(e, Event::Bundle(_))));
+        let new = connect("current", old_bits | world::LARGE_MODEL_PACKS);
+        let offered = collect(&new, &|e| matches!(e, Event::Resources(_)));
+        assert!(offered.contains(&Event::Resources(vec![large.reference()])), "{offered:?}");
+        new.fetch("city");
+        let fetched = collect(&new, &|e| matches!(e, Event::Bundle(_)));
+        assert!(fetched.contains(&Event::Bundle(large.clone())) && large.files.contains_key(map), "{fetched:?}");
+        handle.start_resource(compatible.clone());
+        let restored = collect(&old, &|e| matches!(e, Event::Started(_)));
+        assert!(restored.contains(&Event::Started(compatible.reference())), "{restored:?}");
+    }
+
     /// A player whose game crashed or reloaded sixm comes back with the same
     /// key before the old connection timed out: the new one takes over with
     /// the same id, and the others never see it leave. Gone and back later,
@@ -2511,7 +2566,7 @@ mod tests {
         let id = wait_for(&a, |v| v.id.is_some()).id.unwrap();
         let b = join("Observer");
         wait_for(&a, |v| v.players.len() == 1);
-        let v = |tag| LookVariants { knocked_off: vec![], model: 0x2_0000_0042, pairs: vec![(27, tag)], preset: None };
+        let v = |tag| LookVariants { knocked_off: vec![], whole: false, model: 0x2_0000_0042, pairs: vec![(27, tag)], preset: None };
         a.look_with_variants(vec![27], Some(v(31)));
         assert_eq!(wait_for(&b, |x| x.look_variants.get(&id) == Some(&v(31))).look_variants[&id], v(31));
         a.look_with_variants(vec![27], Some(v(32)));
@@ -2520,25 +2575,56 @@ mod tests {
         let snapshot = wait_for(&later, |x| x.look_variants.contains_key(&id));
         assert_eq!(snapshot.look_variants[&id], v(32));
         assert_eq!(snapshot.looks[&id], vec![27]);
-        a.look_with_variants(vec![27], Some(LookVariants { knocked_off: vec![], model: v(32).model, pairs: vec![(29, 33)], preset: None }));
+        a.look_with_variants(vec![27], Some(LookVariants { knocked_off: vec![], whole: false, model: v(32).model, pairs: vec![(29, 33)], preset: None }));
         let fallback = wait_for(&later, |x| !x.look_variants.contains_key(&id));
         assert!(!fallback.look_variants.contains_key(&id));
         assert_eq!(fallback.looks[&id], vec![27]);
-        let only_preset = LookVariants { knocked_off: vec![], model: v(32).model, pairs: Vec::new(), preset: Some(0x71) };
+        let only_preset = LookVariants { knocked_off: vec![], whole: false, model: v(32).model, pairs: Vec::new(), preset: Some(0x71) };
         a.look_with_variants(Vec::new(), Some(only_preset.clone()));
         let read = wait_for(&later, |x| x.look_variants.get(&id) == Some(&only_preset));
         assert_eq!(read.look_variants[&id], only_preset);
         assert!(read.looks[&id].is_empty());
-        a.look_with_variants(Vec::new(), Some(LookVariants { knocked_off: vec![], model: v(32).model, pairs: Vec::new(), preset: Some(0) }));
+        a.look_with_variants(Vec::new(), Some(LookVariants { knocked_off: vec![], whole: false, model: v(32).model, pairs: Vec::new(), preset: Some(0) }));
         let read = wait_for(&later, |x| !x.look_variants.contains_key(&id));
         assert!(!read.look_variants.contains_key(&id));
+    }
+
+    #[test]
+    fn a_whole_look_survives_the_relay_and_an_older_peer_reads_it_as_not_whole() {
+        use crate::proto::LookVariants;
+        let model = 0x2_0000_0042;
+        let whole = LookVariants { model, pairs: vec![], preset: None, knocked_off: vec![], whole: true };
+        // Only the flag: still worth keeping, and kept.
+        assert_eq!(whole.clone().checked(&[1, 2]), Some(whole.clone()));
+        let not = LookVariants { whole: false, ..whole.clone() };
+        assert!(!serde_json::to_string(&not).unwrap().contains("whole"), "absent unless set");
+        // An older peer has no such field: it reads the look, drops the flag, and
+        // what it sends on reads as not whole.
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OldLook { model: u64, pairs: Vec<(u32, u32)>, preset: Option<u32> }
+        let old: OldLook = serde_json::from_str(&serde_json::to_string(&whole).unwrap()).unwrap();
+        let again: LookVariants = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(!again.whole);
+        // Through this server it arrives whole; a list cut to fit arrives not whole.
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let a = join("Sender");
+        let id = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        let b = join("Receiver");
+        wait_for(&a, |v| v.players.len() == 1);
+        a.look_with_variants(vec![1, 2], Some(whole.clone()));
+        assert!(wait_for(&b, |v| v.looks.get(&id) == Some(&vec![1, 2])).look_variants[&id].whole);
+        let many: Vec<u32> = (1..=70).collect();
+        a.look_with_variants(many, Some(whole.clone()));
+        let cut = wait_for(&b, |v| v.looks.get(&id).is_some_and(|l| l.len() == 64));
+        assert!(!cut.look_variants.contains_key(&id), "a cut look is not whole");
     }
 
     #[test]
     fn hat_snapshot_off_late_join_and_back_on() {
         use crate::proto::LookVariants;
         let cap = 0x79b7ed01;
-        let mut look = LookVariants { model: 0xa5624d7f943bf2d0, pairs: vec![], preset: None, knocked_off: vec![] };
+        let mut look = LookVariants { model: 0xa5624d7f943bf2d0, pairs: vec![], preset: None, knocked_off: vec![], whole: false };
         let old = serde_json::to_string(&look).unwrap();
         assert!(!old.contains("knocked_off"));
         assert_eq!(serde_json::from_str::<LookVariants>(&old).unwrap(), look);
@@ -2957,7 +3043,7 @@ mod tests {
         let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
         let addr = server.addr.to_string();
         // Legacy Build 193 client (no WANTED bit): SHARED_WANTED is stripped so police stay off.
-        let legacy_offer = world::offer_without(world::WANTED | world::KEYED_MODELS).unwrap();
+        let legacy_offer = world::offer_without(world::WANTED | world::KEYED_MODELS | world::LARGE_MODEL_PACKS).unwrap();
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
@@ -3105,6 +3191,71 @@ mod tests {
             ("music/intro.opus".to_owned(), sound.clone()),
         ]);
         drop((older, newer));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// M15b75: the PS5 bridge: the sounds come without a question, textures never, and it won't say yes to what it doesn't take.
+    #[test]
+    fn a_client_of_sounds_alone() {
+        let dir = std::env::temp_dir().join(format!("sixm-stream-sounds-{}", std::process::id()));
+        let res = dir.join("res");
+        std::fs::create_dir_all(res.join("stream")).unwrap();
+        let sound = streams::sound::tests::tone(1, 0.4);
+        std::fs::write(res.join("stream").join("blips.ztd"), little_ztd()).unwrap();
+        std::fs::write(res.join("stream").join("intro.opus"), &sound).unwrap();
+        let (_rt, server, addr) = serve();
+        let store = server.handle().streams();
+        let publish = |required: bool| store.publish(store.preflight("shop", store.scan("shop", &res, true, required).unwrap()).unwrap()).unwrap();
+        let join = |most: u64| Client::connect_sounds(&addr, "ps5", Identity::generate().unwrap(), None, None, dir.join("cache"), most).unwrap();
+        publish(false);
+        for _ in 0..2 { // the second from the cache
+            let c = join(1 << 20);
+            assert!(wait_for(&c, |v| v.id.is_some()).id.is_some());
+            let d = c.downloads.clone().unwrap();
+            until(|| d.status(false).is_some_and(|s| s.contains("verified")));
+            let got = d.take_staged();
+            assert_eq!((got.len(), got[0].path.as_str()), (1, "intro.opus"));
+            assert_eq!(std::fs::read(&got[0].file).unwrap(), sound);
+        }
+        let small = join(10);
+        assert!(wait_for(&small, |v| v.id.is_some()).id.is_some());
+        assert!(small.downloads.clone().unwrap().take_staged().is_empty());
+        publish(true);
+        let c = join(1 << 20);
+        let mut why = String::new();
+        until(|| { for e in c.events() { why += &e.to_string(); } why.contains(streams::NOT_OURS) });
+        assert!(c.view().id.is_none());
+        std::fs::remove_file(res.join("stream").join("blips.ztd")).unwrap();
+        publish(true);
+        let c = join(1 << 20);
+        assert!(wait_for(&c, |v| v.id.is_some()).id.is_some());
+        assert_eq!(c.downloads.clone().unwrap().take_staged().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// PR 793 review: optional sounds over the budget don't cost the join when the required ones fit;
+    /// the required sound comes, the optional one doesn't.
+    #[test]
+    fn a_client_of_sounds_alone_joins_when_only_its_required_sounds_fit() {
+        let dir = std::env::temp_dir().join(format!("sixm-stream-sounds-mixed-{}", std::process::id()));
+        let (need, extra) = (dir.join("need"), dir.join("extra"));
+        for d in [&need, &extra] { std::fs::create_dir_all(d.join("stream")).unwrap(); }
+        let small = streams::sound::tests::tone(1, 0.2);
+        let big = streams::sound::tests::tone(2, 2.0);
+        std::fs::write(need.join("stream").join("door.opus"), &small).unwrap();
+        std::fs::write(extra.join("stream").join("music.opus"), &big).unwrap();
+        let (_rt, server, addr) = serve();
+        let store = server.handle().streams();
+        let publish = |name: &str, res: &std::path::Path, required: bool| store.publish(store.preflight(name, store.scan(name, res, true, required).unwrap()).unwrap()).unwrap();
+        publish("need", &need, true);
+        publish("extra", &extra, false);
+        let most = small.len() as u64 + big.len() as u64 / 2;
+        let c = Client::connect_sounds(&addr, "ps5", Identity::generate().unwrap(), None, None, dir.join("cache"), most).unwrap();
+        assert!(wait_for(&c, |v| v.id.is_some()).id.is_some(), "joined");
+        let d = c.downloads.clone().unwrap();
+        until(|| d.status(false).is_some_and(|s| s.contains("optional sounds are too big")));
+        let got = d.take_staged();
+        assert_eq!(got.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["door.opus"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

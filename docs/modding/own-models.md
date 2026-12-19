@@ -95,7 +95,7 @@ A model file is the list entry from step 2 plus your shape, as JSON:
   Counter-clockwise faces disappear when viewed from outside, so the model looks inside out.
   The server warns once per closed part with the wrong winding, but never changes or refuses
   it for winding alone. Open surfaces such as a wall are not checked.
-- Limits: up to 16 files and 16 MiB per resource (games from before this get the resource without its models when they are over 8 files or 2 MiB; its scripts and pages still run, and so do its maps unless they place models by name, which would show the donors), and 64 parts per file. A part can have more
+- Limits: up to 4096 model files, 4096 emitted parts and 20 MiB of model JSON per resource (clients without the larger-pack feature refuse a resource above 16 model files, 64 emitted parts or 16 MiB and get a notice to update), and 64 parts per file. A part can have more
   corners and triangles than the stock part when it goes in grown (see above).
 - The server checks every file before the resource starts, and every player's game checks it
   again.

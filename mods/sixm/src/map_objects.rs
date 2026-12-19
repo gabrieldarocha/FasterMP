@@ -12,8 +12,14 @@
 //! leaves the server.
 //!
 //! The game makes an object a few frames after it is asked to and says nothing
-//! about which one it made: the one found at that place, with that model, that
-//! belongs to us and is no other entry's, is the one.
+//! about which one it made: the one found in its column (the game may lift a new
+//! object by part of its own height), with that model, that belongs to us and is
+//! no other entry's, is the one. Creation is asynchronous and the returned box is
+//! not a handle we can keep: a site whose create is unresolved is never asked for
+//! a second time, and a create still unmatched after [`LOST_AFTER`] is lost.
+//!
+//! Objects are only made while the title's script-entity table (one for every
+//! object scripts make) keeps a reserve, nearest first; the rest wait.
 //!
 //! A hide entry takes the game's own parts of that model out of a sphere. The
 //! game's hide acts only on the parts loaded when it is made (one made far away,
@@ -81,14 +87,26 @@ const ASK_A_LOOK: usize = 4;
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 /// An object goes this much beyond its distance (m).
 const KEEP_BEYOND: f32 = 25.0;
-/// How long the game may take to load a model, or to make an object, before
-/// it is asked again (after [`RETRY_AFTER`]).
+/// How long the game may take to load a model before it is asked again (after
+/// [`RETRY_AFTER`]). A dispatched create is never asked again: see [`LOST_AFTER`].
 const LOAD_FOR: Duration = Duration::from_secs(10);
-const MAKE_FOR: Duration = Duration::from_secs(6);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How far from its place a new object is looked for (m): the game may put
 /// a tall model's origin off the place it was asked for.
 const FIND_WITHIN: f32 = 2.0;
+/// When the shared script-entity tracker can't be read, our own outstanding and live
+/// objects are bounded by this instead.
+const FALLBACK_MAX: usize = 128;
+/// Verified model bounds must be finite and their height sane.
+const MAX_MATCH_HEIGHT: f32 = 512.0;
+/// A create this recent is looked for between looks too ([`catch_early`]).
+const EARLY_FOR: Duration = Duration::from_millis(800);
+const EARLY_EVERY: Duration = Duration::from_millis(35);
+const EARLY_A_FRAME: usize = 8;
+/// A create unmatched this long is lost: its admission goes back and it is never asked again.
+const LOST_AFTER: Duration = Duration::from_secs(30);
+/// Only after a closest hit was rejected; rotate through two offsets per probe.
+const OFFSET_PROBES: u8 = 2;
 /// How long an object that turns up for a request given up on is still looked for, to be deleted.
 const LATE_FOR: Duration = Duration::from_secs(30);
 /// How many shown objects are checked for still being there in one look.
@@ -228,7 +246,9 @@ enum State {
     /// Not in this game; not asked for again before then.
     Wait(Instant),
     Loading(Instant),
-    Asked(Instant),
+    /// `CREATE_OBJECT` ran: its object is looked for in the model's column until found or
+    /// [`LOST_AFTER`]. Never asked for a second time meanwhile.
+    Asked(Pending),
     /// In the game, together with the last confirmed `frozen`/`solid` flags written to it
     /// (`None` until the corresponding native call succeeds).
     Shown {
@@ -236,8 +256,41 @@ enum State {
         frozen: Option<bool>,
         solid: Option<bool>,
     },
+    /// No match after [`LOST_AFTER`]. Do not dispatch a duplicate for this entry.
+    Lost,
     /// The game has no such model: never asked for.
     Refused,
+}
+
+/// A dispatched create: when, the model's height (the column it is matched in), and where
+/// the bounded column probe goes on from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pending {
+    since: Instant,
+    height: f32,
+    offset: u8,
+}
+
+impl Pending {
+    fn new(since: Instant, height: f32) -> Self {
+        Self { since, height, offset: 0 }
+    }
+
+    fn expired(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= LOST_AFTER
+    }
+}
+
+/// What `models status` counts of the placer's creates (since the last disconnect).
+#[derive(Default)]
+struct Lifecycle {
+    sent: u64,
+    found: u64,
+    height_found: u64,
+    late_found: u64,
+    disappeared: u64,
+    lost: u64,
+    late_expired: u64,
 }
 
 impl State {
@@ -430,6 +483,13 @@ struct Placer {
     known_absent_path: Option<std::path::PathBuf>,
     /// Superseded background ledger jobs kept until finished & joined (never detached).
     retired_ledger_jobs: Vec<LedgerJob>,
+    /// Where [`catch_early`] goes on from, and when it last ran.
+    early_from: usize,
+    early_at: Option<Instant>,
+    lifecycle: Lifecycle,
+    /// Shown at the last look, and wanted but held back for the table's reserve.
+    shown: usize,
+    waiting_rows: usize,
 }
 
 fn cell_of(pos: [f32; 3]) -> (i32, i32) {
@@ -468,7 +528,7 @@ fn index(p: &mut Placer) {
 }
 
 fn in_play(s: State) -> bool {
-    !matches!(s, State::Away | State::Refused)
+    !matches!(s, State::Away | State::Lost | State::Refused)
 }
 
 /// The entries a look goes through: those in play and those in the cells within reach of `me`,
@@ -690,8 +750,52 @@ fn unhide(m: &Mod, h: &HideSpec) -> bool {
 /// Which entries to ask for now: the nearest of those wanted, as many as
 /// there is room for and at most `budget`. `wanted` is (index, distance).
 pub(crate) fn pick(mut wanted: Vec<(usize, f32)>, room: usize, budget: usize) -> Vec<usize> {
-    wanted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    wanted.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     wanted.into_iter().take(room.min(budget)).map(|(i, _)| i).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackerCount {
+    pub(crate) used: usize,
+    pub(crate) size: usize,
+    pub(crate) free_empty: bool,
+}
+
+fn tracker_count() -> Option<TrackerCount> {
+    #[cfg(windows)]
+    { crate::own_models::script_tracker::count() }
+    #[cfg(not(windows))]
+    { None }
+}
+
+/// Pending asks might not be present in the shared count yet. Double-counting
+/// one that already appeared is conservative. We never credit a requested delete.
+fn row_room(sample: Option<TrackerCount>, shown_or_leaving: usize, pending: usize) -> usize {
+    let local = shown_or_leaving.saturating_add(pending);
+    let headroom = match sample {
+        Some(t) if t.free_empty => 0,
+        Some(t) => t.size.saturating_sub(t.size.div_ceil(4).max(64))
+            .saturating_sub(t.used).saturating_sub(pending),
+        None => FALLBACK_MAX.saturating_sub(local),
+    };
+    headroom.min(SHOWN_MAX.saturating_sub(local))
+}
+
+/// The table's use and the placer's counts, for `models status`.
+#[cfg(windows)]
+pub(crate) fn headroom_status() -> String {
+    let tracker = tracker_count().map_or_else(
+        || format!("unavailable (fallback {FALLBACK_MAX})"),
+        |t| format!("{}/{} (reserve {})", t.used, t.size, t.size.div_ceil(4).max(64)),
+    );
+    let census = crate::own_models::script_tracker::census_status();
+    with(|p| {
+        let l = &p.lifecycle;
+        let asked = p.entries.iter().filter(|e| matches!(e.state, State::Asked(_))).count();
+        format!("; script-entity tracker {tracker}; map objects shown={} waiting for rows={} leaving={} asked={asked} late={}{census}; map lifecycle sent={} found={} height_found={} late_found={} late_expired={} disappeared={} lost={}",
+            p.shown, p.waiting_rows, p.pending_deletes.len(), p.late.len(), l.sent,
+            l.found, l.height_found, l.late_found, l.late_expired, l.disappeared, l.lost)
+    })
 }
 
 /// Whether an object at `d` metres with this `distance` is wanted (`shown`:
@@ -751,6 +855,7 @@ fn try_ask_entry(
     entry: &mut Entry,
     now: Instant,
     load_since: Instant,
+    height: f32,
     prepare_solid: &mut impl FnMut(&Mod, &Spec) -> crate::own_models::SolidStatus,
 ) -> AskOutcome {
     let spec = entry.spec;
@@ -793,12 +898,12 @@ fn try_ask_entry(
         return AskOutcome::Pending;
     }
     entry.solid_state = solid_state;
-    entry.state = State::Asked(now);
+    entry.state = State::Asked(Pending::new(now, height));
     AskOutcome::Asked
 }
 
-fn closest(m: &Mod, s: &Spec) -> Option<Guid> {
-    let args = Args::new().vector(v3(s.pos)).float(FIND_WITHIN).u64(s.model).bool(false).bool(false).bool(false);
+fn closest(m: &Mod, model: u64, pos: Vector3, radius: f32) -> Option<Guid> {
+    let args = Args::new().vector(pos).float(radius).u64(model).bool(false).bool(false).bool(false);
     Some(m.call(n::GET_CLOSEST_OBJECT_OF_TYPE, &args)?.guid())
 }
 
@@ -807,32 +912,62 @@ fn at(m: &Mod, g: Guid) -> Option<Vector3> {
     game::coords(m, g)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+fn height_from_bounds(min_z: f32, max_z: f32) -> Option<f32> {
+    let height = max_z - min_z;
+    (height.is_finite() && height >= 0.0 && height <= MAX_MATCH_HEIGHT)
+        .then_some(height.max(FIND_WITHIN))
+}
+
+/// The model's height from `GET_MODEL_DIMENSIONS`: the column its new object is matched in.
+fn model_height(m: &Mod, model: u64) -> Option<f32> {
+    // Same out-array layout as the existing held-prop dimension probe.
+    let mut min = [f32::NAN; 8];
+    let mut max = [f32::NAN; 8];
+    let args = Args::new().u64(model).ptr(min.as_mut_ptr()).ptr(max.as_mut_ptr());
+    m.call(n::GET_MODEL_DIMENSIONS, &args)?;
+    height_from_bounds(min[2], max[2])
+}
+
+/// The engine may lift the starting origin by part of the model's height.
+fn in_column(s: &Spec, at: Vector3, height: f32) -> bool {
+    let dz = at.z - s.pos[2];
+    (at.x - s.pos[0]).hypot(at.y - s.pos[1]) <= FIND_WITHIN
+        && (-FIND_WITHIN..=height).contains(&dz)
+}
+
+fn column_query(s: &Spec, height: f32) -> (Vector3, f32) {
+    let half = (height + FIND_WITHIN) * 0.5;
+    (Vector3::new(s.pos[0], s.pos[1], s.pos[2] + half - FIND_WITHIN), half.hypot(FIND_WITHIN))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Site {
     Empty,
-    /// Only a recently deleted object of ours stands within [`FIND_WITHIN`]: retry next look.
+    /// Only a recently deleted object of ours stands in the column: retry next look.
     Deleting,
     Occupied,
 }
 
-fn classify_site(
+/// One search's answer: a shown neighbour of ours doesn't block a new object, one being
+/// deleted does for now, anything else in the column (`inside`) does.
+fn classify_site_in(
     closest_guid: Option<Guid>,
     closest_pos: impl FnOnce(Guid) -> Option<Vector3>,
-    target_pos: [f32; 3],
+    inside: impl FnOnce(Vector3) -> bool,
     shown: &[Guid],
     doomed: &[Guid],
 ) -> Site {
     match closest_guid {
         Some(g) if g == Guid::NONE || shown.contains(&g) => Site::Empty,
         Some(g) if doomed.contains(&g) => {
-            if closest_pos(g).is_some_and(|v| dist(target_pos, v) > FIND_WITHIN) {
+            if closest_pos(g).is_some_and(|v| !inside(v)) {
                 Site::Empty
             } else {
                 Site::Deleting
             }
         }
         Some(g) => {
-            if closest_pos(g).is_some_and(|v| dist(target_pos, v) > FIND_WITHIN) {
+            if closest_pos(g).is_some_and(|v| !inside(v)) {
                 Site::Empty
             } else {
                 Site::Occupied
@@ -842,28 +977,94 @@ fn classify_site(
     }
 }
 
-/// Nothing of `s`'s model within [`FIND_WITHIN`] of its place, other than the map's own objects
-/// (`shown`) of other entries: only then is an object asked for there, so what turns up
-/// afterwards is the one asked for and never another feature's prop. If the closest object is one
-/// of ours currently being deleted (`doomed`), wait one look rather than taking a 5 s backoff.
-fn site_status(m: &Mod, s: &Spec, shown: &[Guid], doomed: &[Guid]) -> Site {
-    classify_site(closest(m, s), |g| at(m, g), s.pos, shown, doomed)
+#[cfg(test)]
+fn classify_site(
+    closest_guid: Option<Guid>,
+    closest_pos: impl FnOnce(Guid) -> Option<Vector3>,
+    target_pos: [f32; 3],
+    shown: &[Guid],
+    doomed: &[Guid],
+) -> Site {
+    classify_site_in(closest_guid, closest_pos, |v| dist(target_pos, v) <= FIND_WITHIN, shown, doomed)
 }
 
-/// The object made for `s`, once the game has it: ours, an object of its model, loose, near its
-/// place, and none of `taken` (which includes both `Shown` and doomed/deleting guids).
-fn made(m: &Mod, s: &Spec, taken: &[Guid]) -> Option<Guid> {
-    let g = closest(m, s)?;
-    if g == Guid::NONE || taken.contains(&g) {
+/// Nothing of `s`'s model in its column (around its place and up to `height` above), other
+/// than the map's own objects (`shown`) of other entries: only then is an object asked for
+/// there, so what turns up afterwards is the one asked for and never another feature's prop.
+/// If the closest object is one of ours currently being deleted (`doomed`), wait one look
+/// rather than taking a 5 s backoff.
+fn site_status(m: &Mod, s: &Spec, shown: &[Guid], doomed: &[Guid], height: f32) -> Site {
+    let (center, radius) = column_query(s, height);
+    [(v3(s.pos), FIND_WITHIN), (center, radius)]
+        .into_iter()
+        .map(|(c, r)| classify_site_in(closest(m, s.model, c, r), |g| at(m, g), |v| in_column(s, v, height), shown, doomed))
+        .max()
+        .unwrap_or(Site::Empty)
+}
+
+/// The object made for `s`, once the game has it: ours, an object of its model, loose, in its
+/// column, and none of `taken` (which includes both `Shown` and doomed/deleting guids). With
+/// whether it was found above the old sphere (by its height).
+fn made(m: &Mod, s: &Spec, taken: &[Guid], pending: &mut Pending) -> Option<(Guid, bool)> {
+    let height = pending.height;
+    let accepts = |g| {
+        if g == Guid::NONE || taken.contains(&g) { return None; }
+        let pos = at(m, g)?;
+        if !in_column(s, pos, height) { return None; }
+        let a = Args::new().guid(g);
+        (world::model_of(m, g)? == s.model
+            && m.call(n::GET_ENTITY_TYPE, &a)?.int() == 3
+            && m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false))?.bool()
+            && m.call(n::GET_ENTITY_ATTACHED_TO, &a)?.guid() == Guid::NONE)
+            .then_some((g, dist(s.pos, pos) > FIND_WITHIN))
+    };
+    probe_column(s, pending, |at, radius| closest(m, s.model, at, radius), accepts)
+}
+
+/// A request given up on (`since`): looked for with its model's height when the game says it.
+fn made_late(m: &Mod, s: &Spec, taken: &[Guid], since: Instant) -> Option<(Guid, bool)> {
+    let mut pending = Pending::new(since, model_height(m, s.model).unwrap_or(FIND_WITHIN));
+    made(m, s, taken, &mut pending)
+}
+
+/// Do not keep asking the same two centres after the nearest object was
+/// rejected. Sample above/below the blocker and across the column on later
+/// looks. The original model, ownership and cylinder checks still decide.
+fn probe_column(
+    s: &Spec, pending: &mut Pending,
+    mut query: impl FnMut(Vector3, f32) -> Option<Guid>,
+    mut accept: impl FnMut(Guid) -> Option<(Guid, bool)>,
+) -> Option<(Guid, bool)> {
+    let origin = v3(s.pos);
+    if let Some(hit) = query(origin, FIND_WITHIN).and_then(&mut accept) {
+        return Some(hit);
+    }
+    let (center, radius) = column_query(s, pending.height);
+    let hit = query(center, radius)?;
+    if hit == Guid::NONE {
+        // This sphere encloses the whole accepted column.
         return None;
     }
-    let a = Args::new().guid(g);
-    (dist(s.pos, at(m, g)?) <= FIND_WITHIN
-        && world::model_of(m, g)? == s.model
-        && m.call(n::GET_ENTITY_TYPE, &a)?.int() == 3
-        && m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false))?.bool()
-        && m.call(n::GET_ENTITY_ATTACHED_TO, &a)?.guid() == Guid::NONE)
-        .then_some(g)
+    if let Some(found) = accept(hit) { return Some(found); }
+
+    // Alternate low/high anchors and cardinal XY offsets. The probe radius
+    // is unchanged; the shifted centre changes which candidate ranks first.
+    // This is a bounded best effort, not a pool scan or proof of absence.
+    const LEVELS: [f32; 5] = [1.0, 0.5, 0.75, 0.25, 0.0];
+    const OFFSETS: [(f32, f32); 5] = [(0.0, 0.0), (1.5, 0.0), (0.0, 1.5), (-1.5, 0.0), (0.0, -1.5)];
+    for _ in 0..OFFSET_PROBES {
+        let i = usize::from(pending.offset);
+        pending.offset = (pending.offset + 1) % ((LEVELS.len() * OFFSETS.len()) as u8);
+        let fraction = LEVELS[i % LEVELS.len()];
+        let (dx, dy) = OFFSETS[i / LEVELS.len()];
+        let z = origin.z - FIND_WITHIN + (pending.height + FIND_WITHIN) * fraction;
+        if let Some(found) = query(Vector3::new(origin.x + dx, origin.y + dy, z), radius)
+            .filter(|&g| g != hit).and_then(&mut accept)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// An object model, not a person's or a car's. `None`: the game didn't say.
@@ -872,26 +1073,25 @@ fn object_model(m: &Mod, model: u64) -> Option<bool> {
     Some(!m.call(n::IS_MODEL_A_PED, &one)?.bool() && !m.call(n::IS_MODEL_A_VEHICLE, &one)?.bool())
 }
 
-/// Another request of the same model near entry `me` still open (asked, an earlier entry
-/// loading, or given up on but maybe still coming): the two could find each other's object.
-/// Loading entries only hold back later ones, so neighbours that load together go in turn.
-fn crowded(p: &Placer, look: &[usize], me: usize) -> bool {
-    crowded_in(&p.entries, look, &p.late, me)
+/// An already dispatched request nearby (asked, or given up on but maybe still coming) can
+/// find the same entity: two unidentified creates whose same-model columns overlap never run
+/// together. Loading alone does not block: nearest-first dispatch makes the first ask win.
+fn crowded(p: &Placer, look: &[usize], me: usize, height: f32) -> bool {
+    crowded_in(&p.entries, look, &p.late, me, height)
 }
 
-/// `look`: the entries to compare with; every open request is among them.
-fn crowded_in(entries: &[Entry], look: &[usize], late: &[(Spec, Instant)], me: usize) -> bool {
+/// `look`: the entries to compare with; every open request is among them. A request given up
+/// on is taken at the old sphere's height ([`FIND_WITHIN`]).
+fn crowded_in(entries: &[Entry], look: &[usize], late: &[(Spec, Instant)], me: usize, height: f32) -> bool {
     let s = &entries[me].spec;
-    let near = |model: u64, pos: [f32; 3]| model == s.model && dist(pos, v3(s.pos)) <= 2.0 * FIND_WITHIN;
+    let overlaps = |o: &Spec, other: f32| o.model == s.model
+        && (o.pos[0] - s.pos[0]).hypot(o.pos[1] - s.pos[1]) <= 2.0 * FIND_WITHIN
+        && o.pos[2] - FIND_WITHIN <= s.pos[2] + height
+        && s.pos[2] - FIND_WITHIN <= o.pos[2] + other;
     look.iter().any(|&i| {
         let e = &entries[i];
-        i != me
-            && match e.state {
-                State::Asked(_) => near(e.spec.model, e.spec.pos),
-                State::Loading(_) if i < me => near(e.spec.model, e.spec.pos),
-                _ => false,
-            }
-    }) || late.iter().any(|(o, _)| near(o.model, o.pos))
+        i != me && matches!(e.state, State::Asked(r) if overlaps(&e.spec, r.height))
+    }) || late.iter().any(|(o, _)| overlaps(o, FIND_WITHIN))
 }
 
 fn unload_model(m: &Mod, model: u64) -> bool {
@@ -976,14 +1176,17 @@ pub(crate) fn models() -> Vec<u64> {
 pub fn tick(m: &Mod, now: Instant, defer_server_owners: &[String]) {
     with(|p| {
         flush_pending(m, p, now);
-        if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY)
-            || (p.entries.is_empty()
-                && p.hides.is_empty()
-                && p.leaving.is_empty()
-                && p.late.is_empty()
-                && p.pending_deletes.is_empty()
-                && p.pending_unhides.is_empty()
-                && p.pending_unloads.is_empty())
+        if p.looked.is_some_and(|at| now.saturating_duration_since(at) < LOOK_EVERY) {
+            catch_early(m, p, now);
+            return;
+        }
+        if p.entries.is_empty()
+            && p.hides.is_empty()
+            && p.leaving.is_empty()
+            && p.late.is_empty()
+            && p.pending_deletes.is_empty()
+            && p.pending_unhides.is_empty()
+            && p.pending_unloads.is_empty()
         {
             return;
         }
@@ -994,6 +1197,123 @@ pub fn tick(m: &Mod, now: Instant, defer_server_owners: &[String]) {
 
 fn look(m: &Mod, p: &mut Placer, now: Instant, defer_server_owners: &[String]) {
     look_with(m, p, now, defer_server_owners, prepare_solid_default);
+}
+
+/// What blocks a new object's site: shown objects of other entries (never theirs to find)
+/// and our objects being deleted.
+fn taken(p: &Placer, look: &[usize]) -> Vec<Guid> {
+    look.iter()
+        .filter_map(|&j| p.entries[j].state.guid())
+        .chain(p.pending_deletes.iter().map(|d| d.guid))
+        .collect()
+}
+
+/// The object found for entry `i` (asked for with `r`): put in place and shown.
+fn take_found(m: &Mod, p: &mut Placer, look: &[usize], i: usize, g: Guid, used_height: bool, now: Instant) {
+    let spec = p.entries[i].spec;
+    let (frozen, solid, dirty) = settle(m, g, &spec);
+    let e = &mut p.entries[i];
+    e.state = State::Shown { guid: g, frozen, solid };
+    e.dirty = dirty;
+    if dirty.any() {
+        e.dirty_failures = 1;
+        e.dirty_retry_at = Some(now + move_retry_delay(1));
+        p.pending_moves = true;
+    } else {
+        e.dirty_retry_at = None;
+        e.dirty_failures = 0;
+    }
+    p.lifecycle.found = p.lifecycle.found.saturating_add(1);
+    if used_height { p.lifecycle.height_found = p.lifecycle.height_found.saturating_add(1); }
+    maybe_unload_model(m, p, look, spec.model, i, now);
+}
+
+/// Recent requests only: settle before the next 200 ms placement pass. The
+/// normal look owns all new requests, retirements and grid rebuilds.
+fn catch_early(m: &Mod, p: &mut Placer, now: Instant) {
+    if p.grid_dirty || p.live_dirty || p.live.is_empty()
+        || p.early_at.is_some_and(|at| now.saturating_duration_since(at) < EARLY_EVERY) { return; }
+    let is_recent = |r: Pending| now.saturating_duration_since(r.since) < EARLY_FOR;
+    if !p.live.iter().any(|&i| matches!(p.entries[i].state, State::Asked(r) if is_recent(r))) { return; }
+    p.early_at = Some(now);
+    let live = p.live.clone();
+    let len = live.len();
+    let mut occupied = taken(p, &live);
+    let mut checked = 0;
+    for k in 0..len {
+        let at = (p.early_from + k) % len;
+        let i = live[at];
+        let e = &p.entries[i];
+        let State::Asked(mut r) = e.state else { continue };
+        if !is_recent(r) || e.map_leaving(&p.leaving) { continue; }
+        checked += 1;
+        let spec = e.spec;
+        if let Some((g, used_height)) = made(m, &spec, &occupied, &mut r) {
+            take_found(m, p, &live, i, g, used_height, now);
+            occupied.push(g);
+        } else {
+            p.entries[i].state = State::Asked(r);
+        }
+        if checked == EARLY_A_FRAME {
+            p.early_from = (at + 1) % len;
+            break;
+        }
+    }
+}
+
+/// What became of a loaded entry's turn to be asked for.
+enum LoadedStep {
+    /// `CREATE_OBJECT` ran.
+    Asked,
+    /// Not yet (collision, site, a neighbour's create, the native): stays loading.
+    Busy,
+    /// Given up for a while: waits [`RETRY_AFTER`].
+    Wait,
+}
+
+/// A loading entry whose model is in: its column's height, then its neighbours and its site,
+/// then the ask.
+fn ask_loaded(
+    m: &Mod,
+    p: &mut Placer,
+    look: &[usize],
+    i: usize,
+    now: Instant,
+    since: Instant,
+    prepare_solid: &mut impl FnMut(&Mod, &Spec) -> crate::own_models::SolidStatus,
+) -> LoadedStep {
+    let spec = p.entries[i].spec;
+    let late = now.saturating_duration_since(since) > LOAD_FOR;
+    let Some(height) = model_height(m, spec.model) else {
+        // Do not publish an object without a meaningful match envelope.
+        if late {
+            m.log(&format!("map objects: [{}] {:016x} has no dimensions in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
+            p.entries[i].state = State::Wait(now + RETRY_AFTER);
+            return LoadedStep::Wait;
+        }
+        return LoadedStep::Busy;
+    };
+    if crowded(p, look, i, height) {
+        // Its turn comes at a later look.
+        return LoadedStep::Busy;
+    }
+    let shown: Vec<Guid> = look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
+    let doomed: Vec<Guid> = p.pending_deletes.iter().map(|d| d.guid).collect();
+    match site_status(m, &spec, &shown, &doomed, height) {
+        Site::Empty => match try_ask_entry(m, &mut p.entries[i], now, since, height, prepare_solid) {
+            AskOutcome::Asked => {
+                p.lifecycle.sent = p.lifecycle.sent.saturating_add(1);
+                LoadedStep::Asked
+            }
+            AskOutcome::Pending => LoadedStep::Busy,
+            AskOutcome::TimedOut => LoadedStep::Wait,
+        },
+        Site::Deleting if !late => LoadedStep::Busy,
+        Site::Deleting | Site::Occupied => {
+            p.entries[i].state = State::Wait(now + RETRY_AFTER);
+            LoadedStep::Wait
+        }
+    }
 }
 
 fn look_with(
@@ -1167,7 +1487,11 @@ fn look_with(
     }
     // Objects that turned up for requests given up on: bounded probe sweep per look.
     if !p.late.is_empty() {
-        p.late.retain(|(_, since)| now.duration_since(*since) < LATE_FOR);
+        let before = p.late.len();
+        p.late.retain(|(_, since)| now.saturating_duration_since(*since) < LATE_FOR);
+        let expired = (before - p.late.len()) as u64;
+        p.lifecycle.lost = p.lifecycle.lost.saturating_add(expired);
+        p.lifecycle.late_expired = p.lifecycle.late_expired.saturating_add(expired);
         let len = p.late.len();
         if len > 0 {
             if p.live_dirty {
@@ -1184,11 +1508,13 @@ fn look_with(
             let mut remove = Vec::new();
             for k in 0..probes {
                 let idx = (start + k) % len;
-                let (spec, _) = p.late[idx];
-                if let Some(g) = made(m, &spec, &taken) {
+                let (spec, since) = p.late[idx];
+                if let Some((g, used_height)) = made_late(m, &spec, &taken, since) {
                     start_delete(m, &mut p.pending_deletes, g, spec.model, now);
                     taken.push(g);
                     remove.push(idx);
+                    p.lifecycle.late_found = p.lifecycle.late_found.saturating_add(1);
+                    if used_height { p.lifecycle.height_found = p.lifecycle.height_found.saturating_add(1); }
                 }
             }
             if !remove.is_empty() {
@@ -1204,7 +1530,14 @@ fn look_with(
             };
         }
     }
-    let Some(me) = me else { return };
+    let Some(me) = me else {
+        if p.live_dirty {
+            rebuild_live(p);
+        }
+        p.shown = p.live.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown { .. })).count();
+        p.waiting_rows = 0;
+        return;
+    };
     if p.grid_dirty || p.live_dirty {
         index(p);
     }
@@ -1223,6 +1556,7 @@ fn look_with(
             checked += 1;
             if world::existence(m, guid) == Some(false) {
                 e.reset_away();
+                p.lifecycle.disappeared = p.lifecycle.disappeared.saturating_add(1);
             }
         }
     }
@@ -1239,40 +1573,28 @@ fn look_with(
         let i = look[pos];
         let spec = p.entries[i].spec;
         match p.entries[i].state {
-            State::Asked(at) => {
-                let taken: Vec<Guid> = look
-                    .iter()
-                    .filter_map(|&j| p.entries[j].state.guid())
-                    .chain(p.pending_deletes.iter().map(|d| d.guid))
-                    .collect();
-                if let Some(g) = made(m, &spec, &taken) {
+            State::Asked(mut r) => {
+                let taken = taken(p, &look);
+                if let Some((g, used_height)) = made(m, &spec, &taken, &mut r) {
                     if !in_reach(dist(spec.pos, me), spec.distance, true) {
+                        // Out of reach before it was found: still the original object, deleted.
                         start_delete(m, &mut p.pending_deletes, g, spec.model, now);
                         p.entries[i].reset_away();
+                        p.lifecycle.late_found = p.lifecycle.late_found.saturating_add(1);
+                        if used_height { p.lifecycle.height_found = p.lifecycle.height_found.saturating_add(1); }
+                        maybe_unload_model(m, p, &look, spec.model, i, now);
                     } else {
-                        let (frozen, solid, dirty) = settle(m, g, &spec);
-                        p.entries[i].state = State::Shown {
-                            guid: g,
-                            frozen,
-                            solid,
-                        };
-                        p.entries[i].dirty = dirty;
-                        if dirty.any() {
-                            p.entries[i].dirty_failures = 1;
-                            p.entries[i].dirty_retry_at = Some(now + move_retry_delay(1));
-                            p.pending_moves = true;
-                        } else {
-                            p.entries[i].dirty_retry_at = None;
-                            p.entries[i].dirty_failures = 0;
-                        }
+                        take_found(m, p, &look, i, g, used_height, now);
                     }
-                    maybe_unload_model(m, p, &look, spec.model, i, now);
-                } else if now.duration_since(at) > MAKE_FOR {
-                    m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking", p.entries[i].owner, spec.model, spec.pos, MAKE_FOR.as_secs()));
-                    push_late(&mut p.late, spec, now);
-                    p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                } else if r.expired(now) {
+                    // Never asked for a second time: a second create would leave the first
+                    // holding a script-entity row for good if it turns up.
+                    m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking; lost", p.entries[i].owner, spec.model, spec.pos, LOST_AFTER.as_secs()));
+                    p.entries[i].state = State::Lost;
+                    p.lifecycle.lost = p.lifecycle.lost.saturating_add(1);
                     maybe_unload_model(m, p, &look, spec.model, i, now);
                 } else {
+                    p.entries[i].state = State::Asked(r);
                     busy += 1;
                 }
             }
@@ -1282,32 +1604,15 @@ fn look_with(
                     p.entries[i].state = State::Away;
                     p.entries[i].solid_state = SolidState::NotRequested;
                     maybe_unload_model(m, p, &look, spec.model, i, now);
-                } else if !faded_in || asks >= ASK_A_LOOK || crowded(p, &look, i) {
+                } else if !faded_in || asks >= ASK_A_LOOK || crowded(p, &look, i, FIND_WITHIN) {
                     // Its turn comes at a later look.
                     busy += 1;
                 } else if world::load_model(m, spec.model) {
                     last_load_pos = Some(pos);
-                    let shown: Vec<Guid> = look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
-                    let doomed: Vec<Guid> = p.pending_deletes.iter().map(|d| d.guid).collect();
-                    match site_status(m, &spec, &shown, &doomed) {
-                        Site::Empty => match try_ask_entry(m, &mut p.entries[i], now, since, &mut prepare_solid) {
-                            AskOutcome::Asked | AskOutcome::Pending => {
-                                asks += 1;
-                                busy += 1;
-                            }
-                            AskOutcome::TimedOut => {
-                                asks += 1;
-                                maybe_unload_model(m, p, &look, spec.model, i, now);
-                            }
-                        },
-                        Site::Deleting if now.duration_since(since) <= LOAD_FOR => {
-                            asks += 1;
-                            busy += 1;
-                        }
-                        Site::Deleting | Site::Occupied => {
-                            p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                            maybe_unload_model(m, p, &look, spec.model, i, now);
-                        }
+                    asks += 1;
+                    match ask_loaded(m, p, &look, i, now, since, &mut prepare_solid) {
+                        LoadedStep::Asked | LoadedStep::Busy => busy += 1,
+                        LoadedStep::Wait => maybe_unload_model(m, p, &look, spec.model, i, now),
                     }
                 } else if now.duration_since(since) > LOAD_FOR {
                     m.log(&format!("map objects: [{}] {:016x} not loaded in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
@@ -1342,9 +1647,25 @@ fn look_with(
             })
             .map(|(i, e)| (i, dist(e.spec.pos, me)))
             .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
+            // A model key still being made: placed once it is, not refused.
+            .filter(|&(i, _)| {
+                #[cfg(windows)]
+                {
+                    let e = &p.entries[i];
+                    !crate::own_models::placement_key_pending(&e.owner, e.spec.model)
+                }
+                #[cfg(not(windows))]
+                { let _ = i; true }
+            })
             .collect();
-        let room = SHOWN_MAX.saturating_sub(shown_now + busy + p.pending_deletes.len() + p.late.len());
-        let doomed: Vec<Guid> = p.pending_deletes.iter().map(|d| d.guid).collect();
+        // Shown and being deleted hold rows; dispatched or loading creates may soon.
+        let room = if wanted.is_empty() {
+            0
+        } else {
+            row_room(tracker_count(), shown_now + p.pending_deletes.len(), busy + p.late.len())
+        };
+        p.shown = shown_now;
+        p.waiting_rows = wanted.len().saturating_sub(room);
         for i in pick(wanted, room, ASK_A_LOOK.saturating_sub(asks)) {
             let spec = p.entries[i].spec;
             // Only this entry is refused; one the game didn't answer for is tried again later.
@@ -1365,23 +1686,14 @@ fn look_with(
                     continue;
                 }
             }
-            // Never beside an open request of the same model, never where something of it stands.
-            if crowded(p, &look, i) {
+            // Never beside an open request of the same model, never where something of it
+            // stands (checked again in its column once its model is in).
+            if crowded(p, &look, i, FIND_WITHIN) {
                 continue;
-            }
-            let shown: Vec<Guid> =
-                look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
-            match site_status(m, &spec, &shown, &doomed) {
-                Site::Empty => {}
-                Site::Deleting => continue,
-                Site::Occupied => {
-                    p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                    continue;
-                }
             }
             p.entries[i].state = State::Loading(now);
             if world::load_model(m, spec.model)
-                && matches!(try_ask_entry(m, &mut p.entries[i], now, now, &mut prepare_solid), AskOutcome::TimedOut)
+                && matches!(ask_loaded(m, p, &look, i, now, now, &mut prepare_solid), LoadedStep::Wait)
             {
                 maybe_unload_model(m, p, &look, spec.model, i, now);
             }
@@ -1392,8 +1704,8 @@ fn look_with(
 }
 
 fn format_status(p: &Placer) -> String {
-    // entries, shown, loading, asked, waiting, refused, hides, solid_pending, solid_refused
-    let mut by: std::collections::BTreeMap<&str, [usize; 9]> = Default::default();
+    // entries, shown, loading, asked, waiting, refused, hides, solid_pending, solid_refused, lost
+    let mut by: std::collections::BTreeMap<&str, [usize; 10]> = Default::default();
     for h in &p.hides {
         by.entry(h.owner.as_str()).or_default()[6] += usize::from(h.made.is_some());
     }
@@ -1411,6 +1723,7 @@ fn format_status(p: &Placer) -> String {
             State::Asked(_) => 3,
             State::Wait(_) => 4,
             State::Refused => 5,
+            State::Lost => 9,
             State::Away => continue,
         }] += 1;
     }
@@ -1425,8 +1738,8 @@ fn format_status(p: &Placer) -> String {
                 String::new()
             };
             format!(
-                "map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused{solid_note}; {} hides in the game",
-                c[0], c[1], c[2], c[3], c[4], c[5], c[6]
+                "map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused{solid_note}, {} lost; {} hides in the game",
+                c[0], c[1], c[2], c[3], c[4], c[5], c[9], c[6]
             )
         })
         .collect::<Vec<_>>()
@@ -1807,7 +2120,7 @@ fn retire_entry_state(p: &mut Placer, state: State, spec: Spec, now: Instant) {
             queue_unload(&mut p.pending_unloads, spec.model, now);
         }
         State::Loading(_) => queue_unload(&mut p.pending_unloads, spec.model, now),
-        State::Away | State::Wait(_) | State::Refused => {}
+        State::Away | State::Wait(_) | State::Lost | State::Refused => {}
     }
     p.survivors_rev = p.survivors_rev.wrapping_add(1);
 }
@@ -2189,7 +2502,7 @@ pub fn clear_server_props(m: &Mod) {
                     models.push(e.spec.model);
                 }
                 State::Loading(_) => models.push(e.spec.model),
-                State::Away | State::Wait(_) | State::Refused => {}
+                State::Away | State::Wait(_) | State::Lost | State::Refused => {}
             }
             false
         });
@@ -2737,7 +3050,7 @@ fn sweep_late_for_unload(
         {
             continue;
         }
-        if let Some(g) = made(m, &spec, &taken) {
+        if let Some((g, _)) = made_late(m, &spec, &taken, since) {
             push_pending_delete(deletes, PendingDelete::new(g, spec.model, now));
             taken.push(g);
             continue;
@@ -4019,6 +4332,126 @@ mod tests {
     }
 
     #[test]
+    fn tracker_reserve_and_in_flight_creates_gate_nearest_first() {
+        let sample = |used, size, free_empty| Some(TrackerCount { used, size, free_empty });
+        let wanted = vec![(0, 40.0), (3, 10.0), (2, 10.0)];
+        let room = row_room(sample(297, 400, false), 90, 1);
+        assert_eq!(pick(wanted.clone(), room, 4), vec![2, 3]);
+        assert!(pick(wanted, row_room(sample(299, 400, false), 90, 1), 4).is_empty());
+        assert_eq!(row_room(sample(301, 400, false), 90, 0), 0);
+        assert_eq!(row_room(sample(191, 256, false), 0, 0), 1);
+        assert_eq!(row_room(sample(63, 128, false), 0, 0), 1);
+        assert_eq!(row_room(sample(0, 63, false), 0, 0), 0);
+        assert_eq!(row_room(sample(0, 400, true), 0, 0), 0);
+    }
+
+    #[test]
+    fn missing_tracker_counts_live_leaving_and_in_flight_against_fixed_budget() {
+        assert_eq!(row_room(None, 0, 0), FALLBACK_MAX);
+        assert_eq!(row_room(None, 126, 1), 1);
+        assert_eq!(row_room(None, 126, 2), 0);
+        assert_eq!(row_room(None, 125, 2), 1);
+    }
+
+    #[test]
+    fn a_tall_model_matches_its_lifted_origin_without_widening_xy() {
+        let s = Spec { model: 1, pos: [10.0, 20.0, 40.0], rotation: [0.0;3], solid: true, frozen: true, distance: 150.0 };
+        let height = height_from_bounds(-2.2, 2.8).unwrap();
+        let lifted = Vector3::new(10.0, 20., 42.2);
+        assert!(dist(s.pos, lifted) > FIND_WITHIN, "would be rejected by the old sphere");
+        assert!(in_column(&s, lifted, height));
+        let (center, radius) = column_query(&s, height);
+        assert!(dist([center.x, center.y, center.z], lifted) <= radius, "the native search can reach it");
+        assert!(!in_column(&s, Vector3::new(12.1, 20., 42.2), height));
+        assert!(!in_column(&s, Vector3::new(10., 20., 45.1), height));
+        assert_eq!(height_from_bounds(f32::NAN, 5.), None);
+        assert_eq!(height_from_bounds(5., 2.), None);
+    }
+
+    #[test]
+    fn a_site_is_checked_in_the_column_not_just_the_sphere() {
+        let s = Spec { model: 1, pos: [10.0, 20.0, 40.0], rotation: [0.0;3], solid: true, frozen: true, distance: 150.0 };
+        let (g_doomed, g_foreign) = (Guid { low: 2, high: 0 }, Guid { low: 3, high: 0 });
+        let lifted = Some(Vector3::new(10.0, 20.0, 44.0));
+        let inside = |v| in_column(&s, v, 5.0);
+        assert_eq!(classify_site_in(Some(g_foreign), |_| lifted, inside, &[], &[]), Site::Occupied);
+        assert_eq!(classify_site_in(Some(g_doomed), |_| lifted, inside, &[], &[g_doomed]), Site::Deleting);
+        assert_eq!(classify_site_in(Some(g_foreign), |_| lifted, |v| in_column(&s, v, 2.0), &[], &[]), Site::Empty);
+        assert!(Site::Occupied > Site::Deleting && Site::Deleting > Site::Empty, "the worst answer wins");
+    }
+
+    #[test]
+    fn rotating_probes_find_a_lifted_object_behind_a_shown_neighbour() {
+        let spec = Spec { model: 4, pos: [0., 0., 40.], rotation: [0.;3], solid: true, frozen: true, distance: 150. };
+        let mut pending = Pending { since: Instant::now(), height: 4.4, offset: 0 };
+        let taken = Guid { low: 1, high: 0 };
+        let raised = Guid { low: 2, high: 0 };
+        let mut probes = Vec::new();
+        let objects = [(taken, Vector3::new(0.5, 0., 41.0)), (raised, Vector3::new(0., 0., 42.2))];
+        let pick = |at: Vector3, radius: f32| {
+            objects.iter().map(|&(g, v)| (g, dist([at.x, at.y, at.z], v)))
+                .filter(|&(_, d)| d <= radius).min_by(|a,b| a.1.total_cmp(&b.1))
+                .map_or(Guid::NONE, |(g, _)| g)
+        };
+        assert_eq!(pick(v3(spec.pos), FIND_WITHIN), taken);
+        let (center, radius) = column_query(&spec, pending.height);
+        assert_eq!(pick(center, radius), taken);
+        let found = probe_column(&spec, &mut pending,
+            |at,r| { probes.push(at); Some(pick(at,r)) },
+            |g| (g == raised).then_some((g,true)));
+        assert_eq!(found, Some((raised,true)));
+        assert!(probes.len() <= 2 + usize::from(OFFSET_PROBES));
+    }
+
+    #[test]
+    fn stacked_probes_advance_past_both_taken_layers() {
+        let spec = Spec { model: 4, pos: [0., 0., 40.], rotation: [0.;3], solid: true, frozen: true, distance: 150. };
+        let mut pending = Pending { since: Instant::now(), height: 12.0, offset: 0 };
+        let objects: [(u64, f32); 4] = [(1, 41.0), (2, 45.0), (3, 50.0), (4, 49.0)];
+        let query = |at: Vector3, radius: f32| {
+            objects.iter().filter(|&&(_, z)| (z - at.z).abs() <= radius)
+                .min_by(|a,b| (a.1 - at.z).abs().total_cmp(&(b.1 - at.z).abs()))
+                .map(|&(low, _)| Guid { low, high: 0 }).or(Some(Guid::NONE))
+        };
+        let accept = |g: Guid| (g.low == 4).then_some((g, true));
+        let mut found = None;
+        let mut looks = 0;
+        while found.is_none() && looks < 13 {
+            found = probe_column(&spec, &mut pending, query, accept);
+            looks += 1;
+        }
+        assert_eq!(found, Some((Guid { low: 4, high: 0 }, true)));
+        assert!(looks > 1, "resume the bounded probe sequence across looks");
+    }
+
+    #[test]
+    fn an_unmatched_create_is_never_repeated_and_ends_lost() {
+        use native_harness::{HOST, MockHost, with_mock};
+        let now = Instant::now();
+        let m = with_mock(MockHost::default());
+        let mut p = Placer::default();
+        let spec = Spec::new(0x5151, [5.0, 0.0, 0.0], [0.0; 3], false, true, 150.0).unwrap();
+        p.set_server_prop("res", 1, spec, now).unwrap();
+        index(&mut p);
+        look_with(&m, &mut p, now, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        let State::Asked(r) = p.entries[0].state else { panic!("{:?}", p.entries[0].state) };
+        assert_eq!(r.height, 2.0, "matched in the model's own column");
+        assert_eq!(p.lifecycle.sent, 1);
+        // Nothing turns up: no second create while it is looked for, then lost for good.
+        HOST.with_borrow_mut(|h| h.calls.clear());
+        let mut t = now;
+        while t < now + LOST_AFTER {
+            t += Duration::from_secs(1);
+            look_with(&m, &mut p, t, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        }
+        assert_eq!(p.entries[0].state, State::Lost);
+        assert_eq!(p.lifecycle.lost, 1);
+        look_with(&m, &mut p, t + RETRY_AFTER + LOOK_EVERY, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        assert!(!HOST.with_borrow(|h| h.calls.contains(&n::CREATE_OBJECT)), "a create is never repeated");
+        assert!(format_status(&p).contains("1 lost"));
+    }
+
+    #[test]
     fn a_shown_object_stays_a_little_beyond_its_distance() {
         assert!(in_reach(100.0, 100.0, false));
         assert!(!in_reach(101.0, 100.0, false));
@@ -4058,19 +4491,19 @@ mod tests {
         let now = Instant::now();
         let spec = |x: f32, model: u64| Spec { model, pos: [x, 0.0, 0.0], rotation: [0.0; 3], solid: true, frozen: true, distance: 100.0 };
         let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), origin: Origin::MapFile { generation: 1 }, spec: spec(x, model), state, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested };
-        // Two loading side by side: the first goes, the second waits for it.
+        // Two loading side by side: whichever is nearest can dispatch first.
         let e = vec![entry(0.0, 7, State::Loading(now)), entry(1.0, 7, State::Loading(now))];
-        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0));
-        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 1));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0, 2.0));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 1, 2.0));
         // An asked one holds back every neighbour; another model or a far one doesn't.
-        let e = vec![entry(0.0, 7, State::Away), entry(1.0, 7, State::Asked(now)), entry(1.0, 8, State::Away), entry(9.0, 7, State::Away)];
-        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0));
-        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 2));
-        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 3));
+        let e = vec![entry(0.0, 7, State::Away), entry(1.0, 7, State::Asked(Pending::new(now, 2.0))), entry(1.0, 8, State::Away), entry(9.0, 7, State::Away)];
+        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0, 2.0));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 2, 2.0));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 3, 2.0));
         // A given-up request may still bring its object: it holds back too.
         let e = vec![entry(0.0, 7, State::Away)];
-        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[(spec(0.5, 7), now)], 0));
-        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[(spec(0.5, 8), now)], 0));
+        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[(spec(0.5, 7), now)], 0, 2.0));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[(spec(0.5, 8), now)], 0, 2.0));
     }
 
     #[test]
@@ -4130,7 +4563,7 @@ mod tests {
         p.set_server_prop("hq", 1, s, now).unwrap();
         p.set_server_prop("hq", 2, s, now).unwrap();
         p.entries[0].state = State::Loading(now);
-        p.entries[1].state = State::Asked(now);
+        p.entries[1].state = State::Asked(Pending::new(now, 2.0));
         index(&mut p);
 
         assert!(model_in_use(&p, 0x1111, Some(0)), "entry 1 is still Asked");
@@ -4380,6 +4813,13 @@ mod tests {
                         }
                     }
                     n::IS_SCREEN_FADED_IN | n::IS_MODEL_VALID | n::HAS_MODEL_LOADED => unsafe { out.write(1); },
+                    n::GET_MODEL_DIMENSIONS => unsafe {
+                        let (min, max) = (args[1] as *mut f32, args[2] as *mut f32);
+                        for (k, (lo, hi)) in [(-1.0f32, 1.0f32), (-1.0, 1.0), (0.0, 2.0)].into_iter().enumerate() {
+                            min.add(k).write(lo);
+                            max.add(k).write(hi);
+                        }
+                    },
                     n::REQUEST_MODEL => {}
                     n::IS_MODEL_A_PED | n::IS_MODEL_A_VEHICLE => unsafe { out.write(0); },
                     n::GET_CLOSEST_OBJECT_OF_TYPE => {}

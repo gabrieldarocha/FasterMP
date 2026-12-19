@@ -224,10 +224,16 @@ struct Plan {
     host_dir: PathBuf,
     /// Copies in folders read later: never loaded.
     hidden: Vec<PathBuf>,
+    /// Every folder the runner loads mods from, in its order.
+    folders: Vec<PathBuf>,
     data: Option<PathBuf>,
     cache: Option<PathBuf>,
     options: BTreeMap<String, String>,
     runner: Option<(String, String)>,
+    /// VODKA: its own launcher, started with `--play`, so the game gets the
+    /// player's VODKA settings (resolution, upscaler, frame rate...). None when
+    /// a choice of ours would be lost that way.
+    quick_play: Option<PathBuf>,
 }
 fn neo_root(runner: &Path) -> Option<PathBuf> {
     let root = runner.parent()?.parent()?;
@@ -269,10 +275,21 @@ fn discover(a: &Americas, adjacent: &Path) -> Vec<Found> {
 
 fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan, String> {
     let detected = a.installed_larp();
-    let explicit = path(p.larp).or_else(|| env_path("LARP_EXE"));
-    if let Some(p) = explicit.as_ref().filter(|p| !is_exe(p)) {
-        return Err(format!("Not a runner program: {}", p.display()));
-    }
+    // A folder (or any file in it, like the runner's own launcher) finds the
+    // runner inside.
+    let explicit = match path(p.larp).or_else(|| env_path("LARP_EXE")) {
+        Some(x) if x.is_dir() || (x.is_file() && !runners::known_exe(&x)) => {
+            Some(runners::resolve_pick(&x)?)
+        }
+        Some(x) if !is_exe(&x) => {
+            return Err(format!(
+                "Your runner isn't at {} any more. Pick its folder again (looked for {}).",
+                x.display(),
+                runners::LOOKED_FOR
+            ));
+        }
+        x => x,
+    };
     let runner = if explicit.is_some() {
         detected.ok().flatten()
     } else {
@@ -284,6 +301,8 @@ fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan,
         _ => None,
     };
     let mut options = active_id.map(|id| a.env(id)).unwrap_or_default();
+    // Folders the player chose in our settings (VODKA's Quick Play would drop them).
+    let own_folders = p.local_app_data.is_some() || p.data.is_some() || p.cache.is_some();
     if let Some(shaders) = path(p.shader_replace) {
         options.insert(
             "LARP_SHADER_REPLACE".into(),
@@ -298,7 +317,7 @@ fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan,
         Some(exe) => exe,
         None => match found {
             [one] => one.exe.clone(),
-            [] => return Err("No runner found. Run launcher.bat --setup and pick your runner's program (larp.exe, vodka.exe, victory.exe...).".into()),
+            [] => return Err(format!("No runner found. Looked for {} in AmericasLauncher's and the VODKA launcher's settings and around this launcher. Pick your runner's folder (launcher.bat --setup, or + Add runner in the window).", runners::LOOKED_FOR)),
             _ => return Err("Several runners found; run launcher.bat --setup to choose one.".into()),
         },
     };
@@ -349,6 +368,7 @@ fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan,
         .filter(|n| family == Family::Larp && !list.contains(n))
         .unwrap_or_else(|| host_dir.clone());
     let hidden = runners::hidden_copies(&list, &host_dir);
+    let folders = list.clone();
     let larp_like = matches!(family, Family::Larp | Family::LarpApi);
     // LarpCity's own scripts keep saves and shaders beside bin\ (Neo too).
     let home = neo.clone().or_else(|| {
@@ -379,6 +399,16 @@ fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan,
                     .map_or_else(|| d.join("cache"), |root| root.join("cache"))
             })
         });
+    // VODKA's launcher turns its settings into the game's start settings; started
+    // straight, vodka.exe gets none of them (4K, default upscaler). Hand over to it
+    // when it would start the same game with the same folders.
+    let ours = own_folders
+        || !options.is_empty()
+        || env_path("LARP_DATA_DIR").is_some()
+        || env_path("LARP_CACHE_DIR").is_some();
+    let quick_play = (family == Family::Vodka && !ours && mods == host_dir)
+        .then(|| runners::vodka_quick_play(&larp, &game, &mods, env_path("APPDATA").as_deref()))
+        .flatten();
     let version = active_id.map(|id| {
         (
             id.to_owned(),
@@ -395,11 +425,127 @@ fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan,
         mods,
         host_dir,
         hidden,
+        folders,
         data,
         cache,
         options,
         runner: version,
+        quick_play,
     })
+}
+
+/// Whether FasterMP is where this runner loads it from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Installed {
+    Yes,
+    /// Only this one of the two files is missing.
+    Missing(&'static str),
+    No,
+}
+
+/// The runner loads the first `sixm_host.dll` in its folders, and the host
+/// loads the `sixm.dll` beside it (or the one we name when we start it). Files
+/// in any folder it reads count, not only in the one we would install to.
+fn installed(sel: &Plan) -> Installed {
+    let host = sel
+        .folders
+        .iter()
+        .find(|d| d.join("sixm_host.dll").is_file());
+    let client = if sel.mods == sel.host_dir {
+        host.unwrap_or(&sel.host_dir).join("sixm.dll")
+    } else {
+        sel.mods.join("sixm.dll")
+    };
+    match (host.is_some(), client.is_file()) {
+        (true, true) => Installed::Yes,
+        (true, false) => Installed::Missing("sixm.dll"),
+        (false, true) => Installed::Missing("sixm_host.dll"),
+        (false, false) => Installed::No,
+    }
+}
+
+/// FasterMP files where this runner never loads them: the game's own mods
+/// folder, a mods folder by the runner that it doesn't read (`bin\mods` for
+/// VODKA), or a folder inside one it reads (an unzipped download).
+fn strays(sel: &Plan) -> Vec<PathBuf> {
+    let dir = sel.larp.parent();
+    let mut places: Vec<PathBuf> = [
+        sel.game.parent().map(|g| g.join("mods")),
+        dir.map(|d| d.join("mods")),
+        dir.map(|d| d.join("bin/mods")),
+        dir.and_then(Path::parent).map(|r| r.join("mods")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for f in sel.folders.iter().chain(places.clone().iter()) {
+        let subs = fs::read_dir(f).into_iter().flatten().flatten().take(100);
+        places.extend(subs.filter(|e| e.path().is_dir()).map(|e| e.path()));
+    }
+    let read = |p: &Path| sel.folders.iter().chain([&sel.mods]).any(|f| runners::same_path(f, p));
+    let mut out: Vec<PathBuf> = Vec::new();
+    for f in places.iter().filter(|p| !read(p.as_path())) {
+        for f in [f.join("sixm.dll"), f.join("sixm_host.dll")] {
+            if f.is_file() && !out.iter().any(|o| runners::same_path(o, &f)) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// Moves stray files to where the runner loads them, unless a copy is
+/// already there. Says what it did.
+fn move_strays(sel: &Plan) -> Result<String, String> {
+    let mut moved = Vec::new();
+    for f in strays(sel) {
+        let name = f.file_name().unwrap_or_default();
+        let to = if name == "sixm.dll" { &sel.mods } else { &sel.host_dir }.join(name);
+        if to.exists() {
+            continue;
+        }
+        fs::create_dir_all(to.parent().unwrap_or(sel.host_dir.as_path())).map_err(|e| e.to_string())?;
+        fs::rename(&f, &to)
+            .or_else(|_| fs::copy(&f, &to).and_then(|_| fs::remove_file(&f)))
+            .map_err(|e| format!("Could not move {}: {e}", f.display()))?;
+        moved.push(name.to_string_lossy().into_owned());
+    }
+    Ok(if moved.is_empty() {
+        "Nothing to move: a copy is already where the runner loads it.".into()
+    } else {
+        format!("Moved {} to {}.", moved.join(" and "), sel.host_dir.display())
+    })
+}
+
+/// What went wrong at the last start, from the host's log, in words: the host
+/// writes beside itself, or where the launcher told it.
+fn last_start_problem(sel: &Plan) -> Option<String> {
+    let newest = [
+        sel.host_dir.join("sixm-host.log"),
+        sel.local.join("larp/logs/sixm-host.log"),
+    ]
+    .into_iter()
+    .filter_map(|f| Some((fs::metadata(&f).ok()?.modified().ok()?, f)))
+    .max()?
+    .1;
+    let mut file = File::open(newest).ok()?;
+    let len = file.metadata().ok()?.len();
+    io::Seek::seek(&mut file, io::SeekFrom::Start(len.saturating_sub(256 * 1024))).ok()?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let last = text.rfind("host: DLL loaded").map_or(&*text, |i| &text[i..]);
+    if !last.contains("neither by LARP_GAME_EXE nor the command line") {
+        return None;
+    }
+    let how = if sel.family.start_verb().is_some() {
+        "Press PLAY here: it tells FasterMP where the game is."
+    } else {
+        "Tell us which runner you use so we can support how it starts."
+    };
+    Some(format!(
+        "Last start, FasterMP loaded but couldn't find the game: it looks for the game's path in LARP_GAME_EXE or on the runner's command line, and got neither. {how}"
+    ))
 }
 
 fn prepare_port_profile(selected: &Plan) -> Result<(), String> {
@@ -590,7 +736,9 @@ fn pick(found: &[Found]) -> Result<PathBuf, String> {
             _ => return Err("That isn't a number from the list.".into()),
         }
     }
-    parse_input("Runner program (larp.exe, vodka.exe, victory.exe, MiniXS.exe, darner.exe...)")
+    runners::resolve_pick(&parse_input(
+        "Your runner's folder, or its program (larp.exe, vodka.exe, victory.exe...)",
+    )?)
 }
 
 fn run() -> Result<(), String> {
@@ -631,7 +779,7 @@ fn run() -> Result<(), String> {
             Some("--runner") => {
                 let arg = args
                     .next()
-                    .ok_or("--runner requires the runner's program")?;
+                    .ok_or("--runner requires the runner's program or folder")?;
                 let mut exe = env::current_dir().map_err(|e| e.to_string())?;
                 exe.push(arg);
                 runner_arg = Some(exe);
@@ -770,6 +918,21 @@ fn describe(selected: &Plan) {
     if let Some(note) = selected.family.note() {
         say!("{note}");
     }
+    match installed(selected) {
+        Installed::Yes => say!("FasterMP: installed where this runner loads it."),
+        Installed::Missing(f) => say!("FasterMP: {f} is missing; INSTALL puts both files in place."),
+        Installed::No => say!("FasterMP: not installed yet."),
+    }
+    if let Some(f) = strays(selected).first() {
+        say!(
+            "FasterMP files in {}, which this runner doesn't load mods from: move them into {} (the window's MOVE button does it).",
+            f.parent().unwrap_or(f).display(),
+            selected.host_dir.display()
+        );
+    }
+    if let Some(problem) = last_start_problem(selected) {
+        say!("{problem}");
+    }
 }
 
 /// An install (`--install-only`) is asked for by name, to put the release in
@@ -812,6 +975,25 @@ fn act(selected: &Plan, what: Act) -> Result<(), String> {
     }
     let folder = selected.game.parent().ok_or("Missing game folder")?;
     let work = selected.larp.parent().ok_or("Missing runner folder")?;
+    if let Some(launcher) = &selected.quick_play {
+        let mut child = Command::new(launcher);
+        child
+            .current_dir(work)
+            .arg("--play")
+            .env("SIXM_RUNNER", selected.family.word())
+            .env(
+                "SIXM_HOST_LOG",
+                selected.local.join("larp/logs/sixm-host.log"),
+            );
+        child
+            .spawn()
+            .map_err(|e| format!("Could not start the VODKA launcher: {e}"))?;
+        say!(
+            "Started through the VODKA launcher (Quick Play), with your VODKA settings. Startup errors: {}",
+            selected.local.join("larp/logs/sixm-host.log").display()
+        );
+        return Ok(());
+    }
     let opts = selected
         .options
         .iter()
@@ -940,6 +1122,84 @@ mod tests {
         assert!(!got.mods.exists());
         assert!(!got.data.unwrap().exists());
     }
+    /// Ticket 0056: started straight, vodka.exe got none of the VODKA launcher's
+    /// settings (4K instead of the player's 2560x1440). Quick Play is used only
+    /// when VODKA's saved settings start the same vodka.exe, game and mods folder
+    /// (PR 799 review: `--play` takes no paths).
+    #[test]
+    fn vodka_starts_through_its_own_launcher_only_when_its_settings_match() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("VODKA");
+        fs::create_dir_all(&dir).unwrap();
+        let vodka = dir.join("vodka.exe");
+        let launcher = dir.join("vodka-launcher.exe");
+        let mut big = vec![0u8; 70 * 1024];
+        fs::write(&vodka, &big).unwrap();
+        big.extend_from_slice(b"Reading the desktop shortcut\0--play\0Play VODKA");
+        fs::write(&launcher, &big).unwrap();
+        // Portable: its settings beside it, so the test never reads this PC's.
+        fs::write(dir.join("vodka-portable.txt"), "").unwrap();
+        let games = t.path().join("Game");
+        fs::create_dir_all(&games).unwrap();
+        let game = games.join("game_scarlett_master.exe");
+        fs::write(&game, []).unwrap();
+        let other = t.path().join("Other/game_scarlett_master.exe");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, []).unwrap();
+        let settings = |game_dir: &Path, mods: Option<&Path>| {
+            let mut paths = serde_json::json!({"larpExe": vodka, "gameDir": game_dir});
+            if let Some(m) = mods {
+                paths["modsDir"] = serde_json::json!(m);
+            }
+            fs::write(
+                dir.join("launcher-config.json"),
+                serde_json::json!({ "paths": paths }).to_string(),
+            )
+            .unwrap();
+        };
+        let a = Americas {
+            dir: t.path().into(),
+            config: Value::Null,
+            options: Value::Null,
+        };
+        let p = |game: &Path| Profile {
+            larp: Some(vodka.clone()),
+            game: Some(game.to_owned()),
+            ..Default::default()
+        };
+        let local = t.path().join("local");
+        let qp = |p: Profile| plan(p, &a, &local, &[]).unwrap().quick_play;
+        // No settings at all: nothing proves what --play would start.
+        assert_eq!(qp(p(&game)), None);
+        // Its settings start this game with mods beside vodka.exe, where we install.
+        settings(&games, None);
+        let got = plan(p(&game), &a, &local, &[]).unwrap();
+        assert_eq!(got.family, Family::Vodka);
+        assert_eq!(got.mods, dir.join("mods"));
+        assert_eq!(got.quick_play, Some(launcher.clone()));
+        // The player picked another game here: VODKA would start its saved one.
+        assert_eq!(qp(p(&other)), None);
+        // VODKA loads from an extra mods folder we don't install to.
+        settings(&games, Some(&t.path().join("Elsewhere")));
+        assert_eq!(qp(p(&game)), None);
+        // The player picked a mods folder here that VODKA's settings don't name.
+        settings(&games, None);
+        let picked = Profile {
+            mods: Some(t.path().join("Picked")),
+            ..p(&game)
+        };
+        assert_eq!(qp(picked), None);
+        // Our own data folder: VODKA's launcher would use its own.
+        let ours = Profile {
+            data: Some(t.path().join("D")),
+            ..p(&game)
+        };
+        assert_eq!(qp(ours), None);
+        // A launcher from before Quick Play.
+        fs::write(&launcher, vec![0u8; 70 * 1024]).unwrap();
+        assert_eq!(qp(p(&game)), None);
+    }
+
     #[test]
     fn larpcity_keeps_its_own_saves_and_gets_sixm_beside_bin() {
         let t = tempfile::tempdir().unwrap();
@@ -1029,6 +1289,96 @@ mod tests {
             b"keep"
         );
     }
+    /// Ticket 0047: "Not Installed" with both files in the mods folder.
+    #[test]
+    fn installed_counts_the_files_where_the_runner_loads_them() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("Larp");
+        let larp = root.join("bin/larp.exe");
+        fs::create_dir_all(larp.parent().unwrap()).unwrap();
+        fs::write(&larp, []).unwrap();
+        let game = t.path().join("game.exe");
+        fs::write(&game, []).unwrap();
+        let a = Americas { dir: t.path().into(), config: Value::Null, options: Value::Null };
+        let local = t.path().join("local");
+        let sel = || {
+            let p = Profile { larp: Some(larp.clone()), game: Some(game.clone()), ..Default::default() };
+            plan(p, &a, &local, &[]).unwrap()
+        };
+        assert_eq!(installed(&sel()), Installed::No);
+        let bin_mods = root.join("bin/mods");
+        fs::create_dir_all(&bin_mods).unwrap();
+        fs::write(bin_mods.join("sixm_host.dll"), b"MZ").unwrap();
+        assert_eq!(installed(&sel()), Installed::Missing("sixm.dll"));
+        fs::write(bin_mods.join("sixm.dll"), b"MZ").unwrap();
+        assert_eq!(installed(&sel()), Installed::Yes);
+        // A lone sixm.dll in the earlier folder: the host still loads from
+        // bin\mods and finds its client there. That was "not yet" before.
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::write(root.join("mods/sixm.dll"), b"MZ").unwrap();
+        let s = sel();
+        assert_eq!(s.host_dir, root.join("mods"));
+        assert_eq!(installed(&s), Installed::Yes);
+        // A folder picked instead of the program finds it.
+        let p = Profile { larp: Some(root.clone()), game: Some(game.clone()), ..Default::default() };
+        assert_eq!(plan(p, &a, &local, &[]).unwrap().larp, larp);
+    }
+
+    /// Files dropped in the game's mods folder, VODKA's bin\mods or an
+    /// unzipped folder are found and moved where the runner loads them.
+    #[test]
+    fn files_in_a_folder_the_runner_doesnt_read_are_found_and_moved() {
+        let t = tempfile::tempdir().unwrap();
+        let vodka = t.path().join("V/vodka.exe");
+        fs::create_dir_all(vodka.parent().unwrap()).unwrap();
+        fs::write(&vodka, []).unwrap();
+        let game = t.path().join("G/game_scarlett_master.exe");
+        fs::create_dir_all(t.path().join("G/mods")).unwrap();
+        fs::write(&game, []).unwrap();
+        let a = Americas { dir: t.path().into(), config: Value::Null, options: Value::Null };
+        let p = Profile { larp: Some(vodka), game: Some(game), ..Default::default() };
+        let sel = plan(p, &a, &t.path().join("local"), &[]).unwrap();
+        assert!(strays(&sel).is_empty());
+        for f in ["sixm.dll", "sixm_host.dll"] {
+            fs::write(t.path().join("G/mods").join(f), f).unwrap();
+        }
+        fs::write(t.path().join("G/mods/trainer.dll"), b"keep").unwrap();
+        let nested = t.path().join("V/mods/FasterMP-p11");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("sixm.dll"), b"nested").unwrap();
+        assert_eq!(strays(&sel).len(), 3);
+        assert_eq!(installed(&sel), Installed::No);
+        let said = move_strays(&sel).unwrap();
+        assert!(said.contains("sixm.dll and sixm_host.dll"), "{said}");
+        assert_eq!(installed(&sel), Installed::Yes);
+        assert_eq!(fs::read(sel.host_dir.join("sixm.dll")).unwrap(), b"sixm.dll");
+        // The nested copy is left: one is in place already. Other mods stay.
+        assert_eq!(strays(&sel), vec![nested.join("sixm.dll")]);
+        assert_eq!(fs::read(t.path().join("G/mods/trainer.dll")).unwrap(), b"keep");
+    }
+
+    /// Ticket 0050: the host's raw "LARP_GAME_EXE" line, said in words.
+    #[test]
+    fn the_last_start_without_the_game_is_told_in_words() {
+        let t = tempfile::tempdir().unwrap();
+        let darner = t.path().join("D/darner.exe");
+        fs::create_dir_all(darner.parent().unwrap()).unwrap();
+        fs::write(&darner, []).unwrap();
+        let game = t.path().join("game.exe");
+        fs::write(&game, []).unwrap();
+        let a = Americas { dir: t.path().into(), config: Value::Null, options: Value::Null };
+        let p = Profile { larp: Some(darner), game: Some(game), ..Default::default() };
+        let sel = plan(p, &a, &t.path().join("local"), &[]).unwrap();
+        assert_eq!(last_start_problem(&sel), None);
+        fs::create_dir_all(&sel.host_dir).unwrap();
+        let log = sel.host_dir.join("sixm-host.log");
+        fs::write(&log, "host: DLL loaded\nERROR host: not installed: the title's file is named neither by LARP_GAME_EXE nor the command line\n").unwrap();
+        let said = last_start_problem(&sel).unwrap();
+        assert!(said.contains("PLAY") && said.contains("couldn't find the game"), "{said}");
+        fs::write(&log, "host: DLL loaded\nERROR ... neither by LARP_GAME_EXE nor the command line\nhost: DLL loaded\nhost: client found\n").unwrap();
+        assert_eq!(last_start_problem(&sel), None);
+    }
+
     #[test]
     fn the_build_of_the_server_played_on_is_left_in_place() {
         let root = tempfile::tempdir().unwrap();

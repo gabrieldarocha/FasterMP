@@ -37,6 +37,9 @@ pub(super) struct Plan {
     /// The part's collision boxes (lod 0 only, else none), made here with the plan, off the
     /// game's thread ([`super::collision::pieces`]).
     pub(super) pieces: std::sync::Arc<Vec<super::collision::Piece>>,
+    /// The part it was made from, as a number ([`digest`]): a keyed model's grown shape is
+    /// known again by it after its resource restarts ([`super::kept_shapes`]).
+    pub(super) digest: u64,
 }
 
 impl Plan {
@@ -214,7 +217,27 @@ pub(super) fn plan(p: &Part) -> R<Plan> {
     if p.target.lod == 0 {
         plan.pieces = std::sync::Arc::new(super::collision::pieces(&super::swaps::triangles_of(p)));
     }
+    plan.digest = digest(p);
     Ok(plan)
+}
+
+/// A part as a number: the same for the same part (its target, corners and faces), whichever
+/// read of the resource made it. Its grown block is then the same too: made from the part and the
+/// title's own stock block alone.
+pub(super) fn digest(p: &Part) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (p.target.lod, p.target.part, p.target.vertices, p.target.indices).hash(&mut h);
+    p.corners.len().hash(&mut h);
+    for c in &p.corners {
+        for v in c.position.iter().chain(&c.normal) {
+            v.to_bits().hash(&mut h);
+        }
+        c.rgba.hash(&mut h);
+        c.uv.map(|[u, v]| (u.to_bits(), v.to_bits())).hash(&mut h);
+    }
+    p.triangles.hash(&mut h);
+    h.finish()
 }
 
 /// The corner block for `plan` (padded already), made over the stock corner block: its header and
@@ -681,7 +704,7 @@ mod tests {
         back.sort_unstable();
         own.sort_unstable();
         assert_eq!(back, own, "every triangle once");
-        assert!(took.as_secs() < 20, "planning took {took:?}");
+        assert!(took.as_secs() < 60, "planning took {took:?} (the old quadratic walk took minutes; slow CI runners take ~25 s)");
     }
 
     #[test]
@@ -892,6 +915,118 @@ mod tests {
         let mut fresh = Lazy::default();
         fresh.add(&p, s).unwrap();
         assert!(matches!(fresh.find(&sc, true, &fake(None)), Found::Write(_)));
+    }
+
+    /// A keyed model's part behind a finder of its own, as a start of its resource makes it.
+    struct Restart {
+        sc: Vec<u8>,
+        s: super::super::format::Stock,
+        table: Fake,
+    }
+    const KEY: u64 = 0x5a5a_0000_0000_0001;
+    const SLOT: (u8, u32) = (super::super::slots::DRAWABLE, 0x77);
+    impl Restart {
+        fn new() -> (Self, Part) {
+            let (sc, st) = (stock_corners(142), stock_triangles(142));
+            let key = |b: &[u8]| Fingerprint { sha256: super::super::watch::digest(b), len: b.len() as u32 };
+            let mut s = box_stock();
+            s.target.vertices = key(&sc);
+            s.target.indices = key(&st);
+            let mut p = grid(60);
+            p.target = s.target;
+            (Self { sc, s, table: fake(Some(Table::of([1, 1, 142]))) }, p)
+        }
+        /// A start: a new finder over the part, routed to the key's slot made before.
+        fn start(&self, p: &Part) -> Lazy {
+            let mut lazy = Lazy::default();
+            let route = super::super::swaps::SlotRoute::default();
+            route.set(SLOT).unwrap();
+            lazy.add_planned(p, self.s, plan(p), Some((KEY, route))).unwrap();
+            lazy
+        }
+        /// The game loads the model's slot through `lazy`: whether its corners went in grown.
+        fn load(&self, lazy: &Lazy) -> bool {
+            super::super::slots::set_loading(Some(SLOT));
+            let grown = matches!(lazy.find(&self.sc, true, &self.table), Found::Grow(_));
+            super::super::slots::set_loading(None);
+            grown
+        }
+    }
+    /// What `fit_model` hands the box fit for the key under `lazy`.
+    fn shapes(kept: &mut super::super::Kept, lazy: &Lazy) -> Vec<super::super::bounds::Shape> {
+        let fresh = lazy.keyed_grown(Some(KEY)).into_iter().map(|(_, d, s)| (d, s)).collect();
+        super::super::kept_shapes(kept, KEY, &lazy.keyed_digests(KEY), fresh)
+    }
+    /// A stop: `off` keeps what the finder grew, then it goes.
+    fn stop(kept: &mut super::super::Kept, lazy: Lazy) {
+        super::super::keep(kept, lazy.keyed_grown(None));
+    }
+
+    #[test]
+    fn a_restarted_pack_finds_its_loaded_shapes_again() {
+        let (r, p) = Restart::new();
+        let mut kept = Default::default();
+        let first = r.start(&p);
+        assert!(shapes(&mut kept, &first).is_empty(), "no shape before the model loads");
+        assert!(r.load(&first));
+        let seen = shapes(&mut kept, &first);
+        assert_eq!(seen.len(), 1);
+        stop(&mut kept, first);
+        // The same files again; the slot stayed loaded, so this finder never sees it load.
+        let again = r.start(&p);
+        assert!(again.keyed_grown(None).is_empty());
+        assert_eq!(shapes(&mut kept, &again), seen, "the shape it was loaded with");
+        // A load through the new finder gives the same shape.
+        assert!(r.load(&again));
+        assert_eq!(shapes(&mut kept, &again), seen);
+    }
+
+    #[test]
+    fn a_quick_start_stop_start_keeps_the_shapes() {
+        let (r, p) = Restart::new();
+        let mut kept = Default::default();
+        let first = r.start(&p);
+        assert!(r.load(&first));
+        let seen = shapes(&mut kept, &first);
+        stop(&mut kept, first);
+        // Started and stopped again before anything loaded or was placed.
+        let brief = r.start(&p);
+        stop(&mut kept, brief);
+        let last = r.start(&p);
+        assert_eq!(shapes(&mut kept, &last), seen);
+        // A brief start that asked for its shapes once, and a mode switch in between.
+        stop(&mut kept, last);
+        let brief = r.start(&p);
+        assert_eq!(shapes(&mut kept, &brief), seen);
+        stop(&mut kept, brief);
+        assert_eq!(shapes(&mut kept, &r.start(&p)), seen);
+    }
+
+    #[test]
+    fn a_restart_with_changed_files_never_takes_the_old_shape() {
+        let (r, p) = Restart::new();
+        let mut kept = Default::default();
+        let first = r.start(&p);
+        assert!(r.load(&first));
+        let old = shapes(&mut kept, &first);
+        stop(&mut kept, first);
+        let mut changed = p.clone();
+        changed.corners[0].position[0] += 0.25;
+        let next = r.start(&changed);
+        assert_ne!(next.keyed_digests(KEY), r.start(&p).keyed_digests(KEY));
+        assert!(shapes(&mut kept, &next).is_empty(), "the loaded model is the old file's: wait for its load");
+        assert!(r.load(&next));
+        let new = shapes(&mut kept, &next);
+        assert_eq!(new.len(), 1);
+        stop(&mut kept, next);
+        // Restarted again with the changed files: only the new shape is known.
+        assert_eq!(shapes(&mut kept, &r.start(&changed)), new);
+        assert_eq!(kept[&KEY].len(), 1, "the old file's shape is gone");
+        // Back to the first files: their shape went with them, so it waits for a load again.
+        let back = r.start(&p);
+        assert!(shapes(&mut kept, &back).is_empty());
+        assert!(r.load(&back));
+        assert_eq!(shapes(&mut kept, &back), old);
     }
 
     #[test]

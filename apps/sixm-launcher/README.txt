@@ -23,8 +23,10 @@ install LARP or download the game. No separate host download is needed.
    AmericasLauncher's and the VODKA launcher's settings, and in the
    folders around the launcher. If it finds several, it shows a numbered
    list: type the number of the one you play with. If it finds none,
-   paste the full path to your runner's program (larp.exe, vodka.exe,
-   victory.exe...). If asked for the game, paste the full path to
+   paste the full path to your runner's folder (or its program:
+   larp.exe, vodka.exe, victory.exe...). In the window, "+ Add runner"
+   takes the runner's program or any file in its folder. Your pick is
+   remembered. If asked for the game, paste the full path to
    game_scarlett_master.exe. Right-click a file in File Explorer and
    choose Copy as path if you're not sure what to paste.
 5. Once in the game, press F8 to open the FasterMP server browser. Pick
@@ -49,11 +51,20 @@ your runner reads first, so the game gets FasterMP however you start it.
                                  loads mods when told to, and its own
                                  launcher doesn't tell it
   CNF Larp, Gimzzy               no mod loader: FasterMP can't run on these
+  Any other runner (LMB, new     the mods folder beside it that already
+  forks)                         holds mods. Install only: start it the
+                                 way you always do, with mods turned on
 To use your usual launcher (AmericasLauncher, the VODKA launcher...),
 run launcher.bat --install-only once, then play from your launcher as
 always. Run it again (or just launcher.bat) to update FasterMP.
 AmericasLauncher's own FasterMP installer uses the same two files in the same
 folders: the FasterMP launcher updates that copy, it never adds a second one.
+VODKA: Play here starts the game through VODKA's own launcher (its Quick
+Play, VODKA 0.7.2 or newer), so your VODKA settings (resolution,
+upscaler, frame rate...) apply. That needs VODKA's saved settings to name
+the same vodka.exe, game and mods folder; otherwise, or when you chose your
+own save or cache folder here, or VODKA's launcher is older, it starts
+vodka.exe itself.
 launcher.bat --list shows every runner it found and what it knows about
 each. --runner "C:\path\to\vodka.exe" picks one for a single start.
 

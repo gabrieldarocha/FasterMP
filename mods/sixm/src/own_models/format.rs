@@ -13,7 +13,7 @@ pub const MAX_CORNERS: usize = 65_535;
 pub const MAX_TRIANGLES: usize = 131_072;
 type Checked<T> = Result<T, &'static str>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fingerprint {
     pub sha256: [u8; 32],
     pub len: u32,

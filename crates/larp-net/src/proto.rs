@@ -871,6 +871,11 @@ pub struct LookVariants {
     /// Persistent absence, never an instruction to spawn an object.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub knocked_off: Vec<u32>,
+    /// The sender says the items are everything drawn on them, nothing carried
+    /// over from an earlier look. Only then may a copy take off what is missing.
+    /// Older peers drop it, and a look without it strips nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub whole: bool,
 }
 
 impl LookVariants {
@@ -879,7 +884,8 @@ impl LookVariants {
             self.knocked_off.clear();
         }
         self.preset = self.preset.filter(|&key| key != 0);
-        if self.model == 0 || (self.pairs.is_empty() && self.preset.is_none() && self.knocked_off.is_empty()) || self.pairs.len() > 32
+        if self.model == 0 || (self.pairs.is_empty() && self.preset.is_none() && self.knocked_off.is_empty() && !self.whole)
+            || self.pairs.len() > 32
             || self.pairs.iter().any(|&(item, variant)| item == 0 || variant == 0 || !items.contains(&item))
         {
             return None;

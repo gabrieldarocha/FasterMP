@@ -91,7 +91,16 @@ impl Source {
     }
 }
 
-pub(super) type Route = (u64, u64, Arc<Source>);
+impl Source {
+    #[cfg(test)]
+    pub(super) fn staging_fixture() -> Self {
+        Self { digest: [0x34; 32], pixels: Mutex::new(None) }
+    }
+}
+
+/// Only successfully registered keys are routed; their native slot is kept
+/// with the route, so the frame pass never walks the entire key book.
+pub(super) type Route = (u64, u64, Arc<Source>, (u8, u32));
 
 #[derive(Default)]
 struct Runtime {
@@ -262,12 +271,31 @@ fn valid_view(base: usize, r: Receipt) -> Option<usize> {
         && word(texture) == Some(base + TEXTURE)).then_some(view)
 }
 
+const MAX_PICTURE_KEYS: usize = 8192;
+
+fn can_bind_key(keys: &BTreeMap<u64, Digest>, key: u64, digest: Digest) -> bool {
+    keys.get(&key).map_or(keys.len() < MAX_PICTURE_KEYS, |old| *old == digest)
+}
+
+#[cfg(test)]
+mod key_cap_tests {
+    use super::*;
+
+    #[test]
+    fn picture_key_book_caps_new_routes_but_keeps_existing_routes_usable() {
+        let digest = [0; 32];
+        let mut keys = (0..8191).map(|k| (k, digest)).collect::<BTreeMap<_, _>>();
+        assert!(can_bind_key(&keys, 8191, digest));
+        keys.insert(8191, digest);
+        assert!(!can_bind_key(&keys, 8192, digest));
+        assert!(can_bind_key(&keys, 0, digest));
+        assert!(!can_bind_key(&keys, 0, [1; 32]));
+    }
+}
+
 pub(super) fn tick(routes: &[Route]) {
     if routes.is_empty() || super::unloading() { return; }
     prepare_store();
-    // Acquire the key book before the native lock, matching the registration
-    // path's order. Revalidate the slot contents only under the native lock.
-    let owned: Vec<_> = routes.iter().map(|(key, _, _)| super::keys::known_slot(*key)).collect();
     let _ = crate::pool::with_native_lock(|base| {
         let mut state = locked();
         if super::unloading() { return; }
@@ -293,9 +321,8 @@ pub(super) fn tick(routes: &[Route]) {
         let probes = routes.len().min(MAX_PROBES);
         for i in 0..probes {
             let index = (start+i) % routes.len();
-            let (key, like, source) = &routes[index];
-            let Some(owned) = owned[index] else { continue; };
-            let (at, current) = match diffuse(base, owned, *like) {
+            let (key, like, source, owned) = &routes[index];
+            let (at, current) = match diffuse(base, *owned, *like) {
                 Ok(Some(slot)) => slot,
                 Ok(None) => continue,
                 Err(why) => { *r.refused.entry(why).or_default() += 1; continue; }
@@ -310,8 +337,7 @@ pub(super) fn tick(routes: &[Route]) {
                     Err(why) => { *r.refused.entry(why).or_default() += 1; continue; }
                 }
             }
-            if (!r.keys.contains_key(key) && r.keys.len() >= 2048)
-                || r.keys.get(key).is_some_and(|old| *old != source.digest) {
+            if !can_bind_key(&r.keys, *key, source.digest) {
                 *r.refused.entry("picture changed without a new key").or_default() += 1;
                 continue;
             }

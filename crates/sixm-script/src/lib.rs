@@ -889,7 +889,6 @@ impl Calls {
             .map(|(from, _, _)| from.clone());
         (caller, stack.len() as u32)
     }
-
     /// Number of running resources on this side.
     pub fn count(&self) -> usize {
         self.0
@@ -932,7 +931,6 @@ impl Calls {
         };
         vm.fivem_meta.borrow().get(key).map_or(0, Vec::len)
     }
-
     /// `resource`'s function `name` called with `args` (the values of the
     /// caller's `lua`), for a caller whose time ends at `until`. The values
     /// cross as JSON. The answer, or why not.
