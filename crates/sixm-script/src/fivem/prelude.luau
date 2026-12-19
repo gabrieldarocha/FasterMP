@@ -238,8 +238,46 @@ local function revived(...)
     return unpack(out, 1, n)
 end
 
+local function json_format(v, indent, sort_keys, depth)
+    if v == host.null or v == nil then return "null" end
+    local t = raw_type(v)
+    if t ~= "table" then return sixm_json.encode(v) end
+    local count, n = 0, #v
+    local is_array = true
+    for k in next, v do
+        count += 1
+        if raw_type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then is_array = false end
+    end
+    if count == 0 then return sixm_json.encode(v) end
+    local pad = if indent then string.rep("  ", depth + 1) else ""
+    local close_pad = if indent then string.rep("  ", depth) else ""
+    local sep = if indent then ",\n" else ","
+    local parts = {}
+    if is_array and count == n then
+        for i = 1, n do
+            parts[i] = pad .. json_format(rawget(v, i), indent, sort_keys, depth + 1)
+        end
+        return if indent then `[\n{table.concat(parts, sep)}\n{close_pad}]` else `[{table.concat(parts, sep)}]`
+    end
+    local keys = {}
+    for k in next, v do table.insert(keys, tostring(k)) end
+    if sort_keys then table.sort(keys) end
+    local colon = if indent then ": " else ":"
+    for i, k in ipairs(keys) do
+        parts[i] = `{pad}{sixm_json.encode(k)}{colon}{json_format(v[k], indent, sort_keys, depth + 1)}`
+    end
+    return if indent then `\{\n{table.concat(parts, sep)}\n{close_pad}\}` else `\{{table.concat(parts, sep)}\}`
+end
+
 json = {
-    encode = function(v) return sixm_json.encode(clean(v)) end,
+    encode = function(v, opts)
+        local c = clean(v)
+        local raw = sixm_json.encode(c)
+        if raw_type(opts) == "table" and (opts.indent or opts.sort_keys) then
+            return json_format(c, opts.indent == true, opts.sort_keys == true, 0)
+        end
+        return raw
+    end,
     decode = function(s)
         if raw_type(s) ~= "string" then return nil end
         local ok, v = pcall(sixm_json.decode, s)
@@ -554,6 +592,47 @@ function promise:next(good, bad)
     end
     if self.state ~= 0 then go() else table.insert(self.waiting, go) end
     return after
+end
+function promise:catch(bad) return self:next(nil, bad) end
+function promise.resolved(v)
+    local p = promise.new()
+    p:resolve(v)
+    return p
+end
+function promise.rejected(e)
+    local p = promise.new()
+    p:reject(e)
+    return p
+end
+function promise.all(list)
+    local p = promise.new()
+    if raw_type(list) ~= "table" then
+        p:reject("promise.all: table expected")
+        return p
+    end
+    local total = #list
+    if total == 0 then
+        p:resolve({})
+        return p
+    end
+    local results, remaining = {}, total
+    for i = 1, total do
+        local item = list[i]
+        if raw_type(item) == "table" and raw_type(item.next) == "function" then
+            item:next(function(v)
+                results[i] = v
+                remaining -= 1
+                if remaining == 0 then p:resolve(results) end
+            end, function(e)
+                p:reject(e)
+            end)
+        else
+            results[i] = item
+            remaining -= 1
+            if remaining == 0 then p:resolve(results) end
+        end
+    end
+    return p
 end
 function Citizen.Await(p)
     if p.state == 0 then
@@ -1149,6 +1228,11 @@ if SIDE_SERVER then
         local p = who(id)
         return if p and p.ping then p.ping else 0
     end
+    -- Whole seconds since they came in, as FiveM gives it.
+    function GetPlayerTimeOnline(id)
+        local p = who(id)
+        return if p and p.online then p.online else 0
+    end
     function DropPlayer(id, why) return sixm_kick(tonumber(id) or 0, why) end
     function IsPlayerAceAllowed(id) return sixm_admin(tonumber(id) or -1) end
     function IsPrincipalAceAllowed() return false end
@@ -1735,6 +1819,10 @@ do
         function IsDisabledControlJustPressed(group, control) return IsControlJustPressed(group, control) end
         function IsDisabledControlJustReleased(group, control) return IsControlJustReleased(group, control) end
         function IsDisabledControlReleased(group, control) return IsControlReleased(group, control) end
+        function GetControlNormal(group, control) return if IsControlPressed(group, control) then 1.0 else 0.0 end
+        function GetDisabledControlNormal(group, control) return GetControlNormal(group, control) end
+        function GetControlUnboundNormal(group, control) return GetControlNormal(group, control) end
+        function GetDisabledControlUnboundNormal(group, control) return GetControlNormal(group, control) end
 
         -- Turning a control off lasts a frame in FiveM, so scripts ask every
         -- frame: sixm's block is kept while they do and given back once they stop.
@@ -1883,7 +1971,10 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
     end
 end
 if game.IsEntityDead then
-    function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    -- The game's own dead-or-dying when the mod gives it; else dead.
+    if not game.IsPedDeadOrDying then
+        function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    end
     if game.PlayerPedId then
         function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
     end
@@ -1894,10 +1985,19 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
+    function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
+        return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)
+    end
+end
 if game.GetShapeTestResult then
     function GetShapeTestResult(ray)
         local state, hit, x, y, z, a, b, c, entity = game.GetShapeTestResult(ray)
         return state, hit, vector3(x, y, z), vector3(a, b, c), entity
+    end
+    function GetShapeTestResultIncludingMaterial(ray)
+        local state, hit, pos, up, entity = GetShapeTestResult(ray)
+        return state, hit, pos, up, 0, entity
     end
 end
 local POOLS = { CVehicle = "_vehicles", CPed = "_peds", CObject = "_objects" }
@@ -2055,6 +2155,41 @@ do
         function GetVehicleBodyHealth(veh)
             local h = if in_car(veh) then sixm_car.health() else nil
             return if h then h.body * 1000 else 1000.0
+        end
+    end
+
+    -- Doors: FiveM numbers them front left, front right, rear left, rear
+    -- right, hood, boot; sixm names them. The car you are in, or a shared
+    -- car by its network ID; another is said once.
+    if sixm_car and sixm_car.door then
+        local DOOR = { [0] = "front_left", "front_right", "rear_left", "rear_right", "hood", "boot" }
+        local function which(veh, what)
+            if in_car(veh) then return true, nil end
+            local id = if to_net and veh ~= nil and veh ~= 0 then to_net(veh) else 0
+            if id and id > 0 then return true, id end
+            in_car(veh, what)
+            return false
+        end
+        local function door(what, veh, index, open)
+            local name = DOOR[tonumber(index) or -1]
+            if not name then return end
+            local ok, id = which(veh, what)
+            if ok then sixm_car.door(id, name, open) end
+        end
+        function SetVehicleDoorOpen(veh, index) door("SetVehicleDoorOpen", veh, index, true) end
+        function SetVehicleDoorShut(veh, index) door("SetVehicleDoorShut", veh, index, false) end
+        function SetVehicleDoorsShut(veh)
+            for i = 0, 5 do door("SetVehicleDoorsShut", veh, i, false) end
+        end
+        if sixm_car.doors then
+            -- 1.0 for a door the game reads open, else 0.0: sixm tells open
+            -- from shut, not how far.
+            function GetVehicleDoorAngleRatio(veh, index)
+                local name = DOOR[tonumber(index) or -1]
+                local ok, id = which(veh)
+                local open = if name and ok then sixm_car.doors(id) else nil
+                return if open and table.find(open, name) then 1.0 else 0.0
+            end
         end
     end
 

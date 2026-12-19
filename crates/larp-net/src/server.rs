@@ -2468,6 +2468,11 @@ impl Handle {
         p.velocity.map(|v| (p.heading, v))
     }
 
+    /// How long player `id` has been in, since they were let in.
+    pub fn online(&self, id: u32) -> Option<Duration> {
+        hub(&self.hub).peers.get(&id).map(|p| p.admitted_at.elapsed())
+    }
+
     pub fn weapon(&self, id: u32) -> Option<u64> {
         hub(&self.hub).peers.get(&id).map(|p| p.weapon).filter(|w| *w != 0)
     }

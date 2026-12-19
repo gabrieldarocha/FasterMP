@@ -764,10 +764,17 @@ fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> R
 fn legacy_bundle(bundle: &Bundle, manifest: &Manifest, named: bool) -> Option<Bundle> {
     const OLD_MODEL_BYTES: usize = 2 * 1024 * 1024;
     let models: usize = manifest.models.iter().filter_map(|p| bundle.files.get(p)).map(String::len).sum();
-    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+    let prefix = sixm_script::model_picture::SIDECAR_PREFIX;
+    let has_pictures = bundle.files.keys().any(|p| p.starts_with(prefix));
+    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 && !has_pictures {
         return None;
     }
     let mut files = bundle.files.clone();
+    files.retain(|p, _| !p.starts_with(prefix));
+    if has_pictures && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+        let fallback = Bundle::new(&bundle.name, bundle.scripts.clone(), files.clone());
+        if fallback.size() <= larp_net::proto::LEGACY_BUNDLE { return Some(fallback); }
+    }
     let mut kept = sixm_script::content::Declared { maps: manifest.maps.clone(), models: Vec::new() };
     for p in &manifest.models {
         files.remove(p);
@@ -799,7 +806,10 @@ fn keyless_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
     let keys: std::collections::HashSet<_> = keyed.iter().map(|(_, key)| key.as_str()).collect();
     let mut files = bundle.files.clone();
     let mut kept = sixm_script::content::Declared { maps: Vec::new(), models: manifest.models.clone() };
-    for (p, _) in &keyed { files.remove(p); }
+    for (p, _) in &keyed {
+        files.remove(p);
+        files.remove(&sixm_script::model_picture::sidecar_for(p));
+    }
     kept.models.retain(|p| files.contains_key(p));
     for p in &manifest.maps {
         let Some(text) = files.get(p) else { continue };
@@ -838,7 +848,7 @@ fn client_bundle(
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
-    client_bundle_picked(name, dir, manifest, fx, convars).map(|(bundle, _)| bundle)
+    client_bundle_picked(name, dir, manifest, fx, convars, &mut Vec::new()).map(|(bundle, _)| bundle)
 }
 
 /// [`client_bundle`], with the donors it picked for named models (name -> key): nothing is
@@ -849,9 +859,10 @@ fn client_bundle_picked(
     manifest: &Manifest,
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
 ) -> Result<(Bundle, BTreeMap<String, u64>), String> {
     use sixm_script::nui;
-    let (models, names) = models::load(name, dir, manifest)?;
+    let (models, names) = models::load(name, dir, manifest, warnings)?;
     let mut files = maps::load(dir, manifest, &names)?;
     files.extend(models);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
@@ -869,6 +880,7 @@ fn client_bundle_picked(
             s.eq_ignore_ascii_case(nui::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::content::INDEX)
+                || s.to_ascii_lowercase().starts_with(sixm_script::model_picture::SIDECAR_PREFIX)
         })
     {
         return Err("reserved NUI metadata filename".into());
@@ -1799,7 +1811,11 @@ impl Host {
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
-            let (bundle, picks) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
+            let mut model_warnings = Vec::new();
+            let (bundle, picks) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public(), &mut model_warnings)?;
+            for warning in model_warnings {
+                self.say(format!("[{name}] warning: {warning}"));
+            }
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             vm.join(&self.calls);
@@ -2037,6 +2053,7 @@ impl Host {
                 with_weapon(&mut j, h.weapon(p.id));
                 with_motion(&mut j, h.motion(p.id));
                 with_ping(&mut j, h.ping(p.id));
+                with_online(&mut j, h.online(p.id));
                 j
             }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
@@ -2075,6 +2092,7 @@ impl Host {
                 with_weapon(&mut j, h.weapon(id));
                 with_motion(&mut j, h.motion(id));
                 with_ping(&mut j, h.ping(id));
+                with_online(&mut j, h.online(id));
                 sixm_script::to_lua(lua, &j)
             }
             None => Ok(Value::Nil),
@@ -2511,6 +2529,14 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
 fn with_ping(player: &mut Json, ping: Option<u32>) {
     if let Some(p) = ping {
         player["ping"] = Json::from(p);
+    }
+}
+
+/// `online`: whole seconds since the player was let in. Only `player` and
+/// `players` carry it.
+fn with_online(player: &mut Json, online: Option<std::time::Duration>) {
+    if let Some(d) = online {
+        player["online"] = Json::from(d.as_secs());
     }
 }
 

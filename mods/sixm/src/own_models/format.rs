@@ -39,6 +39,8 @@ pub struct Corner {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub rgba: [u8; 4],
+    /// Rebased UV from a repeating picture; never stored in v1 .s6mo.
+    pub uv: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +221,7 @@ fn read(bytes: &[u8], stock: &[Stock], collect: bool) -> Checked<Vec<Part>> {
                 position: r.vector()?,
                 normal: r.vector()?,
                 rgba: r.bytes()?,
+                uv: None,
             };
             check_corner(c, s)?;
             if collect {
@@ -277,6 +280,7 @@ mod tests {
             position,
             normal: [0., 0., 1.],
             rgba: [255, 25, 60, 255],
+            uv: None,
         });
         (
             stock,

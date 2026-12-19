@@ -4145,6 +4145,7 @@ fn server_scripts_read_heading_and_velocity() {
             local v = GetEntityVelocity(ped)
             print(('motion %s %s %s %s'):format(tostring(GetEntityHeading(ped)), tostring(v.x), tostring(GetEntitySpeed(ped)),
                 tostring(GetEntityHeading(GetPlayerPed(999)))))
+            print(('online %s %s'):format(tostring(GetPlayerTimeOnline(id) >= 1), tostring(GetPlayerTimeOnline(999))))
         end, true)
     "#).unwrap();
     let own_dir = own.0.join("motion");
@@ -4153,7 +4154,7 @@ fn server_scripts_read_heading_and_velocity() {
     std::fs::write(own_dir.join("server.luau"), r#"
         register_command("sixmmotion", function(_, args)
             local p = player(tonumber(args[1]))
-            print(`sixm {p.heading} {p.velocity.y}`)
+            print(`sixm {p.heading} {p.velocity.y} {p.online >= 1}`)
         end, { restricted = true })
     "#).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -4170,12 +4171,15 @@ fn server_scripts_read_heading_and_velocity() {
     while server.handle().motion(id).is_none() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Past a whole second since alice came in, for `online`.
+    std::thread::sleep(Duration::from_millis(1100));
     r.console(&format!("motion {id}"));
     r.console(&format!("sixmmotion {id}"));
     std::thread::sleep(Duration::from_millis(200));
     let said = lines.lock().unwrap().join("\n");
     assert!(said.contains("motion 90 3 5 0"), "{said}");
-    assert!(said.contains("sixm 90 4"), "{said}");
+    assert!(said.contains("sixm 90 4 true"), "{said}");
+    assert!(said.contains("online true 0"), "{said}");
     drop((a, r, own));
 }
 

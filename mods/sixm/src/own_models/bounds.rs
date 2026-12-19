@@ -196,6 +196,15 @@ fn shape_at<'a>(v: usize, shapes: &'a [Shape]) -> Option<&'a Shape> {
     shape_at_checked(v, shapes).flatten()
 }
 
+/// A stock model's info and loaded drawable (0, 0 when it isn't found or loaded): a few reads.
+pub(super) fn stock_drawable(base: usize, key: u64) -> (usize, usize) {
+    let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return (0, 0) };
+    match drawable_state(base, info) {
+        StockDrawable::Ready { drawable, .. } => (info, drawable),
+        _ => (info, 0),
+    }
+}
+
 /// Inspects a stock model's info and standalone `0xA` drawable, distinguishing not-yet-loaded
 /// drawables from non-`0xA` model types (e.g. fragment/breakable props) and table misses.
 pub(super) fn stock_drawable_state(base: usize, key: u64) -> StockDrawable {

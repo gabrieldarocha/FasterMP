@@ -775,6 +775,7 @@ mod tests {
                     position,
                     normal: [0., 0., 1.],
                     rgba: [0; 4],
+                    uv: None,
                 })
                 .to_vec(),
             triangles: vec![[0, 1, 2]],

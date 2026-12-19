@@ -9,6 +9,7 @@ mod format;
 mod grow;
 mod hook;
 mod keys;
+mod pictures;
 
 pub(crate) fn keyed_model_support() -> bool {
     keys::supported()
@@ -189,6 +190,7 @@ struct State {
     served: Vec<(String, Vec<Served>)>,
     /// The player's switch for the server's models (`models server off`).
     server_off: bool,
+    picture_routes: Vec<pictures::Route>,
     /// The loader wouldn't take the server's models (the hook isn't in): not tried again every
     /// tick, only once something changes (a resource starts or stops, `models server on`).
     stuck: bool,
@@ -203,11 +205,12 @@ static STATE: Mutex<State> = Mutex::new(State {
     from_server: false,
     served: Vec::new(),
     server_off: false,
+    picture_routes: Vec::new(),
     stuck: false,
     refreshed_owners: Vec::new(),
 });
 /// A part the server sent, its stock part, and its plan (made off the game's thread).
-type Served = (format::Part, Stock, Result<grow::Plan, &'static str>, Option<Own>);
+type Served = (format::Part, Stock, Result<grow::Plan, &'static str>, Option<Own>, Option<Arc<pictures::Source>>);
 /// A model under a key of its own ([`keys`]): (key, template key).
 type Own = (u64, u64);
 
@@ -310,7 +313,7 @@ fn local_work() {
             if !live() {
                 return Err("no longer wanted".into());
             }
-            parts.push((p.clone(), st, grow::plan(p), None));
+            parts.push((p.clone(), st, grow::plan(p), None, None));
             Ok(())
         });
         if live() {
@@ -335,7 +338,7 @@ fn take_local(m: &larp_mod_api::Mod, s: &mut State) {
         return m.log("models: yours were read, but the server's models, a watch or leaving free roam came first; models on again");
     }
     let mut lazy = swaps::Lazy::default();
-    for (p, st, plan, _) in &parts {
+    for (p, st, plan, _, _) in &parts {
         if let Err(e) = lazy.add_planned(p, *st, plan.clone(), None) {
             return m.log(&format!("models: yours can't be used: {e}"));
         }
@@ -382,19 +385,32 @@ fn current(owner: &str, n: u64) -> bool {
 /// What a resource's model files come to: parts with their plans, and what to log. None once
 /// `live` says the work is no longer wanted (asked before each file and each part).
 fn read_served(owner: &str, files: &[(String, String)], live: &dyn Fn() -> bool) -> Option<(Vec<Served>, Vec<String>)> {
+    use sixm_script::model_picture as pic;
     let (mut parts, mut said) = (Vec::new(), Vec::new());
+    let mut pictures = std::collections::BTreeMap::new();
     for (path, text) in files {
+        if path.starts_with(pic::SIDECAR_PREFIX) { continue; }
         if !live() {
             return None;
         }
         match sent(text) {
-            Ok((p, own)) if parts.len() + p.len() <= MAX_PARTS => {
+            Ok((mut p, own)) if parts.len() + p.len() <= MAX_PARTS => {
+                let sidecar = pic::sidecar_for(path);
+                let picture = if let Some((_, meta)) = files.iter().find(|(p, _)| *p == sidecar) {
+                    match picture_parts(&p, own, meta, &mut pictures) {
+                        Ok((grown, source)) => { p = grown; Some(source) }
+                        Err(e) => {
+                            said.push(format!("models: [{owner}] {path}: picture refused ({e}); keeping untextured geometry"));
+                            None
+                        }
+                    }
+                } else { None };
                 for (part, stock) in p {
                     if !live() {
                         return None;
                     }
                     let plan = grow::plan(&part);
-                    parts.push((part, stock, plan, own));
+                    parts.push((part, stock, plan, own, picture.clone()));
                 }
             }
             Ok(_) => said.push(format!("models: [{owner}] {path}: more than {MAX_PARTS} parts in all, left out")),
@@ -402,6 +418,59 @@ fn read_served(owner: &str, files: &[(String, String)], live: &dyn Fn() -> bool)
         }
     }
     Some((parts, said))
+}
+
+type ShapedParts = Vec<(format::Part, Stock)>;
+
+fn picture_parts(
+    original: &[(format::Part, Stock)], own: Option<Own>, meta: &str,
+    cache: &mut std::collections::BTreeMap<String, Arc<pictures::Source>>,
+) -> Result<(ShapedParts, Arc<pictures::Source>), String> {
+    use sixm_script::model_picture as pic;
+    use base64::Engine as _;
+    let (key, _) = own.ok_or("a picture needs a model key of its own")?;
+    if meta.len() > pic::MAX_SIDECAR_BYTES { return Err("picture sidecar exceeds its limit".into()); }
+    let data: pic::Sidecar = serde_json::from_str(meta).map_err(|e| e.to_string())?;
+    if key != data.key || data.uv.is_empty() || data.uv.len() > original.len() {
+        return Err("picture sidecar isn't for this model".into());
+    }
+    let mut parts = original.to_vec();
+    let mut seen = std::collections::BTreeSet::new();
+    for uv in data.uv {
+        if !seen.insert((uv.part,uv.lod)) { return Err("UV part listed twice".into()); }
+        let (part, _) = parts.iter_mut().find(|(p, _)| p.target.part == uv.part && p.target.lod == uv.lod)
+            .ok_or("UV names an unknown part")?;
+        if part.corners.len() != uv.uv.len() { return Err("UV count does not match the model".into()); }
+        let vertices: Vec<_> = part.corners.iter().zip(uv.uv).map(|(c, uv)| {
+            let [x,y,z] = c.position;
+            let [nx,ny,nz] = c.normal;
+            [x,y,z,nx,ny,nz,uv[0],uv[1]]
+        }).collect();
+        let (corners, faces) = pic::split(&vertices, &part.triangles)?;
+        part.corners = corners.into_iter().map(|[x,y,z,nx,ny,nz,u,v]| {
+            format::Corner { position: [x,y,z], normal: [nx,ny,nz], rgba: [255;4], uv: Some([u,v]) }
+        }).collect();
+        part.triangles = faces;
+        // Cluster and padded-corner limits also apply after the seam split.
+        grow::plan(part)?;
+    }
+    // Only the donor's blank padding parts may omit UV.
+    if parts.iter().any(|(p, _)| !seen.contains(&(p.target.part,p.target.lod))
+        && p.corners.iter().any(|c| c.position != [0.; 3])) {
+        return Err("UVs are missing on a nonblank part".into());
+    }
+    if data.png.len() > pic::MAX_PNG_BYTES.div_ceil(3)*4 { return Err("encoded PNG over the limit".into()); }
+    let png = base64::engine::general_purpose::STANDARD.decode(data.png).map_err(|e| e.to_string())?;
+    let digest = larp_net::update::sha256_hex(&png);
+    let source = match cache.get(&digest) {
+        Some(a) => a.clone(),
+        None => {
+            let a = Arc::new(pictures::Source::decode(digest.clone(), &png)?);
+            cache.insert(digest,a.clone());
+            a
+        }
+    };
+    Ok((parts,source))
 }
 
 /// The worker: takes the waiting jobs one by one, skipping any a newer ask replaced, and ends
@@ -503,6 +572,7 @@ fn off(s: &mut State) -> Result<(), String> {
     }
     s.capture = None;
     s.from_server = false;
+    s.picture_routes.clear();
     BUSY.store(!s.served.is_empty(), Release);
     Ok(())
 }
@@ -515,7 +585,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     match cmd {
         Command::Status => {
             return Ok(format!(
-                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}",
+                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}{}",
                 match (&s.active, s.from_server) {
                     (Some(_), true) => "on (the server's)",
                     (Some(_), false) => "on (yours)",
@@ -527,7 +597,8 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
                 hook::counts(),
                 slots::placed(),
                 s.active.as_ref().map(|x| x.status()).unwrap_or_default(),
-                served(&s)
+                served(&s),
+                pictures::status()
             ));
         }
         Command::Enable(false) => {
@@ -718,12 +789,16 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
         }
     }
     let active = allowed(m).then(|| s.active.clone()).flatten();
+    let routes = active.as_ref().map(|_| s.picture_routes.clone());
     drop(s);
     if !refreshed_owners.is_empty() {
         crate::map_objects::recreate_server_props_for(&refreshed_owners);
     }
     if let Some(a) = active {
         fit_bounds(m, a.as_ref());
+        if let Some(routes) = routes {
+            pictures::tick(&routes);
+        }
     }
 }
 
@@ -1047,6 +1122,7 @@ pub(super) fn stop() {
     // a timeout here can only concern the permanent pass-through stub.
     let _stub_idle = hook::stop();
     slots::unhook();
+    pictures::stop();
 }
 
 /// The maker for now (no maker tool yet): `OWN_MODELS_DIR=<folder with targets.json> cargo test -p sixm
@@ -1080,7 +1156,7 @@ mod maker {
                 let normal = n.map(|x| x / len);
                 let first = corners.len() as u32;
                 for position in tri {
-                    corners.push(Corner { position, normal, rgba: [230, 40, 160, 255] });
+                    corners.push(Corner { position, normal, rgba: [230, 40, 160, 255], uv: None });
                 }
                 triangles.push([first, first + 1, first + 2]);
             }
@@ -1163,7 +1239,7 @@ fn sent(text: &str) -> Result<(Vec<(format::Part, Stock)>, Option<Own>), String>
             corners: p
                 .corners
                 .iter()
-                .map(|c| format::Corner { position: [c[0], c[1], c[2]], normal: [c[3], c[4], c[5]], rgba: [255; 4] })
+                .map(|c| format::Corner { position: [c[0], c[1], c[2]], normal: [c[3], c[4], c[5]], rgba: [255; 4], uv: None })
                 .collect(),
             triangles: p.faces,
         };
@@ -1206,7 +1282,7 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
     let mut taken = Vec::new();
     let mut keyed = std::collections::BTreeMap::<u64, Vec<(&str, &Served)>>::new();
     for (owner, parts) in &s.served {
-        for part @ (p, st, plan, own) in parts {
+        for part @ (p, st, plan, own, _) in parts {
             if let Some((key, _)) = own {
                 keyed.entry(*key).or_default().push((owner, part));
                 continue;
@@ -1223,9 +1299,9 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
     }
     let mut staged = Vec::new();
     for (key, parts) in keyed {
-        let Some(&(owner, (_, _, _, Some((_, like))))) = parts.first() else { continue };
+        let Some(&(owner, (_, _, _, Some((_, like)), picture))) = parts.first() else { continue };
         let mut seen = Vec::new();
-        if parts.iter().any(|(o, (p, st, plan, own))| {
+        if parts.iter().any(|(o, (p, st, plan, own, _))| {
             let vertex = st.target.vertices;
             let conflict = *o != owner || *own != Some((key, *like)) || seen.contains(&vertex);
             seen.push(vertex);
@@ -1235,7 +1311,7 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
             continue;
         }
         let route = swaps::SlotRoute::default();
-        let complete = parts.into_iter().all(|(_, (p, st, plan, _))| {
+        let complete = parts.into_iter().all(|(_, (p, st, plan, _, _))| {
             lazy.add_planned(p, *st, plan.clone(), Some((key, route.clone()))).is_ok()
         });
         if complete {
@@ -1243,20 +1319,29 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
                 // A fresh route has never been bound.
                 let _ = route.set(slot);
             }
-            staged.push((owner, key, *like, route));
+            staged.push((owner, key, *like, route, picture.clone()));
         } else {
             m.log(&format!("models: [{owner}] {key:016x}: could not stage every part"));
         }
     }
     let a: Arc<dyn Live> = Arc::new(lazy);
+    // Even if the native key still exists from an older DLL, recover the
+    // process-wide picture receipts and leave its already bound view in place.
+    if staged.iter().any(|(_, _, _, _, picture)| picture.is_some()) {
+        pictures::prepare_store();
+    }
+    let mut picture_routes = Vec::new();
     match after_shape_hook(
         || hook::set(Some(a.clone() as Arc<dyn hook::Find>)),
         || {
             // make verifies the slot hook before calling the allocator. Each
             // reserved shape slot binds its route before the key is published.
-            for (owner, key, like, route) in staged {
-                if let Err(e) = keys::make(key, like, &route) {
-                    m.log(&format!("models: [{owner}] {key:016x}: {e}"));
+            for (owner, key, like, route, picture) in staged {
+                match keys::make(key, like, &route) {
+                    Ok(_) => {
+                        if let Some(picture) = picture { picture_routes.push((key, like, picture)); }
+                    }
+                    Err(e) => m.log(&format!("models: [{owner}] {key:016x}: {e}")),
                 }
             }
         },
@@ -1264,6 +1349,7 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
         Ok(()) => {
             s.active = Some(a);
             s.from_server = true;
+            s.picture_routes = picture_routes;
             s.stuck = false;
             BUSY.store(true, Release);
         }
@@ -1306,7 +1392,8 @@ fn refused_shape_hook_never_starts_key_registration() {
 /// `MAX_PARTS` parts per resource; a file that would pass that is left out whole.
 /// Read and planned by a worker thread, never on the game's: a large model takes a while. The
 /// tick takes the result up ([`take_ready`]) unless the resource changed or stopped meanwhile.
-pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &String)]) {
+pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &String)],
+    bundle: &std::collections::BTreeMap<String, String>) {
     if UNLOADING.load(Acquire) {
         return;
     }
@@ -1326,7 +1413,20 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
         done(if files.is_empty() { Vec::new() } else { vec![format!("models: [{owner}] not used: {most} running resources have models already")] });
         return;
     }
-    let job = (owner.clone(), n, files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect());
+    let mut input: Vec<_> = files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect();
+    let mut bytes = 0usize;
+    for (p, _) in files {
+        let path = sixm_script::model_picture::sidecar_for(p);
+        if let Some(text) = bundle.get(&path) {
+            if text.len() <= sixm_script::model_picture::MAX_SIDECAR_BYTES && bytes + text.len() <= MAX_BYTES {
+                bytes += text.len();
+                input.push((path, text.clone()));
+            } else {
+                m.log(&format!("models: [{owner}] {p}: picture is over the bundle limit"));
+            }
+        }
+    }
+    let job = (owner.clone(), n, input);
     if enqueue(&mut jobs, job).is_err() {
         drop(jobs);
         done(vec![format!("models: [{owner}] not used: {MOST_JOBS} resources' models are being read already; restart it to try again")]);
@@ -1379,7 +1479,7 @@ mod sent_tests {
     }
     #[test]
     fn a_shared_part_goes_by_name_whatever_order_the_work_ends_in() {
-        let parts = || super::sent(&data()).unwrap().0.into_iter().map(|(p, st)| { let plan = super::grow::plan(&p); (p, st, plan, None) }).collect::<Vec<_>>();
+        let parts = || super::sent(&data()).unwrap().0.into_iter().map(|(p, st)| { let plan = super::grow::plan(&p); (p, st, plan, None, None) }).collect::<Vec<_>>();
         let order = |first: &str, second: &str| {
             let mut served = Vec::new();
             super::place(&mut served, first.to_owned(), parts());

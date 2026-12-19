@@ -228,6 +228,9 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
         [0x42, 0x26, 0x21, 0x28, 0x28] => true,
         _ => return Err("the stock part has planes a grown part can't take"),
     };
+    if !textured && p.corners.iter().any(|c| c.uv.is_some()) {
+        return Err("textured corners require both stock UV planes");
+    }
     let n = plan.slots.len();
     if n < n0 {
         return Err("fewer corners than the stock part");
@@ -312,7 +315,11 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
         if textured {
             for (k, plane) in [stock_t3, stock_t4].into_iter().enumerate() {
                 let at = 128 + (16 + 4 * k) * n + 4 * slot;
-                out[at..at + 4].copy_from_slice(&stock_word(plane, closest)?.to_le_bytes());
+                let word = match p.corners[i as usize].uv {
+                    Some(uv) => sixm_script::model_picture::uv_word(uv),
+                    None => stock_word(plane, closest)?,
+                };
+                out[at..at + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
     }
@@ -572,6 +579,22 @@ mod tests {
         assert!(corners(&plan, &p, &other, box_stock()).is_err());
     }
 
+    #[test]
+    fn proved_uv_planes_use_our_corners_not_the_stock_words() {
+        let mut part = grid(10);
+        for c in &mut part.corners {
+            c.uv = Some([0.5, 1.]);
+        }
+        let plan = plan(&part).unwrap();
+        let n = plan.slots.len();
+        let out = corners(&plan, &part, &textured_stock(8), box_stock()).unwrap();
+        for i in 0..n {
+            assert_eq!(word(&out, 128 + 16 * n + 4 * i), Ok(0x2000_1000));
+            assert_eq!(word(&out, 128 + 20 * n + 4 * i), Ok(0x2000_1000));
+        }
+        assert!(corners(&plan, &part, &stock_corners(8), box_stock()).is_err());
+    }
+
     fn stock_triangles(n: u32) -> Vec<u8> {
         let mut b = Vec::new();
         for w in [0x8000_0001u32, 1, n, 0x1234_0000 | 3, 0, 0xAAAA, 0xBBBB, 0x0002_0100] {
@@ -593,7 +616,7 @@ mod tests {
         let mut corners = Vec::new();
         for i in 0..=w {
             for j in 0..=w {
-                corners.push(Corner { position: [i as f32 / w as f32, j as f32 / w as f32, 0.5], normal: [0., 0., 1.], rgba: [255; 4] });
+                corners.push(Corner { position: [i as f32 / w as f32, j as f32 / w as f32, 0.5], normal: [0., 0., 1.], rgba: [255; 4], uv: None });
             }
         }
         let mut triangles = Vec::new();
@@ -637,10 +660,10 @@ mod tests {
         // One corner in every triangle: its list is looked at past its taken triangles once, and
         // at most MOST_LOOKED of the rest per cluster, never all 60,000 again.
         let n = 60_000u32;
-        let mut corners = vec![Corner { position: [0., 0., 0.5], normal: [0., 0., 1.], rgba: [255; 4] }];
+        let mut corners = vec![Corner { position: [0., 0., 0.5], normal: [0., 0., 1.], rgba: [255; 4], uv: None }];
         for i in 0..=n {
             let a = i as f32 / n as f32 * std::f32::consts::TAU;
-            corners.push(Corner { position: [a.cos(), a.sin(), 0.5], normal: [0., 0., 1.], rgba: [255; 4] });
+            corners.push(Corner { position: [a.cos(), a.sin(), 0.5], normal: [0., 0., 1.], rgba: [255; 4], uv: None });
         }
         let triangles: Vec<[u32; 3]> = (1..=n).map(|i| [0, i, i + 1]).collect();
         let p = Part { target: box_stock().target, corners, triangles };

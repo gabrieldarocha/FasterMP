@@ -3320,7 +3320,7 @@ impl Runtime {
                 });
                 crate::map_objects::load(m, &name, maps);
                 #[cfg(windows)]
-                crate::own_models::serve(m, &name, &models);
+                crate::own_models::serve(m, &name, &models, &b.files);
                 #[cfg(not(windows))]
                 let _ = models;
                 let voice = name == larp_net::server::VOICE_RESOURCE;

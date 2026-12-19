@@ -76,7 +76,7 @@ admin as one short line), and only the player asked can settle their own move:
 the newest one, when they wait on a group's and a single one. Each game's
 first two refusals in a second count; the rest are dropped.
 
-A server player has `id`, `name`, `key`, `zone` and, when known, `fluxer`, `pos={x,y,z}`, `heading` (degrees, 0 to 360) and `velocity={x,y,z}` (m/s; both their vehicle's in one, from `player` and `players` only, as their game last said) and `car`: `{object, driver}` for the shared car their game says they are in (`driver` true while they drive it), or false for none. `car` is nil on older servers and in `player_joined`/`player_left`. `player(id)` and `players()` also carry `weapon`, the weapon in hand as 8 or more lower-case hex digits without a prefix (`"362c337e"`). The string matches the weapons resource’s names without converting a number. Bare hands are `"5595784f"`, not nil. It is what the player's game said in its last state, so it is a claim, not proof: their game can say any 64 bits, and nothing checks it against what they were given. It is absent before their first state, when their game did not know a weapon, and in the events' player records. Reading it costs a lookup and keeps nothing, so calling it every tick is fine. `player(id)` and `players()` also carry `ping`: the round trip between the server and that player's game, in whole milliseconds. It is the connection's own running estimate, the figure the server log's `lines:` entries show, taken from the replies the server already gets, not a number their game reports. Their game answers the server's packets at least every 2 seconds, so it is never much older than that and moves smoothly rather than jumping on one slow packet. It is absent in the events' player records. Reading it sends nothing and keeps nothing, so a script may read it every frame. `fluxer` is there only for a player signed in with a Fluxer account: `{id, username, name}`, where `id` is the account's id as text of digits (too long for a number), `username` its Fluxer username and `name` the name it shows. A player who is not signed in has no `fluxer`. It is the same account id the server checks for admin and bans (`fluxer:<id>`). Keep the key and the account private. IDs and zone numbers are unsigned 32-bit integers. Use the server's own checks for permissions and zone policy, not client UI.
+A server player has `id`, `name`, `key`, `zone` and, when known, `fluxer`, `pos={x,y,z}`, `heading` (degrees, 0 to 360) and `velocity={x,y,z}` (m/s; both their vehicle's in one, from `player` and `players` only, as their game last said) and `car`: `{object, driver}` for the shared car their game says they are in (`driver` true while they drive it), or false for none. `car` is nil on older servers and in `player_joined`/`player_left`. `player(id)` and `players()` also carry `weapon`, the weapon in hand as 8 or more lower-case hex digits without a prefix (`"362c337e"`). The string matches the weapons resource’s names without converting a number. Bare hands are `"5595784f"`, not nil. It is what the player's game said in its last state, so it is a claim, not proof: their game can say any 64 bits, and nothing checks it against what they were given. It is absent before their first state, when their game did not know a weapon, and in the events' player records. Reading it costs a lookup and keeps nothing, so calling it every tick is fine. `player(id)` and `players()` also carry `ping`: the round trip between the server and that player's game, in whole milliseconds. It is the connection's own running estimate, the figure the server log's `lines:` entries show, taken from the replies the server already gets, not a number their game reports. Their game answers the server's packets at least every 2 seconds, so it is never much older than that and moves smoothly rather than jumping on one slow packet. It is absent in the events' player records. Reading it sends nothing and keeps nothing, so a script may read it every frame. They also carry `online`, the whole seconds since the server let that player in; it too is absent in the events' player records. `fluxer` is there only for a player signed in with a Fluxer account: `{id, username, name}`, where `id` is the account's id as text of digits (too long for a number), `username` its Fluxer username and `name` the name it shows. A player who is not signed in has no `fluxer`. It is the same account id the server checks for admin and bans (`fluxer:<id>`). Keep the key and the account private. IDs and zone numbers are unsigned 32-bit integers. Use the server's own checks for permissions and zone policy, not client UI.
 
 | Function | Arguments | Result and limits | Example |
 |---|---|---|---|
@@ -579,6 +579,10 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 | `promise:resolve` | `value` | Void. First settlement wins. | `p:resolve(1)` |
 | `promise:reject` | `reason` | Void. First settlement wins. | `p:reject("closed")` |
 | `promise:next` | `good?, bad?` | New promise settled from chosen callback or passed through. | `p:next(print,print)` |
+| `promise:catch` | `bad` | New promise handling rejection (`p:next(nil, bad)`). | `p:catch(print)` |
+| `promise.resolved` | `value` | Already-resolved promise. | `promise.resolved(1)` |
+| `promise.rejected` | `reason` | Already-rejected promise. | `promise.rejected("err")` |
+| `promise.all` | `list` | Promise resolving to an array of all values, or rejecting on the first failure. | `promise.all({p1,p2})` |
 | `Citizen.Await` | `p` | Yield until settled, return value or raise rejection. | `Citizen.Await(p)` |
 | `AddEventHandler` | `name, fn` | Handler record for removal; local only unless network registered. | `AddEventHandler("ready",fn)` |
 | `RemoveEventHandler` | `handler` | Void. Remove matching callback. | `RemoveEventHandler(handler)` |
@@ -651,7 +655,7 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `PerformHttpRequest` | `url, cb?` | Void. No network; schedules `cb(0,nil,{})`. | `PerformHttpRequest("example.com",fn)` |
 | `joaat` | `text` | Signed 32-bit case-folded hash, not a FasterMP model ID. | `joaat("demo")` |
 | `GetHashKey` | `value` | Number unchanged, otherwise joaat of string form. | `GetHashKey("demo")` |
-| `json.encode` | `value` | JSON string, compatibility cleanup to 32 table levels. Nonfinite numbers become null. | `json.encode({n=1})` |
+| `json.encode` | `value, opts?` | JSON string, compatibility cleanup to 32 table levels. Nonfinite numbers become null. Optional `{indent = true, sort_keys = true}`. | `json.encode({n=1})` |
 | `json.decode` | `text` | Value or nil on failure; pure coordinate tables can become vectors. | `json.decode("[1]")` |
 | `msgpack.pack` | `value` | Both. MessagePack binary string for `nil`, booleans, numbers, strings, arrays and maps (up to 32 table levels). | `msgpack.pack({a=1})` |
 | `msgpack.unpack` | `data` | Both. Decoded value from a MessagePack string (up to 4 MiB); rejects 64-bit integers outside exact 53-bit precision (`±2^53`) and malformed input. | `msgpack.unpack(bytes)` |
@@ -705,6 +709,7 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `GetPlayerIdentifierByType` | `id, kind` | The first identifier of that kind (`"license"` or `"fluxer"`), or nil. | `GetPlayerIdentifierByType(id,"license")` |
 | `GetPlayerEndpoint` | `id` | Always empty string. | `GetPlayerEndpoint(id)` |
 | `GetPlayerPing` | `id` | Integer milliseconds: the round trip to that player, as `player(id).ping` gives it (the connection's running estimate, never more than a couple of seconds old). 0 for no such player. Reading it sends nothing and keeps nothing, so it is safe every frame. | `GetPlayerPing(id)` |
+| `GetPlayerTimeOnline` | `id` | Server. Whole seconds since that player was let in (`player(id).online`); 0 for no such player. | `GetPlayerTimeOnline(source)` |
 | `DropPlayer` | `id, why?` | Boolean kick result. | `DropPlayer(id,"Session ended")` |
 | `IsPlayerAceAllowed` | `id, permission?` | Admin boolean only, permission ignored. Use numeric player IDs. | `IsPlayerAceAllowed(id,"count")` |
 | `IsPrincipalAceAllowed` | `...` | Always false. | `IsPrincipalAceAllowed("group","count")` |
@@ -849,7 +854,9 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
 | `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |
 | `IsEntityDead` | `e, ignored?` | Boolean dead flag. | `IsEntityDead(e,false)` |
-| `IsPedDeadOrDying` | `ped, check?` | Client, alias of `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(),true)` |
+| `IsPedDeadOrDying` | `ped, ignored?` | Client. Boolean: the game's dead-or-dying for a ped (false for anything else or a handle that is gone); where the mod does not give it, `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(), true)` |
+| `IsPedRagdoll` | `ped` | Boolean: the ped is ragdolled (knocked over, falling). | `IsPedRagdoll(PlayerPedId())` |
+| `IsPedMale` | `ped` | Boolean: the game's male flag for a ped's model. | `IsPedMale(ped)` |
 | `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
@@ -867,6 +874,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
 | `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |
 | `GetVehicleBodyHealth` | `veh` | Client. 0 to 1000 as on FiveM, from `car.health().body`, for the car you are in (any seat); 1000 for any other car, whose body this game can't read. | `if GetVehicleBodyHealth(veh) < 300 then end` |
+| `SetVehicleDoorOpen` | `veh, door, loose?, instantly?` | Client. `car.door` with FiveM's numbering, 0 front left, 1 front right, 2 rear left, 3 rear right, 4 hood, 5 boot: for the car you are in, or a shared car by its network ID (`VehToNet`), with `car.door`'s rules (yours to set). Another car is left, said once in the console. | `SetVehicleDoorOpen(veh, 5, false, false)` |
+| `SetVehicleDoorShut` | `veh, door, instantly?` | Client. As `SetVehicleDoorOpen`, shut. | `SetVehicleDoorShut(veh, 5, false)` |
+| `SetVehicleDoorsShut` | `veh, instantly?` | Client. Shuts all six, as `SetVehicleDoorShut`. | `SetVehicleDoorsShut(veh, true)` |
+| `GetVehicleDoorAngleRatio` | `veh, door` | Client. 1.0 for a door `car.doors` reads open, else 0.0: open or shut, not how far. | `if GetVehicleDoorAngleRatio(veh, 5) > 0 then end` |
 | `FreezeEntityPosition` | `ped, frozen` | Client. Your own character only: `ped.set({frozen})`, held until set again or the resource stops. Another entity is left, said once in the console. | `FreezeEntityPosition(PlayerPedId(), true)` |
 | `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
 | `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
@@ -931,6 +942,8 @@ All five shape calls use the same approximate search, **including the radius slo
 | `StartShapeTestRay` | `x1,y1,z1,x2,y2,z2,radius,mask,e?` | Single-use numeric result ID; extra arguments ignored. | `StartShapeTestRay(0,0,0,0,10,0,1,2,e)` |
 | `StartShapeTestLosProbe` | `x1,y1,z1,x2,y2,z2,radius,mask,e?` | Single-use numeric result ID; extra arguments ignored. | `StartShapeTestLosProbe(0,0,0,0,10,0,1,2,e)` |
 | `GetShapeTestResult` | `ray` | Consumes ID. State (2 complete, 0 missing), hit integer 0/1, position vector3, fixed up vector, entity or 0. | `GetShapeTestResult(ray)` |
+| `StartShapeTestLosProbe` | `x1,y1,z1,x2,y2,z2,radius,mask,e?` | Single-use numeric result ID; extra arguments ignored (matches `StartShapeTestRay`). | `StartShapeTestLosProbe(0,0,0,0,10,0,1,2,e)` |
+| `GetShapeTestResultIncludingMaterial` | `ray` | Client, as `GetShapeTestResult` with `0` for material hash before entity. | `GetShapeTestResultIncludingMaterial(ray)` |
 
 ### Client changes and controls
 
@@ -991,6 +1004,10 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `IsControlJustReleased` | `group, control` | Boolean: that key went up, seen one frame after. | `IsControlJustReleased(0, 38)` |
 | `IsControlReleased` | `group, control` | Boolean: not `IsControlPressed`. | `IsControlReleased(0, 38)` |
 | `IsDisabledControlPressed` | `group, control` | As `IsControlPressed`. | `IsDisabledControlPressed(0, 24)` |
+| `GetControlNormal` | `group, control` | `1.0` when `IsControlPressed` is true, else `0.0` (keyboard controls only). | `GetControlNormal(0, 38)` |
+| `GetDisabledControlNormal` | `group, control` | As `GetControlNormal`. | `GetDisabledControlNormal(0, 24)` |
+| `GetControlUnboundNormal` | `group, control` | As `GetControlNormal`. | `GetControlUnboundNormal(0, 38)` |
+| `GetDisabledControlUnboundNormal` | `group, control` | As `GetControlNormal`. | `GetDisabledControlUnboundNormal(0, 24)` |
 | `IsDisabledControlJustPressed` | `group, control` | As `IsControlJustPressed`. | `IsDisabledControlJustPressed(0, 38)` |
 | `IsDisabledControlJustReleased` | `group, control` | As `IsControlJustReleased`. | `IsDisabledControlJustReleased(0, 38)` |
 | `IsDisabledControlReleased` | `group, control` | As `IsControlReleased`. | `IsDisabledControlReleased(0, 38)` |

@@ -119,6 +119,17 @@ fn bind(route: &super::swaps::SlotRoute, slot: (u8, u32)) -> Result<(), String> 
     route.set(slot).map_err(|_| "the shape route was already bound".into())
 }
 
+/// Load from our published, currently resolved drawable slot. No fragment
+/// or unknown key participates in the private shader-layout contract.
+pub(super) fn owned_drawable(base: usize, (kind, slot): (u8, u32)) -> Option<usize> {
+    if kind != 2 { return None; }
+    let store = base.checked_add(DRAWABLE_STORE)?;
+    if slot >= at::<u32>(store + 0x44).ok()? { return None; }
+    let table = at::<usize>(store + 0x38).ok()?;
+    let d = at::<usize>(table.checked_add(slot as usize * 8)?).ok()?;
+    (d > 0x10000 && d.is_multiple_of(8) && d.checked_add(0x8c8).is_some()).then_some(d)
+}
+
 /// The keys made this session.
 pub(super) fn made() -> usize {
     MADE.lock()

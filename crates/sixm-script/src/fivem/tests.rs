@@ -115,9 +115,16 @@ fn vm_with(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>, 
     (vm, said)
 }
 
+/// The frames [`run_for`] runs at the least.
+const FEWEST_FRAMES: u32 = 3;
+
+/// Frames for `ms` of wall time, and never fewer than [`FEWEST_FRAMES`]: a
+/// busy machine can let a few milliseconds pass in one frame, and a test
+/// that waits for "the next frame" must see it.
 fn run_for(vm: &Vm, ms: u64) -> Vec<String> {
-    let (start, mut errors) = (Instant::now(), Vec::new());
-    while start.elapsed() < Duration::from_millis(ms) {
+    let (start, mut errors, mut frames) = (Instant::now(), Vec::new(), 0);
+    while frames < FEWEST_FRAMES || start.elapsed() < Duration::from_millis(ms) {
+        frames += 1;
         errors.extend(vm.fire("tick", &[]));
         errors.extend(vm.tick());
         std::thread::sleep(Duration::from_millis(1));
@@ -1502,7 +1509,8 @@ waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
-car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end }
+car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end,
+    door = function(...) __log("car.door", ...) return true end, doors = function(id) return if id == nil then open_doors or {} else { "boot" } end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
@@ -1604,6 +1612,35 @@ fn ped_holds_go_through_sixms_ped_functions() {
             ("ped.set".into(), vec![json!({"invincible": true})]),
             ("ped.set".into(), vec![json!({"invincible": false})]),
             ("ped.face".into(), vec![json!(90.5)]),
+        ]
+    );
+}
+
+/// FiveM's door numbers reach `car.door` as sixm's names, for the car the
+/// player is in or a shared car by its network ID; another car is left.
+#[test]
+fn doors_go_through_sixms_car_door() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, open_doors = 33, { "front_right", "hood" }
+        SetVehicleDoorOpen(33, 1, false, false)
+        SetVehicleDoorShut(33, 2, false)
+        SetVehicleDoorOpen(22, 5, false, false)
+        SetVehicleDoorOpen(44, 0)
+        SetVehicleDoorOpen(33, 9)
+        got = { GetVehicleDoorAngleRatio(33, 1), GetVehicleDoorAngleRatio(33, 0), GetVehicleDoorAngleRatio(22, 5), GetVehicleDoorAngleRatio(44, 4) }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([1, 0, 1, 0]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.door".into(), vec![Json::Null, json!("front_right"), json!(true)]),
+            ("car.door".into(), vec![Json::Null, json!("rear_left"), json!(false)]),
+            ("car.door".into(), vec![json!(900), json!("boot"), json!(true)]),
         ]
     );
 }
@@ -1812,6 +1849,12 @@ fn controls_are_their_keyboard_keys() {
     shut();
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), both, "no second release");
+
+    press("e");
+    assert_eq!(
+        vm.eval("return { GetControlNormal(0, 38), GetDisabledControlNormal(0, 38), GetControlUnboundNormal(0, 38), GetDisabledControlUnboundNormal(0, 38), GetControlNormal(0, 24), GetDisabledControlNormal(0, 999) }").unwrap(),
+        json!([1, 1, 1, 1, 0, 0])
+    );
 }
 
 /// `DrawMarker`, called each frame, keeps sixm's markers: the same ones again
@@ -2021,6 +2064,94 @@ fn cloud_posix_utc_and_local_time_return_valid_components() {
     );
 }
 
+#[test]
+fn shape_test_los_probe_and_material_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                StartShapeTestRay = function(x1, y1, z1, x2, y2, z2, radius, mask, e)
+                    return if radius == 0.25 and mask == 2 and e == 7 then 42 else 0
+                end,
+                GetShapeTestResult = function(ray)
+                    if ray == 42 then return 2, 1, 10, 20, 30, 0, 0, 1, 99 end
+                    return 0, 0, 0, 0, 0, 0, 0, 1, 0
+                end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ray = StartShapeTestLosProbe(0, 0, 0, 10, 20, 30, 0.25, 2, 7)
+            local state, hit, pos, up, mat, ent = GetShapeTestResultIncludingMaterial(ray)
+            return { ray, state, hit, pos.x, pos.y, pos.z, up.z, mat, ent }
+            "#
+        )
+        .unwrap(),
+        json!([42, 2, 1, 10, 20, 30, 1, 0, 99])
+    );
+}
+
+#[test]
+fn promise_all_catch_and_json_encode_options() {
+    let (vm, _) = vm(true, &Info::default());
+    vm.load_fivem(
+        "promise_test.lua",
+        r#"
+        local p1 = promise.resolved("a")
+        local p2 = promise.new()
+        SetTimeout(5, function() p2:resolve("b") end)
+        local all_res
+        promise.all({ p1, p2, "c" }):next(function(v) all_res = v end)
+
+        local caught
+        promise.rejected("boom"):catch(function(err) caught = err end)
+
+        local empty_ok
+        promise.all({}):next(function(v) empty_ok = (#v == 0) end)
+
+        local reject_err
+        promise.all({ promise.resolved(1), promise.rejected("bad") }):catch(function(e) reject_err = e end)
+
+        CreateThread(function()
+            Wait(25)
+            local pretty = json.encode({ b = 2, a = { 1, 2 } }, { indent = true, sort_keys = true })
+            local sorted = json.encode({ b = 2, a = 1 }, { sort_keys = true })
+            local empty_same = json.encode({}, { indent = true }) == json.encode({})
+            local nan_fmt = json.encode({ x = 0/0 }, { indent = true }) == "{\n  \"x\": null\n}"
+            local deep = {}
+            local cur = deep
+            for _ = 1, 33 do cur.n = {}; cur = cur.n end
+            local plain_ok = pcall(json.encode, deep)
+            local fmt_ok = pcall(json.encode, deep, { indent = true, sort_keys = true })
+            RESULT = {
+                all_res[1],
+                all_res[2],
+                all_res[3],
+                caught,
+                empty_ok,
+                reject_err,
+                pretty == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": 2\n}",
+                sorted == "{\"a\":1,\"b\":2}",
+                empty_same,
+                nan_fmt,
+                plain_ok,
+                fmt_ok,
+            }
+        end)
+        "#,
+    )
+    .unwrap();
+    run_for(&vm, 60);
+    assert_eq!(
+        vm.eval("return RESULT").unwrap(),
+        json!(["a", "b", "c", "boom", true, "bad", true, true, true, true, false, false])
+    );
+}
 
 #[test]
 fn register_client_event_and_ped_player_dead_aliases() {
@@ -2048,4 +2179,19 @@ fn register_client_event_and_ped_player_dead_aliases() {
     )
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
+}
+
+/// Where the mod gives the game's own `IsPedDeadOrDying` (dying counts), the
+/// dead-only alias does not replace it.
+#[test]
+fn the_games_dead_or_dying_wins_over_the_alias() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function() return false end, IsPedDeadOrDying = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
