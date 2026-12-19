@@ -285,6 +285,8 @@ impl Pending {
 #[derive(Default)]
 struct Lifecycle {
     sent: u64,
+    /// `CREATE_OBJECT` gave no reply: looked for like a sent one, never sent again.
+    uncertain: u64,
     found: u64,
     height_found: u64,
     late_found: u64,
@@ -792,8 +794,8 @@ pub(crate) fn headroom_status() -> String {
     with(|p| {
         let l = &p.lifecycle;
         let asked = p.entries.iter().filter(|e| matches!(e.state, State::Asked(_))).count();
-        format!("; script-entity tracker {tracker}; map objects shown={} waiting for rows={} leaving={} asked={asked} late={}{census}; map lifecycle sent={} found={} height_found={} late_found={} late_expired={} disappeared={} lost={}",
-            p.shown, p.waiting_rows, p.pending_deletes.len(), p.late.len(), l.sent,
+        format!("; script-entity tracker {tracker}; map objects shown={} waiting for rows={} leaving={} asked={asked} late={}{census}; map lifecycle sent={} uncertain={} found={} height_found={} late_found={} late_expired={} disappeared={} lost={}",
+            p.shown, p.waiting_rows, p.pending_deletes.len(), p.late.len(), l.sent, l.uncertain,
             l.found, l.height_found, l.late_found, l.late_expired, l.disappeared, l.lost)
     })
 }
@@ -844,9 +846,12 @@ fn prepare_solid_default(m: &Mod, s: &Spec) -> crate::own_models::SolidStatus {
 enum AskOutcome {
     /// `CREATE_OBJECT` ran and the entry transitioned to `State::Asked`.
     Asked,
-    /// Collision installation or `CREATE_OBJECT` is transiently pending: stay in `State::Loading`.
+    /// `CREATE_OBJECT` gave no reply: it may still have made the object, so the entry is
+    /// `State::Asked` too and is looked for, never asked for again (lost after [`LOST_AFTER`]).
+    Uncertain,
+    /// Collision installation is transiently pending: stay in `State::Loading`.
     Pending,
-    /// Timed out waiting for collision or `CREATE_OBJECT`, or refused unverified keyed model: moved to `State::Wait`.
+    /// Timed out waiting for collision, or refused unverified keyed model: moved to `State::Wait`.
     TimedOut,
 }
 
@@ -889,17 +894,12 @@ fn try_ask_entry(
     } else {
         SolidState::NotRequested
     };
-    if !create_object(m, &spec) {
-        entry.solid_state = solid_state;
-        if now.duration_since(load_since) > LOAD_FOR {
-            entry.state = State::Wait(now + RETRY_AFTER);
-            return AskOutcome::TimedOut;
-        }
-        return AskOutcome::Pending;
-    }
+    // A create is never repeated: one without a reply may have made its object all the same,
+    // and a second would leave the first holding a script-entity row for good.
+    let dispatched = create_object(m, &spec);
     entry.solid_state = solid_state;
     entry.state = State::Asked(Pending::new(now, height));
-    AskOutcome::Asked
+    if dispatched { AskOutcome::Asked } else { AskOutcome::Uncertain }
 }
 
 fn closest(m: &Mod, model: u64, pos: Vector3, radius: f32) -> Option<Guid> {
@@ -1305,6 +1305,10 @@ fn ask_loaded(
                 p.lifecycle.sent = p.lifecycle.sent.saturating_add(1);
                 LoadedStep::Asked
             }
+            AskOutcome::Uncertain => {
+                p.lifecycle.uncertain = p.lifecycle.uncertain.saturating_add(1);
+                LoadedStep::Asked
+            }
             AskOutcome::Pending => LoadedStep::Busy,
             AskOutcome::TimedOut => LoadedStep::Wait,
         },
@@ -1455,8 +1459,8 @@ fn look_with(
                     deleting.push((guid, e.spec.model));
                 }
                 // An object may still turn up for it: it's deleted then.
-                State::Asked(_) => {
-                    late.push((e.spec, now));
+                State::Asked(r) => {
+                    late.push((e.spec, r.since));
                     models.push(e.spec.model);
                 }
                 State::Loading(_) => models.push(e.spec.model),
@@ -2115,8 +2119,8 @@ fn model_in_use(p: &Placer, model: u64, skip: Option<usize>) -> bool {
 fn retire_entry_state(p: &mut Placer, state: State, spec: Spec, now: Instant) {
     match state {
         State::Shown { guid, .. } => queue_delete(&mut p.pending_deletes, guid, spec.model, now),
-        State::Asked(_) => {
-            push_late(&mut p.late, spec, now);
+        State::Asked(r) => {
+            push_late(&mut p.late, spec, r.since.min(now));
             queue_unload(&mut p.pending_unloads, spec.model, now);
         }
         State::Loading(_) => queue_unload(&mut p.pending_unloads, spec.model, now),
@@ -2497,8 +2501,8 @@ pub fn clear_server_props(m: &Mod) {
             any = true;
             match e.state {
                 State::Shown { guid, .. } => guids.push((guid, e.spec.model)),
-                State::Asked(_) => {
-                    late.push((e.spec, now));
+                State::Asked(r) => {
+                    late.push((e.spec, r.since.min(now)));
                     models.push(e.spec.model);
                 }
                 State::Loading(_) => models.push(e.spec.model),
@@ -2633,8 +2637,8 @@ fn take_all_for_cleanup(p: &mut Placer, now: Instant) -> UnloadSurvivors {
     }
     let mut late = std::mem::take(&mut p.late);
     for e in &p.entries {
-        if matches!(e.state, State::Asked(_)) {
-            push_late(&mut late, e.spec, now);
+        if let State::Asked(r) = e.state {
+            push_late(&mut late, e.spec, r.since.min(now));
         }
     }
     let unload_handoff = p.unload_handoff.take();
@@ -4452,6 +4456,64 @@ mod tests {
     }
 
     #[test]
+    fn a_create_that_turns_up_out_of_range_or_after_its_entry_went_is_deleted() {
+        use native_harness::{EntityInfo, HOST, MockHost, with_mock};
+        let now = Instant::now();
+        let model = 0x5252;
+        let m = with_mock(MockHost::default());
+        let spec = Spec::new(model, [5.0, 0.0, 0.0], [0.0; 3], false, true, 50.0).unwrap();
+
+        // Asked, then the player walks off: the object that turns up is the original one, and goes.
+        let mut p = Placer::default();
+        p.set_server_prop("res", 1, spec, now).unwrap();
+        index(&mut p);
+        look_with(&m, &mut p, now, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        assert!(matches!(p.entries[0].state, State::Asked(_)));
+        let g = Guid { low: 0x52_0001, high: 98 };
+        HOST.with_borrow_mut(|h| {
+            h.player_pos = [500.0, 0.0, 0.0];
+            h.entities.insert((g.low, g.high), EntityInfo::owned(model, [5.0, 0.0, 1.5]));
+            h.closest = Some((g.low, g.high));
+        });
+        look_with(&m, &mut p, now + Duration::from_secs(10), &[], |_, _| crate::own_models::SolidStatus::Ready);
+        assert_eq!(p.entries[0].state, State::Away);
+        assert_eq!(p.pending_deletes.iter().map(|d| d.guid).collect::<Vec<_>>(), vec![g]);
+        assert_eq!(p.lifecycle.late_found, 1);
+
+        // Asked, then its prop is removed: kept as late from its create's time and deleted when
+        // it turns up; past LOST_AFTER from the create it is given up and holds no admission.
+        HOST.with_borrow_mut(|h| {
+            h.player_pos = [0.0; 3];
+            h.closest = None;
+        });
+        let mut p = Placer::default();
+        p.set_server_prop("res", 2, spec, now).unwrap();
+        p.set_server_prop("res", 3, Spec::new(model, [5.0, 40.0, 0.0], [0.0; 3], false, true, 50.0).unwrap(), now).unwrap();
+        index(&mut p);
+        look_with(&m, &mut p, now, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        assert!(p.entries.iter().all(|e| matches!(e.state, State::Asked(_))));
+        let t = now + Duration::from_secs(20);
+        assert!(p.remove_server_prop(2, t));
+        assert_eq!(p.late.len(), 1);
+        assert_eq!(p.late[0].1, now, "late from when it was asked for, not when it went");
+        let g2 = Guid { low: 0x52_0002, high: 98 };
+        HOST.with_borrow_mut(|h| {
+            h.entities.insert((g2.low, g2.high), EntityInfo::owned(model, [5.0, 0.0, 0.0]));
+            h.closest = Some((g2.low, g2.high));
+        });
+        look_with(&m, &mut p, t + LOOK_EVERY, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        assert!(p.late.is_empty());
+        assert!(p.pending_deletes.iter().any(|d| d.guid == g2), "deleted through the delete queue");
+
+        // The other create never turns up: lost after LOST_AFTER, and its admission is given back.
+        HOST.with_borrow_mut(|h| h.closest = None);
+        look_with(&m, &mut p, now + LOST_AFTER, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        assert_eq!(p.entries[0].state, State::Lost);
+        assert_eq!(p.lifecycle.lost, 1);
+        assert!(p.late.is_empty());
+    }
+
+    #[test]
     fn a_shown_object_stays_a_little_beyond_its_distance() {
         assert!(in_reach(100.0, 100.0, false));
         assert!(!in_reach(101.0, 100.0, false));
@@ -4753,6 +4815,8 @@ mod tests {
             pub(super) fail_natives: HashSet<u64>,
             pub(super) fail_counts: HashMap<u64, usize>,
             pub(super) delete_immediately: bool,
+            /// What GET_CLOSEST_OBJECT_OF_TYPE answers (none when unset).
+            pub(super) closest: Option<(u64, u64)>,
             pub(super) calls: Vec<u64>,
             pub(super) logs: Vec<String>,
         }
@@ -4765,6 +4829,7 @@ mod tests {
                     fail_natives: HashSet::new(),
                     fail_counts: HashMap::new(),
                     delete_immediately: false,
+                    closest: None,
                     calls: Vec::new(),
                     logs: Vec::new(),
                 }
@@ -4822,7 +4887,15 @@ mod tests {
                     },
                     n::REQUEST_MODEL => {}
                     n::IS_MODEL_A_PED | n::IS_MODEL_A_VEHICLE => unsafe { out.write(0); },
-                    n::GET_CLOSEST_OBJECT_OF_TYPE => {}
+                    n::GET_CLOSEST_OBJECT_OF_TYPE => {
+                        if let Some((low, high)) = h.closest {
+                            unsafe {
+                                out.write(low);
+                                out.add(1).write(high);
+                            }
+                        }
+                    }
+                    n::GET_ENTITY_ATTACHED_TO => {}
                     n::DOES_ENTITY_EXIST => {
                         let exists = h.entities.get(&guid_key(args)).is_some_and(|e| e.exists);
                         unsafe { out.write(u64::from(exists)); }
@@ -5234,14 +5307,23 @@ mod tests {
         assert_eq!(p_ref.entries[0].state, State::Away);
         assert_eq!(p_ref.entries[0].solid_state, SolidState::NotRequested);
 
-        // CREATE_OBJECT transient failure preserves SolidState::Ready instead of misreporting Pending.
+        // CREATE_OBJECT without a reply may have made the object: it is looked for as asked
+        // (SolidState::Ready kept) and never sent a second time.
         HOST.with_borrow_mut(|h| h.fail_natives.insert(n::CREATE_OBJECT));
         let mut p_create_fail = Placer::default();
         p_create_fail.set_server_prop("roadblocks", 3, solid_spec, now).unwrap();
         index(&mut p_create_fail);
         look_with(&m, &mut p_create_fail, now, &[], |_, _| crate::own_models::SolidStatus::Ready);
-        assert!(matches!(p_create_fail.entries[0].state, State::Loading(_)));
+        assert!(matches!(p_create_fail.entries[0].state, State::Asked(_)));
         assert_eq!(p_create_fail.entries[0].solid_state, SolidState::Ready);
+        assert_eq!(p_create_fail.lifecycle.uncertain, 1);
+        HOST.with_borrow_mut(|h| {
+            h.fail_natives.remove(&n::CREATE_OBJECT);
+            h.calls.clear();
+        });
+        look_with(&m, &mut p_create_fail, now + LOAD_FOR + LOOK_EVERY, &[], |_, _| crate::own_models::SolidStatus::Ready);
+        assert!(matches!(p_create_fail.entries[0].state, State::Asked(_)));
+        assert!(!HOST.with_borrow(|h| h.calls.contains(&n::CREATE_OBJECT)), "never created twice");
     }
 
     #[test]
