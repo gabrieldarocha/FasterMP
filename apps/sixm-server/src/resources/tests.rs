@@ -3598,20 +3598,51 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Atomically created (`mkdir` fails if pre-existing) temporary directory owned
+/// solely by the current test, removed recursively only on drop.
+struct OwnedTempDir(std::path::PathBuf);
+
+impl OwnedTempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for _ in 0..64 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("failed to create owned temp dir {}: {e}", path.display()),
+            }
+        }
+        panic!("could not allocate unique temp dir with prefix {prefix}");
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_legacy_clients() {
+    let root = OwnedTempDir::new("sixm-srv-props");
     let rt = tokio::runtime::Runtime::new().unwrap();
     let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
     let server = rt.block_on(start(options, |_| {})).unwrap();
-    let root = std::env::temp_dir().join(format!(
-        "sixm-srv-props-{}-{}",
-        std::process::id(),
-        server.addr.port()
-    ));
-    let res_a = root.join("roadblocks");
-    let res_b = root.join("other");
-    std::fs::create_dir_all(&res_a).unwrap();
-    std::fs::create_dir_all(&res_b).unwrap();
+    let res_a = root.path().join("roadblocks");
+    let res_b = root.path().join("other");
+    std::fs::create_dir(&res_a).unwrap();
+    std::fs::create_dir(&res_b).unwrap();
     std::fs::write(res_a.join("resource.toml"), r#"server_scripts = ["server.luau"]"#).unwrap();
     std::fs::write(
         res_a.join("server.luau"),
@@ -3653,7 +3684,7 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
 
     let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let sink = lines.clone();
-    let host = Resources::start(&server, root.clone(), Admins::default(), move |line| {
+    let host = Resources::start(&server, root.path().to_path_buf(), Admins::default(), move |line| {
         sink.lock().unwrap().push(line);
     });
     assert!(host.console("resources").contains("roadblocks"));
@@ -3670,7 +3701,7 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
     };
 
     // Modern PC game joins in zone 0: receives late-join snapshot with ONLY the global prop (not zone 7).
-    let alice = Client::connect_game(&addr, "alice", Identity::generate().unwrap(), None, Some(larp_net::BUILD), false, root.join("cache-alice")).unwrap();
+    let alice = Client::connect_game(&addr, "alice", Identity::generate().unwrap(), None, Some(larp_net::BUILD), false, root.path().join("cache-alice")).unwrap();
     // Non-game client (e.g. PS5 bridge via connect_build) and bot without SCRIPT_PROPS receive zero sixm:props1 messages.
     let bridge = Client::connect(&addr, "bridge", Identity::generate().unwrap()).unwrap();
     let legacy = Client::connect_bot(&addr, "legacy", Identity::generate().unwrap()).unwrap();
@@ -3825,21 +3856,17 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
     bridge.close();
     legacy.close();
     drop(host);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn server_props_resolve_named_own_models_from_resource() {
+    let root = OwnedTempDir::new("sixm-srv-named-props");
     let rt = tokio::runtime::Runtime::new().unwrap();
     let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
     let server = rt.block_on(start(options, |_| {})).unwrap();
-    let root = std::env::temp_dir().join(format!(
-        "sixm-srv-named-props-{}-{}",
-        std::process::id(),
-        server.addr.port()
-    ));
-    let res = root.join("cones_named_test");
-    std::fs::create_dir_all(res.join("models")).unwrap();
+    let res = root.path().join("cones_named_test");
+    std::fs::create_dir(&res).unwrap();
+    std::fs::create_dir(res.join("models")).unwrap();
     std::fs::write(
         res.join("models/cone.model.json"),
         r#"{"version":1,"name":"road_cone","parts":[{"corners":[[0,0,0,0,0,1],[0.5,0,0,0,0,1],[0,0.5,0.8,0,0,1]],"faces":[[0,1,2]]}]}"#,
@@ -3862,7 +3889,7 @@ fn server_props_resolve_named_own_models_from_resource() {
 
     let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let sink = lines.clone();
-    let host = Resources::start(&server, root.clone(), Admins::default(), move |line| {
+    let host = Resources::start(&server, root.path().to_path_buf(), Admins::default(), move |line| {
         sink.lock().unwrap().push(line);
     });
     assert!(host.console("resources").contains("cones_named_test"));
@@ -3879,7 +3906,7 @@ fn server_props_resolve_named_own_models_from_resource() {
         None,
         Some(larp_net::BUILD),
         false,
-        root.join("cache-alice"),
+        root.path().join("cache-alice"),
         true,
     )
     .unwrap();
@@ -3890,7 +3917,7 @@ fn server_props_resolve_named_own_models_from_resource() {
         None,
         Some(larp_net::BUILD),
         false,
-        root.join("cache-bob"),
+        root.path().join("cache-bob"),
     )
     .unwrap();
     let mut found = None;
@@ -3924,5 +3951,4 @@ fn server_props_resolve_named_own_models_from_resource() {
     alice.close();
     bob_unkeyed.close();
     drop(host);
-    let _ = std::fs::remove_dir_all(root);
 }

@@ -1736,10 +1736,37 @@ mod tests {
 
     #[test]
     fn emit_to_viewer_guards_session_zone_and_feature() {
+        struct OwnedTempDir(std::path::PathBuf);
+        impl OwnedTempDir {
+            fn new(prefix: &str) -> Self {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let base = std::env::temp_dir();
+                let pid = std::process::id();
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                for _ in 0..64 {
+                    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let path = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => return Self(path),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("failed to create owned temp dir {}: {e}", path.display()),
+                    }
+                }
+                panic!("could not allocate unique temp dir with prefix {prefix}");
+            }
+        }
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let (_rt, server, addr) = serve();
         let handle = server.handle();
-        let cache = std::env::temp_dir().join(format!("sixm-emit-viewer-{}", std::process::id()));
-        let game = Client::connect_game(&addr, "game", Identity::generate().unwrap(), None, Some(BUILD), false, cache).unwrap();
+        let cache = OwnedTempDir::new("sixm-emit-viewer");
+        let game = Client::connect_game(&addr, "game", Identity::generate().unwrap(), None, Some(BUILD), false, cache.0.clone()).unwrap();
         let bridge = Client::connect_build(&addr, "bridge", Identity::generate().unwrap(), None, Some(BUILD)).unwrap();
         let gid = id_of(&game);
         let bid = id_of(&bridge);
