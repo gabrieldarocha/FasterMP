@@ -45,7 +45,10 @@ pub(super) fn resolve_model(
         .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|s| u64::from_str_radix(s, 16).ok());
     match hash {
-        Some(h) if h != 0 => Ok((h, false)),
+        Some(h) if h != 0 && (h >> 48) != 0x5a5a => Ok((h, false)),
+        Some(h) if h != 0 => Err(
+            "keyed custom models must be passed by name from this resource, not as a raw 0x5a5a hash",
+        ),
         _ => Err(
             "model must be a nonzero 0x + 16 hex digit string, or a model name of this resource",
         ),
@@ -551,12 +554,13 @@ mod tests {
 
     #[test]
     fn resolves_hex_and_named_models_strictly() {
-        let picks = BTreeMap::from([("road_cone".to_owned(), 0x0000_0000_0000_00b2u64)]);
-        assert_eq!(resolve_model("road_cone", &picks), Ok((0xb2, true)));
+        let picks = BTreeMap::from([("road_cone".to_owned(), 0x5a5a_0000_0000_00b2u64)]);
+        assert_eq!(resolve_model("road_cone", &picks), Ok((0x5a5a_0000_0000_00b2, true)));
         assert_eq!(
             resolve_model("0x0123456789ABCDEF", &picks),
             Ok((0x0123_4567_89ab_cdef, false))
         );
+        assert!(resolve_model("0x5a5a0000000000b2", &picks).is_err());
         assert!(resolve_model("0x0000000000000000", &picks).is_err());
         assert!(resolve_model("0123456789abcdef", &picks).is_err());
         assert!(resolve_model("unknown_cone", &picks).is_err());

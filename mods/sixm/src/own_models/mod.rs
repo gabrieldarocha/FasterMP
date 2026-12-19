@@ -580,10 +580,27 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             if !on && s.from_server {
                 off(&mut s)?;
             }
-            if !refresh(m, &mut s) {
-                DIRTY.store(true, Release);
+            if on {
+                let st = &mut *s;
+                for (owner, _) in &st.served {
+                    if !st.refreshed_owners.iter().any(|o| o == owner) {
+                        st.refreshed_owners.push(owner.clone());
+                    }
+                }
             }
+            let refreshed = if !refresh(m, &mut s) {
+                DIRTY.store(true, Release);
+                Vec::new()
+            } else if s.from_server && s.active.is_some() {
+                std::mem::take(&mut s.refreshed_owners)
+            } else {
+                Vec::new()
+            };
             BUSY.store(true, Release);
+            drop(s);
+            if !refreshed.is_empty() {
+                crate::map_objects::recreate_server_props_for(&refreshed);
+            }
             return Ok(format!("server models {}", if on { "on" } else { "off for future loads" }));
         }
         _ => {}

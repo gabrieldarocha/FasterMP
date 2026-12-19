@@ -2035,6 +2035,7 @@ impl Host {
             let list: Vec<Json> = h.players().iter().map(|p| {
                 let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
                 with_weapon(&mut j, h.weapon(p.id));
+                with_motion(&mut j, h.motion(p.id));
                 with_ping(&mut j, h.ping(p.id));
                 j
             }).collect();
@@ -2072,6 +2073,7 @@ impl Host {
             Some((p, pos)) => {
                 let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
                 with_weapon(&mut j, h.weapon(id));
+                with_motion(&mut j, h.motion(id));
                 with_ping(&mut j, h.ping(id));
                 sixm_script::to_lua(lua, &j)
             }
@@ -2509,6 +2511,20 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
 fn with_ping(player: &mut Json, ping: Option<u32>) {
     if let Some(p) = ping {
         player["ping"] = Json::from(p);
+    }
+}
+
+/// `heading` (degrees, 0 to 360) and `velocity` `{x, y, z}` (m/s): which way
+/// the player faces and how fast they move, their vehicle's in one, as their
+/// last state said. Absent before any. Only `player` and `players` carry them.
+fn with_motion(player: &mut Json, motion: Option<(f32, [f32; 3])>) {
+    if let Some((heading, [x, y, z])) = motion {
+        if heading.is_finite() {
+            player["heading"] = Json::from(f64::from(heading.rem_euclid(360.0)));
+        }
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            player["velocity"] = serde_json::json!({"x": x, "y": y, "z": z});
+        }
     }
 }
 

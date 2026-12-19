@@ -16,6 +16,10 @@
 
 static MAP_ICON_HOST_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn deferred_unload_supported() -> bool {
+    MAP_ICON_HOST_SUPPORTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 

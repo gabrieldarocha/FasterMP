@@ -214,7 +214,7 @@ fn the_chat_resource_routes_lines() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = log.clone();
     let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    assert!(resources.console("resources").contains("chat 1.6: running, sent to players"), "{}", resources.console("resources"));
+    assert!(resources.console("resources").contains("chat 1.7: running, sent to players"), "{}", resources.console("resources"));
     let addr = server.addr.to_string();
 
     let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
@@ -3660,6 +3660,65 @@ fn the_servers_own_data_reaches_every_game() {
     drop((a, b, own));
 }
 
+/// A line said in the chat reaches FiveM's server scripts as `chatMessage`
+/// (source, author, text), cleaned as the chat shows it; /me does not.
+#[test]
+fn fivem_server_scripts_hear_the_chat() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-fxchat-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let chat = own.0.join("chat");
+    std::fs::create_dir(&chat).unwrap();
+    for f in ["resource.toml", "server.luau", "client.luau"] {
+        std::fs::copy(shipped().join("chat").join(f), chat.join(f)).unwrap();
+    }
+    let toml = std::fs::read_to_string(chat.join("resource.toml")).unwrap();
+    let toml: String = toml.lines().filter(|l| !l.starts_with("ui_page") && !l.starts_with("files")).collect::<Vec<_>>().join("\n");
+    std::fs::write(chat.join("resource.toml"), toml).unwrap();
+    let fx = own.0.join("fxchat");
+    std::fs::create_dir(&fx).unwrap();
+    std::fs::write(fx.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(fx.join("server.lua"), r#"
+        AddEventHandler('chatMessage', function(src, author, text)
+            print(('heard %s %s [%s] %s'):format(tostring(src == source), author, text, type(src)))
+        end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let a = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.emit("chat:message", vec![json!("  hello\u{7} all  ")]);
+    a.command("me waves");
+    let until = Instant::now() + Duration::from_secs(5);
+    let said = loop {
+        let all = lines.lock().unwrap().join("\n");
+        if all.contains("heard") || Instant::now() > until {
+            break all;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let said = said + &lines.lock().unwrap().join("\n");
+    assert!(said.contains("heard true alice [hello all] number"), "{said}");
+    assert!(!said.contains("waves]"), "/me is not chatMessage: {said}");
+    drop((a, own));
+}
+
 #[test]
 fn a_private_player_data_key_reaches_only_its_owner() {
     let root = std::env::temp_dir().join(format!("sixm-pdata-{}", std::process::id()));
@@ -3839,20 +3898,25 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
             .collect()
     };
 
+    let wait_prop = |cli: &Client, pred: fn(&Json) -> bool| -> Vec<Json> {
+        let mut out = Vec::new();
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until {
+            out.extend(prop_msgs(&wait(cli, 50)));
+            if out.iter().any(pred) {
+                break;
+            }
+        }
+        out
+    };
+
     // Modern PC game joins in zone 0: receives late-join snapshot with ONLY the global prop (not zone 7).
     let alice = Client::connect_game(&addr, "alice", Identity::generate().unwrap(), None, Some(larp_net::BUILD), false, root.path().join("cache-alice")).unwrap();
     // Non-game client (e.g. PS5 bridge via connect_build) and bot without SCRIPT_PROPS receive zero sixm:props1 messages.
     let bridge = Client::connect(&addr, "bridge", Identity::generate().unwrap()).unwrap();
     let legacy = Client::connect_bot(&addr, "legacy", Identity::generate().unwrap()).unwrap();
 
-    let mut snap = Vec::new();
-    let until = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < until {
-        snap.extend(prop_msgs(&wait(&alice, 50)));
-        if snap.iter().any(|m| m["op"] == "snap" && m["done"] == true) {
-            break;
-        }
-    }
+    let snap = wait_prop(&alice, |m| m["op"] == "snap" && m["done"] == true);
     let first = snap.iter().find(|m| m["op"] == "snap").expect("initial snapshot");
     assert_eq!(first["reset"], true);
     let items = first["items"].as_array().unwrap();
@@ -3866,47 +3930,22 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
 
     // Another resource cannot remove roadblocks' prop.
     host.console(&format!("steal_prop {global_id}"));
-    assert!(
-        lines.lock().unwrap().iter().any(|l| l.contains("another resource owns this prop")),
-        "{:?}",
-        lines.lock().unwrap()
-    );
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("another resource owns this prop")), "{:?}", lines.lock().unwrap());
 
     // Move alice to zone 7: receives fresh snapshot with BOTH the global and zone 7 props.
     let alice_id = alice.view().id.unwrap();
     assert!(server.handle().set_zone(alice_id, 7));
-    let mut z7_msgs = Vec::new();
-    let until = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < until {
-        z7_msgs.extend(prop_msgs(&wait(&alice, 50)));
-        if z7_msgs.iter().any(|m| m["op"] == "snap" && m["items"].as_array().is_some_and(|a| a.len() == 2)) {
-            break;
-        }
-    }
+    let z7_msgs = wait_prop(&alice, |m| m["op"] == "snap" && m["items"].as_array().is_some_and(|a| a.len() == 2));
     assert!(z7_msgs.iter().any(|m| m["op"] == "snap" && m["items"].as_array().unwrap().len() == 2), "{z7_msgs:?}");
 
     // Move back to zone 0: zone 7 prop disappears cleanly.
     assert!(server.handle().set_zone(alice_id, 0));
-    let mut z0_msgs = Vec::new();
-    let until = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < until {
-        z0_msgs.extend(prop_msgs(&wait(&alice, 50)));
-        if z0_msgs.iter().any(|m| m["op"] == "snap" && m["items"].as_array().is_some_and(|a| a.len() == 1)) {
-            break;
-        }
-    }
+    let z0_msgs = wait_prop(&alice, |m| m["op"] == "snap" && m["items"].as_array().is_some_and(|a| a.len() == 1));
     assert!(z0_msgs.iter().any(|m| m["op"] == "snap" && m["items"].as_array().unwrap().len() == 1), "{z0_msgs:?}");
 
     // Live place & remove send incremental set and del deltas.
     host.console("place_live");
-    let mut set_msgs = Vec::new();
-    let until = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < until {
-        set_msgs.extend(prop_msgs(&wait(&alice, 50)));
-        if set_msgs.iter().any(|m| m["op"] == "set") {
-            break;
-        }
-    }
+    let set_msgs = wait_prop(&alice, |m| m["op"] == "set");
     let live_item = &set_msgs.iter().find(|m| m["op"] == "set").unwrap()["items"][0];
     let live_id = live_item["id"].as_u64().unwrap();
     assert_eq!(live_item["m"], "0x1111111111111111");
@@ -3929,27 +3968,18 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
         restart_msgs.extend(prop_msgs(&wait(&alice, 50)));
-        let saw_del = restart_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().is_some_and(|a| a.contains(&json!(global_id))));
-        let saw_new = restart_msgs.iter().any(|m| m["op"] == "set" && m["items"].as_array().is_some_and(|a| a.len() == 1));
-        if saw_del && saw_new {
+        if restart_msgs.iter().any(|m| m["op"] == "del" && m["ids"].as_array().is_some_and(|a| a.contains(&json!(global_id))))
+            && restart_msgs.iter().any(|m| m["op"] == "set" && m["items"].as_array().is_some_and(|a| a.len() == 1))
+        {
             break;
         }
     }
-    let new_global_id = restart_msgs
-        .iter()
-        .find(|m| m["op"] == "set")
-        .unwrap()["items"][0]["id"]
-        .as_u64()
-        .unwrap();
+    let new_global_id = restart_msgs.iter().find(|m| m["op"] == "set").unwrap()["items"][0]["id"].as_u64().unwrap();
     assert_ne!(new_global_id, global_id);
 
     // prop.clear() removes all remaining props of this resource (returning true then false) and sends del.
     host.console("clear_props");
-    assert!(
-        lines.lock().unwrap().iter().any(|l| l.contains("cleared true false")),
-        "{:?}",
-        lines.lock().unwrap()
-    );
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("cleared true false")), "{:?}", lines.lock().unwrap());
     let mut clear_msgs = Vec::new();
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
@@ -3962,20 +3992,8 @@ fn server_props_replicate_to_all_late_join_zone_switch_restart_stop_and_skip_leg
 
     // Restart puts the boot props back, then stopping the resource deletes them automatically.
     assert!(host.console("restart roadblocks").contains("restarted"));
-    let mut restart2_msgs = Vec::new();
-    let until = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < until {
-        restart2_msgs.extend(prop_msgs(&wait(&alice, 50)));
-        if restart2_msgs.iter().any(|m| m["op"] == "set" && m["items"].as_array().is_some_and(|a| a.len() == 1)) {
-            break;
-        }
-    }
-    let stop_target_id = restart2_msgs
-        .iter()
-        .find(|m| m["op"] == "set")
-        .unwrap()["items"][0]["id"]
-        .as_u64()
-        .unwrap();
+    let restart2_msgs = wait_prop(&alice, |m| m["op"] == "set" && m["items"].as_array().is_some_and(|a| a.len() == 1));
+    let stop_target_id = restart2_msgs.iter().find(|m| m["op"] == "set").unwrap()["items"][0]["id"].as_u64().unwrap();
 
     // Stopping the resource deletes the remaining prop.
     assert!(host.console("stop roadblocks").contains("stopped"));
@@ -4079,8 +4097,14 @@ fn server_props_resolve_named_own_models_from_resource() {
     let snap = found.expect("named model snapshot");
     assert_eq!(snap["items"][0]["m"], expected_hash, "named model resolved to dedicated key");
     assert_eq!(snap["items"][0]["s"], true, "solid defaults true so #668 collision applies");
-    // A game without KEYED_MODELS receives no named-model props.
-    let bob_events = wait(&bob_unkeyed, 200);
+    // A game without KEYED_MODELS finishes joining and receives no named-model props.
+    let mut bob_events = Vec::new();
+    let bob_until = Instant::now() + Duration::from_secs(4);
+    while bob_unkeyed.view().id.is_none() && Instant::now() < bob_until {
+        bob_events.extend(wait(&bob_unkeyed, 50));
+    }
+    assert!(bob_unkeyed.view().id.is_some(), "bob_unkeyed must finish joining");
+    bob_events.extend(wait(&bob_unkeyed, 200));
     assert!(
         !bob_events.iter().any(|e| matches!(e, Event::Script { name, .. } if name == "sixm:props1")),
         "game without KEYED_MODELS must not receive named-model props: {bob_events:?}"
@@ -4090,6 +4114,69 @@ fn server_props_resolve_named_own_models_from_resource() {
     alice.close();
     bob_unkeyed.close();
     drop(host);
+}
+
+/// Which way a player faces and how fast they move, by their last state,
+/// reach server scripts: `player(id).heading` and `.velocity`, and FiveM's
+/// GetEntityHeading, GetEntityVelocity and GetEntitySpeed on their ped.
+#[test]
+fn server_scripts_read_heading_and_velocity() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-motion-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let fx = own.0.join("fxmotion");
+    std::fs::create_dir(&fx).unwrap();
+    std::fs::write(fx.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(fx.join("server.lua"), r#"
+        RegisterCommand('motion', function(_, args)
+            local id = tonumber(args[1])
+            local ped = GetPlayerPed(id)
+            local v = GetEntityVelocity(ped)
+            print(('motion %s %s %s %s'):format(tostring(GetEntityHeading(ped)), tostring(v.x), tostring(GetEntitySpeed(ped)),
+                tostring(GetEntityHeading(GetPlayerPed(999)))))
+        end, true)
+    "#).unwrap();
+    let own_dir = own.0.join("motion");
+    std::fs::create_dir(&own_dir).unwrap();
+    std::fs::write(own_dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(own_dir.join("server.luau"), r#"
+        register_command("sixmmotion", function(_, args)
+            local p = player(tonumber(args[1]))
+            print(`sixm {p.heading} {p.velocity.y}`)
+        end, { restricted = true })
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let a = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    let id = a.view().id.unwrap();
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], heading: 450.0, velocity: [3., 4., 0.], ..Default::default() });
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.handle().motion(id).is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r.console(&format!("motion {id}"));
+    r.console(&format!("sixmmotion {id}"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("motion 90 3 5 0"), "{said}");
+    assert!(said.contains("sixm 90 4"), "{said}");
+    drop((a, r, own));
 }
 
 /// Resources decide who comes in: a native one with `player_connecting`

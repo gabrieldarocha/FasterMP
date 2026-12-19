@@ -502,6 +502,9 @@ struct Peer {
     car: Option<(u64, bool, i8, Instant)>,
     /// And which way it faced them (degrees).
     heading: f32,
+    /// Their velocity (m/s) by their last state, their vehicle's in one;
+    /// None before any state.
+    velocity: Option<[f32; 3]>,
     /// The population they were last told of: leader, followers.
     population: Option<(Option<u32>, u32)>,
     /// Nearby source, including this player. None keeps the group policy.
@@ -2456,6 +2459,15 @@ impl Handle {
     /// The weapon in hand (a hash) player `id`'s last state said. None when
     /// there is no such player, none has been said yet, or their game did
     /// not know one. It is their game's word, not checked here.
+    /// Which way player `id` faces (degrees, as their state says) and how
+    /// fast they move (m/s, x, y, z), their vehicle's when in one: their
+    /// game's claim, as of their last state. None before any.
+    pub fn motion(&self, id: u32) -> Option<(f32, [f32; 3])> {
+        let h = hub(&self.hub);
+        let p = h.peers.get(&id)?;
+        p.velocity.map(|v| (p.heading, v))
+    }
+
     pub fn weapon(&self, id: u32) -> Option<u64> {
         hub(&self.hub).peers.get(&id).map(|p| p.weapon).filter(|w| *w != 0)
     }
@@ -4869,6 +4881,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             seat: crate::proto::NO_SEAT,
             car: None,
             heading: 0.0,
+            velocity: None,
             population: None,
             population_source: None,
             population_adjacent: Vec::new(),
@@ -5757,6 +5770,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             peer.pos=Some(state.pos);
                             peer.weapon=state.weapon;
                             peer.heading=state.heading;
+                            peer.velocity=Some(state.velocity);
                             let before=peer.things_ready;
                             peer.things_ready=things::pose(before,peer.alive);
                             if peer.things.is_some() && before!=peer.things_ready {

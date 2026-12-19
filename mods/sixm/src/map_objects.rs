@@ -56,6 +56,8 @@ const DELETE_MAX_AGE: Duration = Duration::from_secs(45);
 const CLEANUP_RETRY_AFTER: Duration = Duration::from_millis(500);
 const CLEANUP_MAX_ATTEMPTS: u8 = 8;
 const CLEANUP_MAX_AGE: Duration = Duration::from_secs(20);
+/// Bounded retry cap for unlinking a stale cleanup ledger once all cleanup queues are already empty.
+const UNLINK_MAX_ATTEMPTS: u8 = 4;
 /// Immediate retry attempts during DLL unload before persisting survivors for reload.
 const UNLOAD_IMMEDIATE_TRIES: usize = 3;
 /// Same-process-instance ledger persisted on DLL unload when any cleanup remains unconfirmed.
@@ -282,175 +284,6 @@ enum SolidState {
     Refused,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PendingDelete {
-    guid: Guid,
-    model: u64,
-    queued_at: Instant,
-    last_ask: Option<Instant>,
-    cooldown_until: Option<Instant>,
-    next_try: Instant,
-    ask_attempts: u8,
-    fail_attempts: u8,
-    logged_stuck: bool,
-}
-
-impl PendingDelete {
-    fn new(guid: Guid, model: u64, now: Instant) -> Self {
-        Self {
-            guid,
-            model,
-            queued_at: now,
-            last_ask: None,
-            cooldown_until: None,
-            next_try: now,
-            ask_attempts: 0,
-            fail_attempts: 0,
-            logged_stuck: false,
-        }
-    }
-
-    fn total_attempts(&self) -> u8 {
-        self.ask_attempts.saturating_add(self.fail_attempts)
-    }
-}
-
-fn delete_cooldown_rem(pd: &PendingDelete, now: Instant) -> Duration {
-    match (pd.cooldown_until, pd.last_ask) {
-        (Some(until), _) => until.saturating_duration_since(now),
-        (None, Some(t)) => {
-            world::DeleteLedger::AGAIN_AFTER.saturating_sub(now.saturating_duration_since(t))
-        }
-        (None, None) => Duration::ZERO,
-    }
-}
-
-fn cleanup_retry_delay(attempts: u8) -> Duration {
-    let shift = u32::from(attempts.saturating_sub(1).min(3));
-    CLEANUP_RETRY_AFTER
-        .saturating_mul(1u32 << shift)
-        .min(DELETE_FAIL_RETRY_MAX)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PendingUnhide {
-    spec: HideSpec,
-    queued_at: Instant,
-    next_try: Instant,
-    attempts: u8,
-    logged_stuck: bool,
-}
-
-impl PendingUnhide {
-    fn new(spec: HideSpec, now: Instant) -> Self {
-        Self {
-            spec,
-            queued_at: now,
-            next_try: now,
-            attempts: 0,
-            logged_stuck: false,
-        }
-    }
-
-    fn failed_once(spec: HideSpec, now: Instant) -> Self {
-        Self {
-            spec,
-            queued_at: now,
-            next_try: now + CLEANUP_RETRY_AFTER,
-            attempts: 1,
-            logged_stuck: false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PendingUnload {
-    model: u64,
-    queued_at: Instant,
-    next_try: Instant,
-    attempts: u8,
-    logged_stuck: bool,
-}
-
-impl PendingUnload {
-    fn new(model: u64, now: Instant) -> Self {
-        Self {
-            model,
-            queued_at: now,
-            next_try: now,
-            attempts: 0,
-            logged_stuck: false,
-        }
-    }
-
-    fn failed_once(model: u64, now: Instant) -> Self {
-        Self {
-            model,
-            queued_at: now,
-            next_try: now + CLEANUP_RETRY_AFTER,
-            attempts: 1,
-            logged_stuck: false,
-        }
-    }
-}
-
-/// Process-instance identity (PID + OS process creation stamp) so a ledger from an
-/// earlier process cannot match after PID reuse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProcessInstance {
-    pid: u32,
-    created: u64,
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_proc_stat_starttime(stat: &str) -> Option<u64> {
-    let after_comm = stat.rsplit_once(')')?.1;
-    after_comm
-        .split_whitespace()
-        .nth(19)?
-        .parse::<u64>()
-        .ok()
-        .filter(|&t| t != 0)
-}
-
-#[cfg(windows)]
-fn current_process_created() -> Option<u64> {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let mut created = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let ok = unsafe {
-        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exit, &mut kernel, &mut user)
-    };
-    if ok == 0 {
-        return None;
-    }
-    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    (ticks != 0).then_some(ticks)
-}
-
-#[cfg(target_os = "linux")]
-fn current_process_created() -> Option<u64> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    parse_linux_proc_stat_starttime(&stat)
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn current_process_created() -> Option<u64> {
-    None
-}
-
-fn current_process_instance() -> Option<ProcessInstance> {
-    let pid = std::process::id();
-    if pid == 0 {
-        return None;
-    }
-    let created = current_process_created()?;
-    (created != 0).then_some(ProcessInstance { pid, created })
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Origin {
     /// Static entry from `.map.json`, retired by `(owner, generation)`.
@@ -475,6 +308,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn new(owner: String, origin: Origin, spec: Spec) -> Self {
+        Self { owner, origin, spec, state: State::Away, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested }
+    }
+
     #[cfg(test)]
     fn is_map_file(&self) -> bool {
         matches!(self.origin, Origin::MapFile { .. })
@@ -502,74 +339,29 @@ impl Entry {
         self.map_generation()
             .is_some_and(|g| leaves(leaving, &self.owner, g))
     }
-}
 
-enum BgLedgerOutcome {
-    /// File read & parsed for `proc_id`; `unlinked` is false if canceled before unlink.
-    Loaded { ledger: CleanupLedger, unlinked: bool },
-    NotFound,
-    /// Oversized or invalid UTF-8; unlinked on the background worker.
-    Corrupt(&'static str),
-    /// Recoverable filesystem I/O error; file preserved untouched on disk.
-    Io(String),
-    /// Canceled before reading/unlinking; file remains untouched on disk.
-    Canceled,
-}
-
-struct BgLedgerReply {
-    generation: u64,
-    outcome: BgLedgerOutcome,
-}
-
-struct LedgerReadJob {
-    generation: u64,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    rx: std::sync::mpsc::Receiver<BgLedgerReply>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl LedgerReadJob {
-    fn cancel(&self) {
-        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+    fn reset_away(&mut self) {
+        self.state = State::Away;
+        self.solid_state = SolidState::NotRequested;
+        self.dirty.clear();
+        self.dirty_retry_at = None;
+        self.dirty_failures = 0;
     }
 
-    /// Non-blocking poll: returns `Some(reply)` only after the worker thread has finished
-    /// and been joined, so the game frame never waits and the DLL never unloads while
-    /// a background thread is still executing.
-    fn poll_finished(&mut self) -> Option<BgLedgerReply> {
-        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
-            return None;
+    fn record_dirty_failure(&mut self, m: &Mod, now: Instant) -> bool {
+        self.dirty_failures = self.dirty_failures.saturating_add(1);
+        if self.dirty_failures >= MOVE_MAX_ATTEMPTS {
+            m.log(&format!(
+                "map objects: [{}] could not apply pending update for {:016x} after {} attempt(s)",
+                self.owner, self.spec.model, self.dirty_failures
+            ));
+            self.dirty_retry_at = None;
+            false
+        } else {
+            self.dirty_retry_at = Some(now + move_retry_delay(self.dirty_failures));
+            true
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        let reply = match self.rx.try_recv() {
-            Ok(reply) => reply,
-            Err(_) => BgLedgerReply {
-                generation: self.generation,
-                outcome: BgLedgerOutcome::Io("ledger background request ended without result".into()),
-            },
-        };
-        Some(reply)
     }
-}
-
-struct PendingLedgerLoad {
-    generation: u64,
-    path: std::path::PathBuf,
-    proc_id: ProcessInstance,
-    next_try: Instant,
-    attempts: u8,
-    logged_io_err: bool,
-    in_flight: Option<LedgerReadJob>,
-}
-
-struct UnloadHandoff {
-    m: Mod,
-    path: Option<std::path::PathBuf>,
-    proc_id: Option<ProcessInstance>,
-    pending_load: Option<PendingLedgerLoad>,
-    next_write_try: Instant,
 }
 
 #[derive(Default)]
@@ -619,7 +411,7 @@ struct Placer {
     server_dirty: bool,
     /// At least one `Shown` entry has `dirty.any()` with retries remaining.
     pending_moves: bool,
-    /// Active when DLL unload could not confirm cleanup retirement or atomic ledger handoff yet;
+    /// Active when DLL unload could not confirm cleanup retirement or async ledger handoff yet;
     /// keeps remaining receipts alive and defers final DLL unload via `can_unload()`.
     unload_handoff: Option<UnloadHandoff>,
     /// True once a non-empty reload cleanup ledger has been atomically committed during unload,
@@ -628,10 +420,16 @@ struct Placer {
     /// Set when a reload cleanup ledger is being read/retried off the game frame; preserves
     /// the file on recoverable I/O errors and applies only generation-matched results.
     pending_ledger_load: Option<PendingLedgerLoad>,
+    /// Single active background ledger worker (Read, Write, or Unlink).
+    active_ledger_job: Option<LedgerJob>,
     /// Monotonic generation tag for background cleanup-ledger requests.
     ledger_gen: u64,
+    /// Monotonic revision bumped whenever local unload survivors change (for Write commit ACK).
+    survivors_rev: u64,
+    /// Path confirmed absent/unlinked on disk so clean unloads skip redundant Unlink I/O.
+    known_absent_path: Option<std::path::PathBuf>,
     /// Superseded background ledger jobs kept until finished & joined (never detached).
-    retired_ledger_jobs: Vec<LedgerReadJob>,
+    retired_ledger_jobs: Vec<LedgerJob>,
 }
 
 fn cell_of(pos: [f32; 3]) -> (i32, i32) {
@@ -667,585 +465,6 @@ fn index(p: &mut Placer) {
     p.grid_dirty = false;
     p.live_dirty = false;
     p.server_dirty = false;
-}
-
-fn ensure_server_idx(p: &mut Placer) {
-    if !p.server_dirty {
-        return;
-    }
-    p.server_idx.clear();
-    for (i, e) in p.entries.iter().enumerate() {
-        if e.is_server_prop() {
-            p.server_idx.push(i);
-        }
-    }
-    p.server_dirty = false;
-}
-
-fn push_pending_delete(pending: &mut Vec<PendingDelete>, item: PendingDelete) {
-    if !pending.iter().any(|d| d.guid == item.guid) {
-        pending.push(item);
-    }
-}
-
-fn queue_delete(pending: &mut Vec<PendingDelete>, guid: Guid, model: u64, now: Instant) {
-    push_pending_delete(pending, PendingDelete::new(guid, model, now));
-}
-
-fn push_pending_unhide(pending: &mut Vec<PendingUnhide>, item: PendingUnhide) {
-    if !pending.iter().any(|h| h.spec == item.spec) {
-        pending.push(item);
-    }
-}
-
-#[cfg(test)]
-fn queue_unhide(pending: &mut Vec<PendingUnhide>, spec: HideSpec, now: Instant) {
-    push_pending_unhide(pending, PendingUnhide::new(spec, now));
-}
-
-fn push_pending_unload(pending: &mut Vec<PendingUnload>, item: PendingUnload) {
-    if !pending.iter().any(|u| u.model == item.model) {
-        pending.push(item);
-    }
-}
-
-fn queue_unload(pending: &mut Vec<PendingUnload>, model: u64, now: Instant) {
-    push_pending_unload(pending, PendingUnload::new(model, now));
-}
-
-/// Whether `h` is an active (non-leaving) hide.
-fn is_active_hide(h: &Hide, leaving: &[(String, u64)]) -> bool {
-    !leaves(leaving, &h.owner, h.generation)
-}
-
-/// Checks whether any active (non-leaving) hide still owns `spec`. If so, ensures at least one
-/// matching active hide has `made = Some(now)` (transferring engine ownership of an already-applied
-/// hide) and returns `true`, so callers skip `REMOVE_MODEL_HIDE` without leaking or flickering.
-fn adopt_active_hide(
-    hides: &mut [Hide],
-    leaving: &[(String, u64)],
-    spec: HideSpec,
-    now: Instant,
-) -> bool {
-    let mut first_match = None;
-    let mut any_made = false;
-    for (idx, h) in hides.iter().enumerate() {
-        if h.spec == spec && is_active_hide(h, leaving) {
-            if first_match.is_none() {
-                first_match = Some(idx);
-            }
-            if h.made.is_some() {
-                any_made = true;
-                break;
-            }
-        }
-    }
-    if let Some(idx) = first_match {
-        if !any_made {
-            hides[idx].made = Some(now);
-        }
-        true
-    } else {
-        false
-    }
-}
-
-fn model_in_use_in(entries: &[Entry], indices: &[usize], model: u64, skip: Option<usize>) -> bool {
-    indices.iter().any(|&j| {
-        Some(j) != skip && {
-            let e = &entries[j];
-            e.spec.model == model && matches!(e.state, State::Loading(_) | State::Asked(_))
-        }
-    })
-}
-
-fn model_in_use(p: &Placer, model: u64, skip: Option<usize>) -> bool {
-    if !p.live_dirty {
-        model_in_use_in(&p.entries, &p.live, model, skip)
-    } else {
-        p.entries.iter().enumerate().any(|(j, e)| {
-            Some(j) != skip
-                && e.spec.model == model
-                && matches!(e.state, State::Loading(_) | State::Asked(_))
-        })
-    }
-}
-
-fn retire_entry_state(p: &mut Placer, state: State, spec: Spec, now: Instant) {
-    match state {
-        State::Shown { guid, .. } => queue_delete(&mut p.pending_deletes, guid, spec.model, now),
-        State::Asked(_) => {
-            p.late.push((spec, now));
-            queue_unload(&mut p.pending_unloads, spec.model, now);
-        }
-        State::Loading(_) => queue_unload(&mut p.pending_unloads, spec.model, now),
-        State::Away | State::Wait(_) | State::Refused => {}
-    }
-}
-
-impl Placer {
-    fn has_global_room(&self) -> bool {
-        if self.entries.len() < ALL {
-            return true;
-        }
-        let active_all = if self.leaving.is_empty() {
-            self.entries.len()
-        } else {
-            self.entries
-                .iter()
-                .filter(|e| !e.map_leaving(&self.leaving))
-                .count()
-        };
-        active_all < ALL
-    }
-
-    /// Removes `entries[idx]` via `swap_remove`, keeping `server_idx` and `live`
-    /// consistent without rescanning `entries`. The caller must already have
-    /// removed `idx` from `server_idx`.
-    fn remove_entry_at(&mut self, idx: usize, now: Instant) {
-        let removed = self.entries.swap_remove(idx);
-        let last = self.entries.len();
-        if idx != last {
-            if self.entries[idx].is_server_prop() && !self.server_dirty {
-                if let Some(slot) = self.server_idx.iter_mut().find(|slot| **slot == last) {
-                    *slot = idx;
-                }
-            }
-            if !self.live_dirty {
-                self.live.retain(|&i| i != idx);
-                if let Some(slot) = self.live.iter_mut().find(|slot| **slot == last) {
-                    *slot = idx;
-                }
-            }
-        } else if !self.live_dirty {
-            self.live.retain(|&i| i != idx);
-        }
-        retire_entry_state(self, removed.state, removed.spec, now);
-        self.grid_dirty = true;
-    }
-
-    fn set_server_prop(
-        &mut self,
-        owner: &str,
-        id: u64,
-        spec: Spec,
-        now: Instant,
-    ) -> Result<(), &'static str> {
-        if id == 0 || owner.is_empty() || owner.len() > MAX_SERVER_OWNER_BYTES {
-            return Err("server prop: invalid id or owner");
-        }
-        ensure_server_idx(self);
-        let mut owned = 0usize;
-        let mut existing = None;
-        for &idx in &self.server_idx {
-            let e = &self.entries[idx];
-            if e.server_id() == Some(id) {
-                existing = Some(idx);
-            }
-            if e.owner == owner {
-                owned += 1;
-            }
-        }
-        if let Some(idx) = existing {
-            if self.entries[idx].owner != owner {
-                if owned >= SERVER_PER_RESOURCE {
-                    return Err("server prop: at most 512 props per resource");
-                }
-                self.entries[idx].owner = owner.to_owned();
-            }
-            let old_spec = self.entries[idx].spec;
-            if old_spec == spec {
-                return Ok(());
-            }
-            let old_state = std::mem::replace(&mut self.entries[idx].state, State::Away);
-            self.entries[idx].spec = spec;
-            self.entries[idx].dirty.clear();
-            self.entries[idx].dirty_retry_at = None;
-            self.entries[idx].dirty_failures = 0;
-            self.entries[idx].solid_state = SolidState::NotRequested;
-            retire_entry_state(self, old_state, old_spec, now);
-            self.grid_dirty = true;
-            self.live_dirty = true;
-            return Ok(());
-        }
-        if owned >= SERVER_PER_RESOURCE {
-            return Err("server prop: at most 512 props per resource");
-        }
-        if self.server_idx.len() >= SERVER_ALL {
-            return Err("server prop: at most 2048 props in all");
-        }
-        if !self.has_global_room() {
-            return Err("server prop: map object limit reached");
-        }
-        let idx = self.entries.len();
-        self.entries.push(Entry {
-            owner: owner.to_owned(),
-            origin: Origin::ServerProp { id },
-            spec,
-            state: State::Away,
-            dirty: DirtyProps::default(),
-            dirty_retry_at: None,
-            dirty_failures: 0,
-            solid_state: SolidState::NotRequested,
-        });
-        self.server_idx.push(idx);
-        if !self.grid_dirty {
-            self.grid.entry(cell_of(spec.pos)).or_default().push(idx as u32);
-            self.reach = self.reach.max(spec.distance + KEEP_BEYOND);
-        }
-        Ok(())
-    }
-
-    fn remove_server_prop(&mut self, id: u64, now: Instant) -> bool {
-        ensure_server_idx(self);
-        let Some(pos) = self
-            .server_idx
-            .iter()
-            .position(|&idx| self.entries[idx].server_id() == Some(id))
-        else {
-            return false;
-        };
-        let idx = self.server_idx.swap_remove(pos);
-        self.remove_entry_at(idx, now);
-        true
-    }
-
-    fn remove_server_props_batch(
-        &mut self,
-        ids: &std::collections::HashSet<u64>,
-        now: Instant,
-    ) -> bool {
-        if ids.is_empty() {
-            return false;
-        }
-        if ids.len() <= 32 {
-            let mut any = false;
-            for &id in ids {
-                any |= self.remove_server_prop(id, now);
-            }
-            return any;
-        }
-        ensure_server_idx(self);
-        let any_drop = self.server_idx.iter().any(|&idx| {
-            self.entries[idx]
-                .server_id()
-                .is_some_and(|id| ids.contains(&id))
-        });
-        if !any_drop {
-            return false;
-        }
-        let mut to_retire = Vec::new();
-        self.entries.retain(|e| {
-            if let Some(id) = e.server_id()
-                && ids.contains(&id)
-            {
-                to_retire.push((e.state, e.spec));
-                false
-            } else {
-                true
-            }
-        });
-        for (state, spec) in to_retire {
-            retire_entry_state(self, state, spec, now);
-        }
-        self.grid_dirty = true;
-        self.live_dirty = true;
-        self.server_dirty = true;
-        true
-    }
-
-    fn retain_server_props(&mut self, keep: &std::collections::HashSet<u64>, now: Instant) -> bool {
-        ensure_server_idx(self);
-        let any_drop = self.server_idx.iter().any(|&idx| {
-            self.entries[idx]
-                .server_id()
-                .is_some_and(|id| !keep.contains(&id))
-        });
-        if !any_drop {
-            return false;
-        }
-        let mut to_retire = Vec::new();
-        self.entries.retain(|e| {
-            if let Some(id) = e.server_id()
-                && !keep.contains(&id)
-            {
-                to_retire.push((e.state, e.spec));
-                false
-            } else {
-                true
-            }
-        });
-        for (state, spec) in to_retire {
-            retire_entry_state(self, state, spec, now);
-        }
-        self.grid_dirty = true;
-        self.live_dirty = true;
-        self.server_dirty = true;
-        true
-    }
-}
-
-/// Whether this build has the natives needed to place objects.
-pub fn supported(m: &Mod) -> bool {
-    m.native_exists(n::CREATE_OBJECT)
-        && m.native_exists(n::GET_CLOSEST_OBJECT_OF_TYPE)
-        && m.native_exists(n::DELETE_OBJECT)
-}
-
-/// Whether any map-file or server-placed prop or hide is held.
-pub fn has_any() -> bool {
-    with(|p| !p.entries.is_empty() || !p.hides.is_empty() || p.server_snap.is_some())
-}
-
-fn parse_server_item(v: &serde_json::Value) -> Option<(u64, &str, Spec)> {
-    let o = v.as_object()?;
-    let id = o.get("id")?.as_u64().filter(|&id| id > 0)?;
-    let owner = o.get("r")?.as_str().filter(|s| {
-        !s.is_empty()
-            && s.len() <= MAX_SERVER_OWNER_BYTES
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    })?;
-    let model = parse_model_hash(o.get("m")?.as_str()?)?;
-    let three = |key: &str| -> Option<[f64; 3]> {
-        let a = o.get(key)?.as_array()?;
-        if a.len() != 3 {
-            return None;
-        }
-        Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
-    };
-    let pos = three("p")?;
-    let rot = three("rot")?;
-    let solid = o.get("s")?.as_bool()?;
-    let frozen = o.get("f")?.as_bool()?;
-    let distance = o.get("d")?.as_f64()?;
-    let spec = Spec::new(model, pos, rot, solid, frozen, distance).ok()?;
-    Some((id, owner, spec))
-}
-
-fn stage_server_item(
-    staged: &mut std::collections::BTreeMap<u64, (String, Spec)>,
-    id: u64,
-    owner: &str,
-    spec: Spec,
-) -> Result<(), &'static str> {
-    if let Some((prev_owner, _)) = staged.get(&id) {
-        if prev_owner != owner {
-            let owned = staged.values().filter(|(o, _)| o == owner).count();
-            if owned >= SERVER_PER_RESOURCE {
-                return Err("server prop: at most 512 props per resource");
-            }
-        }
-        staged.insert(id, (owner.to_owned(), spec));
-        return Ok(());
-    }
-    if staged.len() >= SERVER_ALL {
-        return Err("server prop: at most 2048 props in all");
-    }
-    let owned = staged.values().filter(|(o, _)| o == owner).count();
-    if owned >= SERVER_PER_RESOURCE {
-        return Err("server prop: at most 512 props per resource");
-    }
-    staged.insert(id, (owner.to_owned(), spec));
-    Ok(())
-}
-
-/// Applies one `sixm:props1` message from the server (`snap`, `set`, or `del`).
-/// Every field and array length is bounded and re-checked on the client before
-/// entering [`Placer`]. Snapshots stage items until `done: true` and prune
-/// replaced entries *before* inserting new ones so full-cap replacements never drop props.
-pub(crate) fn apply_server_event(m: &Mod, args: &[serde_json::Value]) {
-    let Some(obj) = args.first().and_then(|v| v.as_object()) else {
-        return;
-    };
-    let Some(op) = obj.get("op").and_then(|v| v.as_str()) else {
-        return;
-    };
-    let now = Instant::now();
-    let mut logged_err = false;
-    with(|p| match op {
-        "snap" => {
-            let reset = obj.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
-            let done = obj.get("done").and_then(|v| v.as_bool()).unwrap_or(true);
-            if reset {
-                p.server_snap = Some(std::collections::BTreeMap::new());
-            } else if p.server_snap.is_none() {
-                return;
-            }
-            if let Some(items) = obj.get("items").and_then(|v| v.as_array())
-                && let Some(staged) = p.server_snap.as_mut()
-            {
-                for item in items.iter().take(SERVER_ALL) {
-                    let Some((id, owner, spec)) = parse_server_item(item) else {
-                        if !logged_err {
-                            m.log("map objects: ignored malformed server prop in snapshot");
-                            logged_err = true;
-                        }
-                        continue;
-                    };
-                    if let Err(why) = stage_server_item(staged, id, owner, spec)
-                        && !logged_err
-                    {
-                        m.log(&format!("map objects: [{owner}] {why}"));
-                        logged_err = true;
-                    }
-                }
-            }
-            if done && let Some(staged) = p.server_snap.take() {
-                let keep: std::collections::HashSet<u64> = staged.keys().copied().collect();
-                p.retain_server_props(&keep, now);
-                for (id, (owner, spec)) in staged {
-                    if let Err(why) = p.set_server_prop(&owner, id, spec, now)
-                        && !logged_err
-                    {
-                        m.log(&format!("map objects: [{owner}] {why}"));
-                        logged_err = true;
-                    }
-                }
-            }
-        }
-        "set" => {
-            if let Some(items) = obj.get("items").and_then(|v| v.as_array()) {
-                for item in items.iter().take(SERVER_ALL) {
-                    let Some((id, owner, spec)) = parse_server_item(item) else {
-                        if !logged_err {
-                            m.log("map objects: ignored malformed server prop");
-                            logged_err = true;
-                        }
-                        continue;
-                    };
-                    let res = if let Some(staged) = p.server_snap.as_mut() {
-                        stage_server_item(staged, id, owner, spec)
-                    } else {
-                        p.set_server_prop(owner, id, spec, now)
-                    };
-                    if let Err(why) = res
-                        && !logged_err
-                    {
-                        m.log(&format!("map objects: [{owner}] {why}"));
-                        logged_err = true;
-                    }
-                }
-            }
-        }
-        "del" => {
-            if let Some(ids) = obj.get("ids").and_then(|v| v.as_array()) {
-                let mut gone = std::collections::HashSet::with_capacity(ids.len().min(SERVER_ALL));
-                for v in ids.iter().take(SERVER_ALL) {
-                    if let Some(id) = v.as_u64().filter(|&id| id > 0) {
-                        gone.insert(id);
-                    }
-                }
-                if let Some(staged) = p.server_snap.as_mut() {
-                    for id in gone {
-                        staged.remove(&id);
-                    }
-                } else {
-                    p.remove_server_props_batch(&gone, now);
-                }
-            }
-        }
-        _ => {}
-    });
-}
-
-/// Immediately removes every server-placed prop (disconnect / server switch),
-/// leaving `.map.json` entries untouched. Unconfirmed deletes and failed unloads
-/// are retained until the engine confirms cleanup.
-pub fn clear_server_props(m: &Mod) {
-    let now = Instant::now();
-    let (shown, models): (Vec<(Guid, u64)>, Vec<u64>) = with(|p| {
-        p.server_snap = None;
-        let mut guids = Vec::new();
-        let mut models = Vec::new();
-        let mut late = Vec::new();
-        let mut any = false;
-        p.entries.retain(|e| {
-            if !e.is_server_prop() {
-                return true;
-            }
-            any = true;
-            match e.state {
-                State::Shown { guid, .. } => guids.push((guid, e.spec.model)),
-                State::Asked(_) => {
-                    late.push((e.spec, now));
-                    models.push(e.spec.model);
-                }
-                State::Loading(_) => models.push(e.spec.model),
-                State::Away | State::Wait(_) | State::Refused => {}
-            }
-            false
-        });
-        if any {
-            p.grid_dirty = true;
-            p.live_dirty = true;
-            p.server_dirty = true;
-            p.late.extend(late);
-        }
-        models.sort_unstable();
-        models.dedup();
-        models.retain(|&model| !model_in_use(p, model, None));
-        (guids, models)
-    });
-    let mut keep_deletes = Vec::new();
-    for (g, model) in shown {
-        let mut pd = PendingDelete::new(g, model, now);
-        if !step_delete(m, &mut pd, now) {
-            keep_deletes.push(pd);
-        }
-    }
-    let mut keep_unloads = Vec::new();
-    for model in models {
-        let mut ul = PendingUnload::new(model, now);
-        if !step_unload(m, &mut ul, now) {
-            keep_unloads.push(ul);
-        }
-    }
-    if !keep_deletes.is_empty() || !keep_unloads.is_empty() {
-        with(|p| {
-            for pd in keep_deletes {
-                push_pending_delete(&mut p.pending_deletes, pd);
-            }
-            for ul in keep_unloads {
-                if !model_in_use(p, ul.model, None) {
-                    push_pending_unload(&mut p.pending_unloads, ul);
-                }
-            }
-        });
-    }
-}
-
-/// Retires any live server-placed props owned by `owners` back to `State::Away` so they respawn
-/// with freshly activated server custom models and grown collision boxes.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn recreate_server_props_for(owners: &[String]) {
-    if owners.is_empty() {
-        return;
-    }
-    let now = Instant::now();
-    with(|p| {
-        let mut to_retire = Vec::new();
-        for e in &mut p.entries {
-            if !e.is_server_prop() || !owners.iter().any(|o| o == &e.owner) {
-                continue;
-            }
-            if matches!(e.state, State::Away | State::Refused) {
-                continue;
-            }
-            let old_state = std::mem::replace(&mut e.state, State::Away);
-            e.solid_state = SolidState::NotRequested;
-            e.dirty.clear();
-            e.dirty_retry_at = None;
-            e.dirty_failures = 0;
-            to_retire.push((old_state, e.spec));
-        }
-        if !to_retire.is_empty() {
-            for (state, spec) in to_retire {
-                retire_entry_state(p, state, spec, now);
-            }
-            p.live_dirty = true;
-        }
-    });
 }
 
 fn in_play(s: State) -> bool {
@@ -1383,16 +602,7 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
         if !specs.is_empty() {
             m.log(&format!("map objects: [{owner}] {} objects", specs.len()));
         }
-        p.entries.extend(specs.into_iter().map(|spec| Entry {
-            owner: owner.to_owned(),
-            origin: Origin::MapFile { generation },
-            spec,
-            state: State::Away,
-            dirty: DirtyProps::default(),
-            dirty_retry_at: None,
-            dirty_failures: 0,
-            solid_state: SolidState::NotRequested,
-        }));
+        p.entries.extend(specs.into_iter().map(|spec| Entry::new(owner.to_owned(), Origin::MapFile { generation }, spec)));
         p.grid_dirty = true;
     });
 }
@@ -1431,81 +641,6 @@ pub fn release(owner: &str) {
     with(|p| retire(p, owner));
 }
 
-fn has_unsettled_work(p: &Placer) -> bool {
-    !p.pending_deletes.is_empty()
-        || !p.pending_unhides.is_empty()
-        || !p.pending_unloads.is_empty()
-        || !p.late.is_empty()
-        || p.pending_ledger_load.is_some()
-        || !p.retired_ledger_jobs.is_empty()
-        || p.entries
-            .iter()
-            .any(|e| matches!(e.state, State::Shown { .. } | State::Asked(_) | State::Loading(_)))
-        || p.hides.iter().any(|h| h.made.is_some())
-}
-
-fn push_late(late: &mut Vec<(Spec, Instant)>, spec: Spec, since: Instant) {
-    if let Some((_, prev)) = late
-        .iter_mut()
-        .find(|(s, _)| s.model == spec.model && s.pos == spec.pos)
-    {
-        *prev = (*prev).max(since);
-    } else {
-        late.push((spec, since));
-    }
-}
-
-/// Extracts every active and already-pending cleanup item without pre-capping,
-/// resetting entries/hides/queues while preserving any active unload handoff state.
-/// Used by both [`clear`] and [`unload`].
-fn take_all_for_cleanup(p: &mut Placer, now: Instant) -> UnloadSurvivors {
-    let mut deletes = std::mem::take(&mut p.pending_deletes);
-    for e in &p.entries {
-        if let State::Shown { guid, .. } = e.state
-            && !deletes.iter().any(|d| d.guid == guid)
-        {
-            deletes.push(PendingDelete::new(guid, e.spec.model, now));
-        }
-    }
-    let mut unhides = std::mem::take(&mut p.pending_unhides);
-    for h in &p.hides {
-        if h.made.is_some() && !unhides.iter().any(|u| u.spec == h.spec) {
-            unhides.push(PendingUnhide::new(h.spec, now));
-        }
-    }
-    let mut unloads = std::mem::take(&mut p.pending_unloads);
-    for e in &p.entries {
-        if matches!(e.state, State::Asked(_) | State::Loading(_))
-            && !unloads.iter().any(|u| u.model == e.spec.model)
-        {
-            unloads.push(PendingUnload::new(e.spec.model, now));
-        }
-    }
-    let mut late = std::mem::take(&mut p.late);
-    for e in &p.entries {
-        if matches!(e.state, State::Asked(_)) {
-            push_late(&mut late, e.spec, now);
-        }
-    }
-    let unload_handoff = p.unload_handoff.take();
-    let ledger_handed_off = p.ledger_handed_off;
-    let pending_ledger_load = p.pending_ledger_load.take();
-    let ledger_gen = p.ledger_gen;
-    let retired_ledger_jobs = std::mem::take(&mut p.retired_ledger_jobs);
-    *p = Placer::default();
-    p.unload_handoff = unload_handoff;
-    p.ledger_handed_off = ledger_handed_off;
-    p.pending_ledger_load = pending_ledger_load;
-    p.ledger_gen = ledger_gen;
-    p.retired_ledger_jobs = retired_ledger_jobs;
-    UnloadSurvivors {
-        deletes,
-        unhides,
-        unloads,
-        late,
-    }
-}
-
 /// The player leaves the server: every object goes and every hide is taken
 /// back, now. Requests still open are given up: their models released, and an
 /// object that turns up for one later is deleted (late spawns and unconfirmed
@@ -1535,1439 +670,8 @@ pub fn clear(m: &Mod) {
                     push_pending_unload(&mut p.pending_unloads, ul);
                 }
             }
+            p.survivors_rev = p.survivors_rev.wrapping_add(1);
         });
-    }
-}
-
-#[derive(Default, Debug, PartialEq)]
-struct CleanupLedger {
-    deletes: Vec<(Guid, u64, u8, u8, u64)>,
-    unhides: Vec<(HideSpec, u8)>,
-    unloads: Vec<(u64, u8)>,
-    late: Vec<(Spec, u64)>,
-}
-
-impl CleanupLedger {
-    fn is_empty(&self) -> bool {
-        self.deletes.is_empty()
-            && self.unhides.is_empty()
-            && self.unloads.is_empty()
-            && self.late.is_empty()
-    }
-}
-
-fn render_cleanup_ledger(proc_id: ProcessInstance, ledger: &CleanupLedger) -> String {
-    let mut out = format!("proc {} {:x}\n", proc_id.pid, proc_id.created);
-    for &(guid, model, ask, fail, wait_ms) in &ledger.deletes {
-        out.push_str(&format!(
-            "del {:x} {:x} {:x} {} {} {}\n",
-            guid.low, guid.high, model, ask, fail, wait_ms
-        ));
-    }
-    for &(spec, attempts) in &ledger.unhides {
-        out.push_str(&format!(
-            "unhide {:x} {:x} {:x} {:x} {:x} {}\n",
-            spec.model,
-            spec.pos[0].to_bits(),
-            spec.pos[1].to_bits(),
-            spec.pos[2].to_bits(),
-            spec.radius.to_bits(),
-            attempts
-        ));
-    }
-    for &(model, attempts) in &ledger.unloads {
-        out.push_str(&format!("unload {:x} {}\n", model, attempts));
-    }
-    for &(spec, rem_ms) in &ledger.late {
-        out.push_str(&format!(
-            "late {:x} {:x} {:x} {:x} {}\n",
-            spec.model,
-            spec.pos[0].to_bits(),
-            spec.pos[1].to_bits(),
-            spec.pos[2].to_bits(),
-            rem_ms
-        ));
-    }
-    out
-}
-
-fn parse_cleanup_ledger(text: &str, proc_id: ProcessInstance) -> CleanupLedger {
-    let mut out = CleanupLedger::default();
-    if proc_id.pid == 0 || proc_id.created == 0 {
-        return out;
-    }
-    let mut lines = text.lines();
-    let Some(header) = lines.next() else {
-        return out;
-    };
-    let mut hw = header.split_whitespace();
-    let header_ok = hw.next() == Some("proc")
-        && hw.next().and_then(|s| s.parse::<u32>().ok()) == Some(proc_id.pid)
-        && hw.next().and_then(|s| u64::from_str_radix(s, 16).ok()) == Some(proc_id.created)
-        && hw.next().is_none();
-    if !header_ok {
-        return out;
-    }
-    let hex_u64 = |s: Option<&str>| u64::from_str_radix(s?, 16).ok();
-    let hex_f32 = |s: Option<&str>| u32::from_str_radix(s?, 16).ok().map(f32::from_bits);
-    let dec_u8 = |s: Option<&str>| s?.parse::<u8>().ok();
-    let max_wait_ms = world::DeleteLedger::AGAIN_AFTER.as_millis() as u64;
-    let max_late_ms = LATE_FOR.as_millis() as u64;
-    let mut seen_deletes = std::collections::HashSet::new();
-    let mut seen_unhides = std::collections::HashSet::new();
-    let mut seen_unloads = std::collections::HashSet::new();
-    let mut seen_late: std::collections::HashMap<(u64, [u32; 3]), usize> = Default::default();
-    for line in lines {
-        let mut w = line.split_whitespace();
-        match w.next() {
-            Some("del") => {
-                let (Some(low), Some(high), Some(model), Some(ask), Some(fail), Some(wait_ms)) = (
-                    hex_u64(w.next()),
-                    hex_u64(w.next()),
-                    hex_u64(w.next()),
-                    dec_u8(w.next()),
-                    dec_u8(w.next()),
-                    w.next().and_then(|s| s.parse::<u64>().ok()),
-                ) else {
-                    continue;
-                };
-                if w.next().is_some() {
-                    continue;
-                }
-                let guid = Guid { low, high };
-                let wait_ms = wait_ms.min(max_wait_ms);
-                if guid != Guid::NONE && model != 0 && seen_deletes.insert((low, high)) {
-                    out.deletes.push((guid, model, ask, fail, wait_ms));
-                }
-            }
-            Some("unhide") => {
-                let (Some(model), Some(x), Some(y), Some(z), Some(r), Some(attempts)) = (
-                    hex_u64(w.next()),
-                    hex_f32(w.next()),
-                    hex_f32(w.next()),
-                    hex_f32(w.next()),
-                    hex_f32(w.next()),
-                    dec_u8(w.next()),
-                ) else {
-                    continue;
-                };
-                if w.next().is_some() {
-                    continue;
-                }
-                if let Ok(spec) = HideSpec::new(model, [f64::from(x), f64::from(y), f64::from(z)], f64::from(r)) {
-                    let key = (spec.model, spec.pos.map(f32::to_bits), spec.radius.to_bits());
-                    if seen_unhides.insert(key) {
-                        out.unhides.push((spec, attempts));
-                    }
-                }
-            }
-            Some("unload") => {
-                let (Some(model), Some(attempts)) = (hex_u64(w.next()), dec_u8(w.next())) else {
-                    continue;
-                };
-                if w.next().is_some() {
-                    continue;
-                }
-                if model != 0 && seen_unloads.insert(model) {
-                    out.unloads.push((model, attempts));
-                }
-            }
-            Some("late") => {
-                let (Some(model), Some(x), Some(y), Some(z), Some(rem_ms)) = (
-                    hex_u64(w.next()),
-                    hex_f32(w.next()),
-                    hex_f32(w.next()),
-                    hex_f32(w.next()),
-                    w.next().and_then(|s| s.parse::<u64>().ok()),
-                ) else {
-                    continue;
-                };
-                if w.next().is_some() {
-                    continue;
-                }
-                let rem_ms = rem_ms.min(max_late_ms);
-                if rem_ms > 0
-                    && let Ok(spec) = Spec::new(
-                        model,
-                        [f64::from(x), f64::from(y), f64::from(z)],
-                        [0.0; 3],
-                        false,
-                        true,
-                        DEFAULT_DISTANCE,
-                    )
-                {
-                    let key = (spec.model, spec.pos.map(f32::to_bits));
-                    if let Some(&idx) = seen_late.get(&key) {
-                        out.late[idx].1 = out.late[idx].1.max(rem_ms);
-                    } else {
-                        seen_late.insert(key, out.late.len());
-                        out.late.push((spec, rem_ms));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-#[derive(Default)]
-struct UnloadSurvivors {
-    deletes: Vec<PendingDelete>,
-    unhides: Vec<PendingUnhide>,
-    unloads: Vec<PendingUnload>,
-    late: Vec<(Spec, Instant)>,
-}
-
-impl UnloadSurvivors {
-    fn is_empty(&self) -> bool {
-        self.deletes.is_empty()
-            && self.unhides.is_empty()
-            && self.unloads.is_empty()
-            && self.late.is_empty()
-    }
-}
-
-fn merge_ledger_into_queues(ledger: CleanupLedger, queues: &mut UnloadSurvivors, now: Instant) {
-    for (guid, model, ask_attempts, fail_attempts, wait_ms) in ledger.deletes {
-        let mut pd = PendingDelete::new(guid, model, now);
-        pd.ask_attempts = ask_attempts;
-        pd.fail_attempts = fail_attempts;
-        pd.logged_stuck =
-            ask_attempts >= DELETE_MAX_ATTEMPTS || fail_attempts >= DELETE_FAIL_MAX_ATTEMPTS;
-        if wait_ms > 0 {
-            // Preserve DELETE_OBJECT cooldown across a fast DLL reload so we probe
-            // for retirement on the next look without issuing a duplicate delete.
-            let wait = Duration::from_millis(wait_ms);
-            let elapsed = world::DeleteLedger::AGAIN_AFTER.saturating_sub(wait);
-            pd.last_ask = Some(now.checked_sub(elapsed).unwrap_or(now));
-            pd.cooldown_until = Some(now + wait);
-            pd.next_try = now + wait;
-        }
-        push_pending_delete(&mut queues.deletes, pd);
-    }
-    for (spec, attempts) in ledger.unhides {
-        let mut uh = PendingUnhide::new(spec, now);
-        uh.attempts = attempts;
-        uh.logged_stuck = attempts >= CLEANUP_MAX_ATTEMPTS;
-        push_pending_unhide(&mut queues.unhides, uh);
-    }
-    for (model, attempts) in ledger.unloads {
-        let mut ul = PendingUnload::new(model, now);
-        ul.attempts = attempts;
-        ul.logged_stuck = attempts >= CLEANUP_MAX_ATTEMPTS;
-        push_pending_unload(&mut queues.unloads, ul);
-    }
-    for (spec, rem_ms) in ledger.late {
-        let elapsed = LATE_FOR.saturating_sub(Duration::from_millis(rem_ms));
-        let since = now.checked_sub(elapsed).unwrap_or(now);
-        push_late(&mut queues.late, spec, since);
-    }
-}
-
-fn apply_leftovers(p: &mut Placer, ledger: CleanupLedger, now: Instant) {
-    p.ledger_handed_off = false;
-    let mut hydrated = UnloadSurvivors::default();
-    merge_ledger_into_queues(ledger, &mut hydrated, now);
-    for pd in hydrated.deletes {
-        push_pending_delete(&mut p.pending_deletes, pd);
-    }
-    for uh in hydrated.unhides {
-        if !adopt_active_hide(&mut p.hides, &p.leaving, uh.spec, now) {
-            push_pending_unhide(&mut p.pending_unhides, uh);
-        }
-    }
-    for ul in hydrated.unloads {
-        if !model_in_use(p, ul.model, None) {
-            push_pending_unload(&mut p.pending_unloads, ul);
-        }
-    }
-    for (spec, since) in hydrated.late {
-        push_late(&mut p.late, spec, since);
-    }
-}
-
-struct UnloadOutcome {
-    #[cfg(test)]
-    ledger: CleanupLedger,
-    survivors: UnloadSurvivors,
-    pending_load: Option<PendingLedgerLoad>,
-    handoff_confirmed: bool,
-    persisted_ledger: bool,
-}
-
-fn build_cleanup_ledger(survivors: &UnloadSurvivors, now: Instant) -> CleanupLedger {
-    let mut ledger = CleanupLedger::default();
-    let max_wait_ms = world::DeleteLedger::AGAIN_AFTER.as_millis() as u64;
-    for pd in &survivors.deletes {
-        let wait_ms = delete_cooldown_rem(pd, now)
-            .as_millis()
-            .min(u128::from(max_wait_ms)) as u64;
-        ledger
-            .deletes
-            .push((pd.guid, pd.model, pd.ask_attempts, pd.fail_attempts, wait_ms));
-    }
-    for uh in &survivors.unhides {
-        ledger.unhides.push((uh.spec, uh.attempts));
-    }
-    for ul in &survivors.unloads {
-        ledger.unloads.push((ul.model, ul.attempts));
-    }
-    for &(spec, since) in &survivors.late {
-        let rem = LATE_FOR
-            .saturating_sub(now.saturating_duration_since(since))
-            .as_millis() as u64;
-        if rem > 0 {
-            if let Some((_, prev)) = ledger
-                .late
-                .iter_mut()
-                .find(|(s, _)| s.model == spec.model && s.pos == spec.pos)
-            {
-                *prev = (*prev).max(rem);
-            } else {
-                ledger.late.push((spec, rem));
-            }
-        }
-    }
-    ledger
-}
-
-#[cfg(windows)]
-fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    let to_wide = |p: &std::path::Path| -> std::io::Result<Vec<u16>> {
-        let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
-        if w.contains(&0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "path contains interior NUL",
-            ));
-        }
-        w.push(0);
-        Ok(w)
-    };
-    let src_w = to_wide(src)?;
-    let dst_w = to_wide(dst)?;
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(src, dst)
-}
-
-fn write_cleanup_ledger(
-    path: &std::path::Path,
-    proc_id: ProcessInstance,
-    ledger: &CleanupLedger,
-) -> std::io::Result<()> {
-    use std::io::Write;
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if proc_id.pid == 0 || proc_id.created == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "missing process-instance identity",
-        ));
-    }
-    let data = render_cleanup_ledger(proc_id, ledger);
-    if data.len() > CLEANUP_LEDGER_MAX_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "cleanup ledger exceeds size limit",
-        ));
-    }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid ledger path"))?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut created = None;
-    for _ in 0..16 {
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = parent.join(format!(".{name}.{}.{:x}.{seq}.tmp", proc_id.pid, proc_id.created));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => {
-                created = Some((tmp, file));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let (tmp, mut file) = created.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique temp file")
-    })?;
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(data.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = atomic_replace_file(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-enum LedgerReadError {
-    NotFound,
-    /// Exceeds `CLEANUP_LEDGER_MAX_BYTES` or invalid UTF-8: safe to discard.
-    Corrupt(&'static str),
-    /// Potentially transient filesystem I/O error (e.g. sharing violation, temporary lock,
-    /// permission error). Preserve the ledger file on disk and retry rather than dropping receipts.
-    Io(std::io::Error),
-}
-
-fn read_cleanup_ledger_bounded(path: &std::path::Path) -> Result<String, LedgerReadError> {
-    use std::io::Read;
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(LedgerReadError::NotFound),
-        Err(e) => return Err(LedgerReadError::Io(e)),
-    };
-    let mut buf = Vec::new();
-    if let Err(e) = file
-        .take((CLEANUP_LEDGER_MAX_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-    {
-        return Err(LedgerReadError::Io(e));
-    }
-    if buf.len() > CLEANUP_LEDGER_MAX_BYTES {
-        return Err(LedgerReadError::Corrupt("cleanup ledger exceeds size limit"));
-    }
-    String::from_utf8(buf).map_err(|_| LedgerReadError::Corrupt("cleanup ledger is not UTF-8"))
-}
-
-fn try_commit_ledger(
-    m: &Mod,
-    path: Option<&std::path::Path>,
-    proc_id: Option<ProcessInstance>,
-    ledger: &CleanupLedger,
-    preserve_existing_if_empty: bool,
-    log_defer_reason: bool,
-) -> bool {
-    if ledger.is_empty() {
-        if !preserve_existing_if_empty
-            && proc_id.is_some()
-            && let Some(p) = path
-        {
-            let _ = std::fs::remove_file(p);
-        }
-        return true;
-    }
-    let Some(p) = path else {
-        if log_defer_reason {
-            m.log(&format!(
-                "map objects: no data directory to persist {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s); keeping receipts alive until cleanup settles",
-                ledger.deletes.len(),
-                ledger.unhides.len(),
-                ledger.unloads.len(),
-                ledger.late.len()
-            ));
-        }
-        return false;
-    };
-    let Some(proc_id) = proc_id else {
-        if log_defer_reason {
-            m.log(&format!(
-                "map objects: no verified process identity to persist {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s); keeping receipts alive until cleanup settles",
-                ledger.deletes.len(),
-                ledger.unhides.len(),
-                ledger.unloads.len(),
-                ledger.late.len()
-            ));
-        }
-        return false;
-    };
-    match write_cleanup_ledger(p, proc_id, ledger) {
-        Ok(()) => {
-            m.log(&format!(
-                "map objects: unload kept {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s) for reload cleanup",
-                ledger.deletes.len(),
-                ledger.unhides.len(),
-                ledger.unloads.len(),
-                ledger.late.len()
-            ));
-            true
-        }
-        Err(e) => {
-            if log_defer_reason {
-                m.log(&format!(
-                    "map objects: failed to persist reload cleanup ledger ({} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s)): {e}; keeping receipts alive until handoff succeeds or cleanup settles",
-                    ledger.deletes.len(),
-                    ledger.unhides.len(),
-                    ledger.unloads.len(),
-                    ledger.late.len()
-                ));
-            }
-            false
-        }
-    }
-}
-
-fn restore_unload_survivors(p: &mut Placer, survivors: UnloadSurvivors, handoff: UnloadHandoff, now: Instant) {
-    for pd in survivors.deletes {
-        push_pending_delete(&mut p.pending_deletes, pd);
-    }
-    for uh in survivors.unhides {
-        if !adopt_active_hide(&mut p.hides, &p.leaving, uh.spec, now) {
-            push_pending_unhide(&mut p.pending_unhides, uh);
-        }
-    }
-    for ul in survivors.unloads {
-        if !model_in_use(p, ul.model, None) {
-            push_pending_unload(&mut p.pending_unloads, ul);
-        }
-    }
-    for (spec, since) in survivors.late {
-        push_late(&mut p.late, spec, since);
-    }
-    p.unload_handoff = Some(handoff);
-}
-
-fn sweep_late_for_unload(
-    m: &Mod,
-    deletes: &mut Vec<PendingDelete>,
-    late: &mut Vec<(Spec, Instant)>,
-    now: Instant,
-) {
-    let mut taken: Vec<Guid> = deletes.iter().map(|d| d.guid).collect();
-    let mut kept: Vec<(Spec, Instant)> = Vec::new();
-    for (spec, since) in std::mem::take(late) {
-        if LATE_FOR
-            .saturating_sub(now.saturating_duration_since(since))
-            .as_millis()
-            == 0
-        {
-            continue;
-        }
-        if let Some(g) = made(m, &spec, &taken) {
-            push_pending_delete(deletes, PendingDelete::new(g, spec.model, now));
-            taken.push(g);
-            continue;
-        }
-        push_late(&mut kept, spec, since);
-    }
-    *late = kept;
-}
-
-fn run_ledger_read_bg(
-    path: &std::path::Path,
-    proc_id: ProcessInstance,
-    unlink_on_load: bool,
-    stop: &std::sync::atomic::AtomicBool,
-) -> BgLedgerOutcome {
-    if stop.load(std::sync::atomic::Ordering::Acquire) {
-        return BgLedgerOutcome::Canceled;
-    }
-    match read_cleanup_ledger_bounded(path) {
-        Ok(text) => {
-            let ledger = parse_cleanup_ledger(&text, proc_id);
-            if !unlink_on_load || stop.load(std::sync::atomic::Ordering::Acquire) {
-                return BgLedgerOutcome::Loaded { ledger, unlinked: false };
-            }
-            let _ = std::fs::remove_file(path);
-            BgLedgerOutcome::Loaded { ledger, unlinked: true }
-        }
-        Err(LedgerReadError::NotFound) => BgLedgerOutcome::NotFound,
-        Err(LedgerReadError::Corrupt(why)) => {
-            if stop.load(std::sync::atomic::Ordering::Acquire) {
-                return BgLedgerOutcome::Canceled;
-            }
-            let _ = std::fs::remove_file(path);
-            BgLedgerOutcome::Corrupt(why)
-        }
-        Err(LedgerReadError::Io(e)) => BgLedgerOutcome::Io(e.to_string()),
-    }
-}
-
-fn spawn_ledger_read_job(
-    generation: u64,
-    path: std::path::PathBuf,
-    proc_id: ProcessInstance,
-    unlink_on_load: bool,
-) -> Result<LedgerReadJob, std::io::Error> {
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = std::sync::Arc::clone(&cancel);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<BgLedgerReply>(1);
-    let thread = std::thread::Builder::new()
-        .name("map-objects-ledger".into())
-        .spawn(move || {
-            let outcome = run_ledger_read_bg(&path, proc_id, unlink_on_load, &stop);
-            let _ = tx.send(BgLedgerReply { generation, outcome });
-        })?;
-    Ok(LedgerReadJob {
-        generation,
-        cancel,
-        rx,
-        thread: Some(thread),
-    })
-}
-
-/// Non-blocking consumption of a finished background ledger worker during unload / `can_unload`.
-/// Keeps active workers running (never cancels them and never reads synchronously on the game thread).
-/// Returns `(remaining_pending, just_failed_io)`.
-fn consume_finished_ledger_for_unload(
-    m: &Mod,
-    mut pl: PendingLedgerLoad,
-    queues: &mut UnloadSurvivors,
-    defer_unlink: bool,
-    now: Instant,
-) -> (Option<PendingLedgerLoad>, bool) {
-    let Some(mut job) = pl.in_flight.take() else {
-        return (Some(pl), false);
-    };
-    let Some(reply) = job.poll_finished() else {
-        pl.in_flight = Some(job);
-        return (Some(pl), false);
-    };
-    if reply.generation != pl.generation {
-        return (Some(pl), false);
-    }
-    match reply.outcome {
-        BgLedgerOutcome::Loaded { ledger, unlinked } => {
-            if !ledger.is_empty() {
-                m.log(&format!(
-                    "map objects: merged {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s) from background reload ledger before unload",
-                    ledger.deletes.len(),
-                    ledger.unhides.len(),
-                    ledger.unloads.len(),
-                    ledger.late.len()
-                ));
-                merge_ledger_into_queues(ledger, queues, now);
-            }
-            if !unlinked && !defer_unlink {
-                let _ = std::fs::remove_file(&pl.path);
-            }
-            (None, false)
-        }
-        BgLedgerOutcome::NotFound => (None, false),
-        BgLedgerOutcome::Corrupt(why) => {
-            m.log(&format!("map objects: ignoring corrupt cleanup ledger: {why}"));
-            (None, false)
-        }
-        BgLedgerOutcome::Io(err) => {
-            if !pl.logged_io_err {
-                pl.logged_io_err = true;
-                m.log(&format!(
-                    "map objects: temporarily could not read cleanup ledger ({err}); preserving file and retrying"
-                ));
-            }
-            pl.attempts = pl.attempts.saturating_add(1);
-            pl.next_try = now + cleanup_retry_delay(pl.attempts);
-            (Some(pl), true)
-        }
-        BgLedgerOutcome::Canceled => (Some(pl), false),
-    }
-}
-
-/// Launches at most one background ledger retry while unload is deferred with local survivors.
-fn maybe_spawn_unload_ledger_job(
-    m: &Mod,
-    pl: &mut PendingLedgerLoad,
-    defer_unlink: bool,
-    force_spawn_now: bool,
-    now: Instant,
-) {
-    if pl.in_flight.is_some() || (!force_spawn_now && now < pl.next_try) {
-        return;
-    }
-    match spawn_ledger_read_job(pl.generation, pl.path.clone(), pl.proc_id, !defer_unlink) {
-        Ok(job) => pl.in_flight = Some(job),
-        Err(e) => {
-            pl.attempts = pl.attempts.saturating_add(1);
-            if !pl.logged_io_err {
-                pl.logged_io_err = true;
-                m.log(&format!(
-                    "map objects: could not start background cleanup ledger read ({e}); preserving file and retrying"
-                ));
-            }
-            pl.next_try = now + cleanup_retry_delay(pl.attempts);
-        }
-    }
-}
-
-struct UnloadCtx<'a> {
-    path: Option<&'a std::path::Path>,
-    proc_id: Option<ProcessInstance>,
-    preserve_existing_if_empty: bool,
-    retired_in_flight: bool,
-}
-
-fn unload_drain_outcome(
-    m: &Mod,
-    mut queues: UnloadSurvivors,
-    ctx: UnloadCtx<'_>,
-    mut pending_load: Option<PendingLedgerLoad>,
-    now: Instant,
-) -> UnloadOutcome {
-    let mut just_failed_io = false;
-    if !ctx.retired_in_flight
-        && let Some(pl) = pending_load.take()
-    {
-        let defer_unlink =
-            ctx.path == Some(pl.path.as_path()) && ctx.proc_id.is_some() && !ctx.preserve_existing_if_empty;
-        let (next, failed_io) =
-            consume_finished_ledger_for_unload(m, pl, &mut queues, defer_unlink, now);
-        pending_load = next;
-        just_failed_io = failed_io;
-    }
-    sweep_late_for_unload(m, &mut queues.deletes, &mut queues.late, now);
-
-    let mut survivors = UnloadSurvivors {
-        deletes: Vec::new(),
-        unhides: Vec::new(),
-        unloads: Vec::new(),
-        late: queues.late,
-    };
-    for mut pd in queues.deletes {
-        let mut confirmed_gone = false;
-        let mut probe_failed = false;
-        let mut delete_failed = false;
-        let mut asked_this_unload = false;
-        for _ in 0..UNLOAD_IMMEDIATE_TRIES {
-            match world::existence(m, pd.guid) {
-                Some(false) => {
-                    confirmed_gone = true;
-                    break;
-                }
-                None => {
-                    probe_failed = true;
-                    continue;
-                }
-                Some(true) => {}
-            }
-            match same_owned_object(m, pd.guid, pd.model) {
-                Some(false) => {
-                    confirmed_gone = true;
-                    break;
-                }
-                None => {
-                    probe_failed = true;
-                    continue;
-                }
-                Some(true) => {}
-            }
-            probe_failed = false;
-            if !delete_cooldown_rem(&pd, now).is_zero() {
-                // Already submitted to DELETE_OBJECT within AGAIN_AFTER; keep for reload confirmation/retry.
-                break;
-            }
-            match world::try_delete_object(m, pd.guid, now) {
-                world::DeleteObjectOutcome::Asked => {
-                    asked_this_unload = true;
-                    pd.last_ask = Some(now);
-                    pd.cooldown_until = Some(now + world::DeleteLedger::AGAIN_AFTER);
-                    pd.ask_attempts = pd.ask_attempts.saturating_add(1);
-                    pd.next_try = now + world::DeleteLedger::AGAIN_AFTER;
-                    if world::existence(m, pd.guid) == Some(false) {
-                        confirmed_gone = true;
-                    }
-                    break;
-                }
-                world::DeleteObjectOutcome::Throttled => {
-                    asked_this_unload = true;
-                    pd.last_ask = Some(now);
-                    if pd.cooldown_until.is_none_or(|until| now >= until) {
-                        pd.cooldown_until = Some(now + world::DeleteLedger::AGAIN_AFTER);
-                    }
-                    pd.next_try = pd.next_try.max(now + world::DeleteLedger::AGAIN_AFTER);
-                    break;
-                }
-                world::DeleteObjectOutcome::Failed => {
-                    delete_failed = true;
-                }
-            }
-        }
-        if confirmed_gone {
-            continue;
-        }
-        if probe_failed || (!asked_this_unload && delete_failed) {
-            pd.fail_attempts = pd.fail_attempts.saturating_add(1);
-            pd.next_try = pd.next_try.max(now + cleanup_retry_delay(pd.fail_attempts));
-        } else {
-            let rem = delete_cooldown_rem(&pd, now);
-            if !rem.is_zero() {
-                pd.next_try = pd.next_try.max(now + rem);
-            }
-        }
-        log_delete_stuck(m, &mut pd, now);
-        survivors.deletes.push(pd);
-    }
-
-    for mut uh in queues.unhides {
-        if (0..UNLOAD_IMMEDIATE_TRIES).any(|_| unhide(m, &uh.spec)) {
-            continue;
-        }
-        uh.attempts = uh.attempts.saturating_add(1);
-        uh.next_try = now + cleanup_retry_delay(uh.attempts);
-        log_unhide_stuck(m, &mut uh, now);
-        survivors.unhides.push(uh);
-    }
-
-    for mut ul in queues.unloads {
-        if (0..UNLOAD_IMMEDIATE_TRIES).any(|_| unload_model(m, ul.model)) {
-            continue;
-        }
-        ul.attempts = ul.attempts.saturating_add(1);
-        ul.next_try = now + cleanup_retry_delay(ul.attempts);
-        log_unload_stuck(m, &mut ul, now);
-        survivors.unloads.push(ul);
-    }
-
-    let ledger = build_cleanup_ledger(&survivors, now);
-    let non_empty = !ledger.is_empty();
-    let (handoff_confirmed, persisted_ledger) =
-        if ctx.retired_in_flight || pending_load.as_ref().is_some_and(|pl| pl.in_flight.is_some()) {
-            (false, false)
-        } else if let Some(mut pl) = pending_load.take() {
-            if non_empty {
-                m.log(&format!(
-                    "map objects: previous reload cleanup ledger is still unreadable; deferring unload to preserve unread receipts alongside {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s)",
-                    ledger.deletes.len(),
-                    ledger.unhides.len(),
-                    ledger.unloads.len(),
-                    ledger.late.len()
-                ));
-                let defer_unlink = ctx.path == Some(pl.path.as_path())
-                    && ctx.proc_id.is_some()
-                    && !ctx.preserve_existing_if_empty;
-                maybe_spawn_unload_ledger_job(m, &mut pl, defer_unlink, !just_failed_io, now);
-                pending_load = Some(pl);
-                (false, false)
-            } else {
-                (true, true)
-            }
-        } else {
-            let confirmed = try_commit_ledger(
-                m,
-                ctx.path,
-                ctx.proc_id,
-                &ledger,
-                ctx.preserve_existing_if_empty,
-                true,
-            );
-            (confirmed, confirmed && non_empty)
-        };
-    UnloadOutcome {
-        #[cfg(test)]
-        ledger,
-        survivors,
-        pending_load,
-        handoff_confirmed,
-        persisted_ledger,
-    }
-}
-
-#[cfg(test)]
-fn unload_drain(
-    m: &Mod,
-    queues: UnloadSurvivors,
-    path: Option<&std::path::Path>,
-    proc_id: Option<ProcessInstance>,
-    now: Instant,
-) -> CleanupLedger {
-    let ctx = UnloadCtx {
-        path,
-        proc_id,
-        preserve_existing_if_empty: false,
-        retired_in_flight: false,
-    };
-    unload_drain_outcome(m, queues, ctx, None, now).ledger
-}
-
-enum PollUnload {
-    Settled,
-    HandedOff,
-    Deferred(UnloadSurvivors),
-}
-
-fn poll_unload_step(
-    handoff: &mut UnloadHandoff,
-    mut queues: UnloadSurvivors,
-    preserve_existing_if_empty: bool,
-    retired_in_flight: bool,
-    now: Instant,
-) -> PollUnload {
-    let m = &handoff.m;
-    if !retired_in_flight
-        && let Some(pl) = handoff.pending_load.take()
-    {
-        let defer_unlink = handoff.path.as_deref() == Some(pl.path.as_path())
-            && handoff.proc_id.is_some()
-            && !preserve_existing_if_empty;
-        let (next, _) = consume_finished_ledger_for_unload(m, pl, &mut queues, defer_unlink, now);
-        if next.is_none() {
-            handoff.next_write_try = now;
-        }
-        handoff.pending_load = next;
-    }
-    sweep_late_for_unload(m, &mut queues.deletes, &mut queues.late, now);
-
-    queues.deletes.retain_mut(|pd| {
-        if pd.last_ask.is_none() && now < pd.next_try {
-            return true;
-        }
-        !step_delete(m, pd, now)
-    });
-    queues.unhides.retain_mut(|uh| now < uh.next_try || !step_unhide(m, uh, now));
-    queues.unloads.retain_mut(|ul| now < ul.next_try || !step_unload(m, ul, now));
-
-    if retired_in_flight || handoff.pending_load.as_ref().is_some_and(|pl| pl.in_flight.is_some()) {
-        return PollUnload::Deferred(queues);
-    }
-    if queues.is_empty() {
-        if handoff.pending_load.is_some() {
-            handoff.pending_load = None;
-            return PollUnload::HandedOff;
-        }
-        if !preserve_existing_if_empty
-            && handoff.proc_id.is_some()
-            && let Some(p) = handoff.path.as_deref()
-        {
-            let _ = std::fs::remove_file(p);
-        }
-        return PollUnload::Settled;
-    }
-    if let Some(mut pl) = handoff.pending_load.take() {
-        let defer_unlink = handoff.path.as_deref() == Some(pl.path.as_path())
-            && handoff.proc_id.is_some()
-            && !preserve_existing_if_empty;
-        maybe_spawn_unload_ledger_job(m, &mut pl, defer_unlink, false, now);
-        handoff.pending_load = Some(pl);
-        return PollUnload::Deferred(queues);
-    }
-    if handoff.path.is_some() && handoff.proc_id.is_some() && now >= handoff.next_write_try {
-        let ledger = build_cleanup_ledger(&queues, now);
-        if try_commit_ledger(
-            m,
-            handoff.path.as_deref(),
-            handoff.proc_id,
-            &ledger,
-            preserve_existing_if_empty,
-            false,
-        ) {
-            return PollUnload::HandedOff;
-        }
-        handoff.next_write_try = now + CLEANUP_RETRY_AFTER;
-    }
-    PollUnload::Deferred(queues)
-}
-
-fn take_pending_for_unload(p: &mut Placer) -> Option<PendingLedgerLoad> {
-    let handoff_pending = p.unload_handoff.take().and_then(|h| h.pending_load);
-    match (p.pending_ledger_load.take(), handoff_pending) {
-        (Some(newer), Some(mut older)) => {
-            if let Some(job) = older.in_flight.take() {
-                job.cancel();
-                p.retired_ledger_jobs.push(job);
-            }
-            Some(newer)
-        }
-        (Some(pl), None) | (None, Some(pl)) => Some(pl),
-        (None, None) => None,
-    }
-}
-
-#[cfg(test)]
-fn unload_placer(
-    m: &Mod,
-    p: &mut Placer,
-    path: Option<std::path::PathBuf>,
-    proc_id: Option<ProcessInstance>,
-    now: Instant,
-) -> bool {
-    p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
-    if p.unload_handoff.is_some() && p.entries.is_empty() && p.hides.is_empty() {
-        return false;
-    }
-    let queues = take_all_for_cleanup(p, now);
-    let pending_load = take_pending_for_unload(p);
-    let already_handed_off = p.ledger_handed_off;
-    let retired_in_flight = !p.retired_ledger_jobs.is_empty();
-    if already_handed_off && !retired_in_flight && pending_load.is_none() && queues.is_empty() {
-        return true;
-    }
-    let ctx = UnloadCtx {
-        path: path.as_deref(),
-        proc_id,
-        preserve_existing_if_empty: already_handed_off,
-        retired_in_flight,
-    };
-    let outcome = unload_drain_outcome(m, queues, ctx, pending_load, now);
-    if outcome.handoff_confirmed {
-        if outcome.persisted_ledger {
-            p.ledger_handed_off = true;
-        }
-        !has_unsettled_work(p)
-    } else {
-        restore_unload_survivors(
-            p,
-            outcome.survivors,
-            UnloadHandoff {
-                m: m.clone(),
-                path,
-                proc_id,
-                pending_load: outcome.pending_load,
-                next_write_try: now + CLEANUP_RETRY_AFTER,
-            },
-            now,
-        );
-        false
-    }
-}
-
-#[cfg(test)]
-fn poll_unload_placer(p: &mut Placer, now: Instant) -> bool {
-    p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
-    let Some(mut handoff) = p.unload_handoff.take() else {
-        return !has_unsettled_work(p);
-    };
-    let queues = UnloadSurvivors {
-        deletes: std::mem::take(&mut p.pending_deletes),
-        unhides: std::mem::take(&mut p.pending_unhides),
-        unloads: std::mem::take(&mut p.pending_unloads),
-        late: std::mem::take(&mut p.late),
-    };
-    let preserve_existing = p.ledger_handed_off;
-    let retired_in_flight = !p.retired_ledger_jobs.is_empty();
-    match poll_unload_step(&mut handoff, queues, preserve_existing, retired_in_flight, now) {
-        PollUnload::Settled => !has_unsettled_work(p),
-        PollUnload::HandedOff => {
-            p.ledger_handed_off = true;
-            !has_unsettled_work(p)
-        }
-        PollUnload::Deferred(survivors) => {
-            restore_unload_survivors(p, survivors, handoff, now);
-            false
-        }
-    }
-}
-
-pub fn unload(m: &Mod) {
-    let now = Instant::now();
-    let Some((queues, already_handed_off, pending_load, retired_in_flight)) = with(|p| {
-        p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
-        if p.unload_handoff.is_some() && p.entries.is_empty() && p.hides.is_empty() {
-            return None;
-        }
-        let queues = take_all_for_cleanup(p, now);
-        let pending_load = take_pending_for_unload(p);
-        Some((
-            queues,
-            p.ledger_handed_off,
-            pending_load,
-            !p.retired_ledger_jobs.is_empty(),
-        ))
-    }) else {
-        return;
-    };
-    if already_handed_off && !retired_in_flight && pending_load.is_none() && queues.is_empty() {
-        return;
-    }
-    let dir = m.data_dir();
-    let path = (!dir.as_os_str().is_empty()).then(|| dir.join(CLEANUP_LEDGER));
-    let proc_id = current_process_instance().or_else(|| pending_load.as_ref().map(|pl| pl.proc_id));
-    let ctx = UnloadCtx {
-        path: path.as_deref(),
-        proc_id,
-        preserve_existing_if_empty: already_handed_off,
-        retired_in_flight,
-    };
-    let outcome = unload_drain_outcome(m, queues, ctx, pending_load, now);
-    if outcome.handoff_confirmed {
-        if outcome.persisted_ledger {
-            with(|p| p.ledger_handed_off = true);
-        }
-    } else {
-        with(|p| {
-            restore_unload_survivors(
-                p,
-                outcome.survivors,
-                UnloadHandoff {
-                    m: m.clone(),
-                    path,
-                    proc_id,
-                    pending_load: outcome.pending_load,
-                    next_write_try: now + CLEANUP_RETRY_AFTER,
-                },
-                now,
-            );
-        });
-    }
-}
-
-pub(crate) fn can_unload() -> bool {
-    let taken = with(|p| {
-        p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
-        let Some(handoff) = p.unload_handoff.take() else {
-            return Err(!has_unsettled_work(p));
-        };
-        Ok((
-            handoff,
-            UnloadSurvivors {
-                deletes: std::mem::take(&mut p.pending_deletes),
-                unhides: std::mem::take(&mut p.pending_unhides),
-                unloads: std::mem::take(&mut p.pending_unloads),
-                late: std::mem::take(&mut p.late),
-            },
-            p.ledger_handed_off,
-            !p.retired_ledger_jobs.is_empty(),
-        ))
-    });
-    let (mut handoff, queues, preserve_existing, retired_in_flight) = match taken {
-        Ok(v) => v,
-        Err(ready) => return ready,
-    };
-    let now = Instant::now();
-    match poll_unload_step(&mut handoff, queues, preserve_existing, retired_in_flight, now) {
-        PollUnload::Settled => with(|p| {
-            p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
-            !has_unsettled_work(p)
-        }),
-        PollUnload::HandedOff => with(|p| {
-            p.ledger_handed_off = true;
-            p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
-            !has_unsettled_work(p)
-        }),
-        PollUnload::Deferred(survivors) => {
-            with(|p| restore_unload_survivors(p, survivors, handoff, now));
-            false
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LedgerLoadOutcome {
-    Done(usize),
-    NotFound,
-    Corrupt,
-    RetryLater,
-    Stale,
-}
-
-fn schedule_ledger_load(
-    p: &mut Placer,
-    path: std::path::PathBuf,
-    proc_id: ProcessInstance,
-    now: Instant,
-) -> u64 {
-    if let Some(mut prev) = p.pending_ledger_load.take()
-        && let Some(job) = prev.in_flight.take()
-    {
-        job.cancel();
-        p.retired_ledger_jobs.push(job);
-    }
-    p.ledger_gen = p.ledger_gen.wrapping_add(1).max(1);
-    let generation = p.ledger_gen;
-    p.pending_ledger_load = Some(PendingLedgerLoad {
-        generation,
-        path,
-        proc_id,
-        next_try: now,
-        attempts: 0,
-        logged_io_err: false,
-        in_flight: None,
-    });
-    generation
-}
-
-fn apply_bg_ledger_reply(
-    m: &Mod,
-    p: &mut Placer,
-    reply: BgLedgerReply,
-    now: Instant,
-) -> LedgerLoadOutcome {
-    let Some(pending) = p.pending_ledger_load.as_mut() else {
-        return LedgerLoadOutcome::Stale;
-    };
-    if reply.generation != pending.generation {
-        return LedgerLoadOutcome::Stale;
-    }
-    match reply.outcome {
-        BgLedgerOutcome::Loaded { ledger, unlinked } => {
-            if !unlinked {
-                pending.next_try = now + cleanup_retry_delay(pending.attempts.max(1));
-                return LedgerLoadOutcome::RetryLater;
-            }
-            p.pending_ledger_load = None;
-            let total =
-                ledger.deletes.len() + ledger.unhides.len() + ledger.unloads.len() + ledger.late.len();
-            if total > 0 {
-                m.log(&format!(
-                    "map objects: continuing {} delete(s), {} unhide(s), {} model unload(s), {} late sweep(s) from previous load",
-                    ledger.deletes.len(),
-                    ledger.unhides.len(),
-                    ledger.unloads.len(),
-                    ledger.late.len()
-                ));
-                apply_leftovers(p, ledger, now);
-            }
-            LedgerLoadOutcome::Done(total)
-        }
-        BgLedgerOutcome::NotFound => {
-            p.pending_ledger_load = None;
-            LedgerLoadOutcome::NotFound
-        }
-        BgLedgerOutcome::Corrupt(why) => {
-            m.log(&format!("map objects: ignoring corrupt cleanup ledger: {why}"));
-            p.pending_ledger_load = None;
-            LedgerLoadOutcome::Corrupt
-        }
-        BgLedgerOutcome::Io(err) => {
-            pending.attempts = pending.attempts.saturating_add(1);
-            if !pending.logged_io_err {
-                pending.logged_io_err = true;
-                m.log(&format!(
-                    "map objects: temporarily could not read cleanup ledger ({err}); preserving file and retrying"
-                ));
-            }
-            pending.next_try = now + cleanup_retry_delay(pending.attempts);
-            LedgerLoadOutcome::RetryLater
-        }
-        BgLedgerOutcome::Canceled => {
-            pending.next_try = now + cleanup_retry_delay(pending.attempts.max(1));
-            LedgerLoadOutcome::RetryLater
-        }
-    }
-}
-
-/// Non-blocking game-frame step for the reload cleanup ledger: reaps completed background
-/// requests, applies generation-matched results, and launches at most one background read
-/// when retry backoff has elapsed. Never blocks or touches the filesystem on the game frame.
-fn step_ledger_load(m: &Mod, p: &mut Placer, now: Instant) -> Option<LedgerLoadOutcome> {
-    p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
-    let mut outcome = None;
-    let finished = if let Some(pending) = p.pending_ledger_load.as_mut()
-        && let Some(job) = pending.in_flight.as_mut()
-    {
-        match job.poll_finished() {
-            Some(reply) => {
-                pending.in_flight = None;
-                Some(reply)
-            }
-            None => return None,
-        }
-    } else {
-        None
-    };
-    if let Some(reply) = finished {
-        outcome = Some(apply_bg_ledger_reply(m, p, reply, now));
-    }
-    let Some(pending) = p.pending_ledger_load.as_mut() else {
-        return outcome;
-    };
-    if pending.in_flight.is_some() || !p.retired_ledger_jobs.is_empty() || now < pending.next_try {
-        return outcome;
-    }
-    match spawn_ledger_read_job(pending.generation, pending.path.clone(), pending.proc_id, true) {
-        Ok(job) => pending.in_flight = Some(job),
-        Err(e) => {
-            pending.attempts = pending.attempts.saturating_add(1);
-            if !pending.logged_io_err {
-                pending.logged_io_err = true;
-                m.log(&format!(
-                    "map objects: could not start background cleanup ledger read ({e}); preserving file and retrying"
-                ));
-            }
-            pending.next_try = now + cleanup_retry_delay(pending.attempts);
-            outcome = Some(LedgerLoadOutcome::RetryLater);
-        }
-    }
-    outcome
-}
-
-/// At DLL load: schedules one background request to resume any unconfirmed map-object
-/// cleanup persisted by a previous load in this exact game process instance (discarding
-/// ledgers from earlier processes or reused PIDs, while preserving and retrying on
-/// recoverable I/O errors without blocking the game frame).
-pub fn load_leftovers(m: &Mod) {
-    let dir = m.data_dir();
-    if dir.as_os_str().is_empty() {
-        return;
-    }
-    let Some(proc_id) = current_process_instance() else {
-        m.log("map objects: could not verify process identity; skipping reload cleanup ledger");
-        return;
-    };
-    let now = Instant::now();
-    with(|p| {
-        schedule_ledger_load(p, dir.join(CLEANUP_LEDGER), proc_id, now);
-        let _ = step_ledger_load(m, p, now);
-    });
-}
-
-/// Checks whether `g` still identifies our script-owned object of `model`.
-/// `Some(false)` means the guid was recycled for another model/entity type/owner.
-/// `None` means a native probe transiently failed and identity is uncertain.
-fn same_owned_object(m: &Mod, g: Guid, model: u64) -> Option<bool> {
-    if world::model_of(m, g)? != model {
-        return Some(false);
-    }
-    let a = Args::new().guid(g);
-    if m.call(n::GET_ENTITY_TYPE, &a)?.int() != 3 {
-        return Some(false);
-    }
-    if !m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false))?.bool() {
-        return Some(false);
-    }
-    Some(true)
-}
-
-fn log_delete_stuck(m: &Mod, pd: &mut PendingDelete, now: Instant) {
-    if !pd.logged_stuck
-        && (pd.ask_attempts >= DELETE_MAX_ATTEMPTS
-            || pd.fail_attempts >= DELETE_FAIL_MAX_ATTEMPTS
-            || now.saturating_duration_since(pd.queued_at) >= DELETE_MAX_AGE)
-    {
-        pd.logged_stuck = true;
-        m.log(&format!(
-            "map objects: deletion of {:016x} still unconfirmed after {} attempt(s); keeping receipt alive",
-            pd.model,
-            pd.total_attempts()
-        ));
-    }
-}
-
-fn log_unhide_stuck(m: &Mod, uh: &mut PendingUnhide, now: Instant) {
-    if !uh.logged_stuck
-        && (uh.attempts >= CLEANUP_MAX_ATTEMPTS
-            || now.saturating_duration_since(uh.queued_at) >= CLEANUP_MAX_AGE)
-    {
-        uh.logged_stuck = true;
-        m.log(&format!(
-            "map objects: stock model hide {:016x} still unconfirmed after {} attempt(s); keeping receipt alive",
-            uh.spec.model, uh.attempts
-        ));
-    }
-}
-
-fn log_unload_stuck(m: &Mod, ul: &mut PendingUnload, now: Instant) {
-    if !ul.logged_stuck
-        && (ul.attempts >= CLEANUP_MAX_ATTEMPTS
-            || now.saturating_duration_since(ul.queued_at) >= CLEANUP_MAX_AGE)
-    {
-        ul.logged_stuck = true;
-        m.log(&format!(
-            "map objects: model unload {:016x} still unconfirmed after {} attempt(s); keeping receipt alive",
-            ul.model, ul.attempts
-        ));
-    }
-}
-
-/// Returns `true` only once the engine confirms the entity is gone (or its GUID
-/// was recycled for a different entity). Otherwise preserves the receipt with backoff.
-fn step_delete(m: &Mod, pd: &mut PendingDelete, now: Instant) -> bool {
-    match world::existence(m, pd.guid) {
-        Some(false) => return true,
-        None => {
-            if now >= pd.next_try {
-                pd.next_try = now + CLEANUP_RETRY_AFTER;
-            }
-            log_delete_stuck(m, pd, now);
-            return false;
-        }
-        Some(true) => {}
-    }
-    match same_owned_object(m, pd.guid, pd.model) {
-        Some(false) => return true,
-        None => {
-            if now >= pd.next_try {
-                pd.next_try = now + CLEANUP_RETRY_AFTER;
-            }
-            log_delete_stuck(m, pd, now);
-            return false;
-        }
-        Some(true) => {}
-    }
-    if now < pd.next_try {
-        return false;
-    }
-    match world::try_delete_object(m, pd.guid, now) {
-        world::DeleteObjectOutcome::Asked => {
-            pd.last_ask = Some(now);
-            pd.cooldown_until = Some(now + world::DeleteLedger::AGAIN_AFTER);
-            pd.ask_attempts = pd.ask_attempts.saturating_add(1);
-            pd.next_try = now + world::DeleteLedger::AGAIN_AFTER;
-            if world::existence(m, pd.guid) == Some(false) {
-                return true;
-            }
-            log_delete_stuck(m, pd, now);
-            false
-        }
-        world::DeleteObjectOutcome::Throttled => {
-            pd.last_ask = Some(now);
-            if pd.cooldown_until.is_none_or(|until| now >= until) {
-                pd.cooldown_until = Some(now + world::DeleteLedger::AGAIN_AFTER);
-            }
-            pd.next_try = pd.next_try.max(now + CLEANUP_RETRY_AFTER);
-            log_delete_stuck(m, pd, now);
-            false
-        }
-        world::DeleteObjectOutcome::Failed => {
-            pd.fail_attempts = pd.fail_attempts.saturating_add(1);
-            pd.next_try = now + cleanup_retry_delay(pd.fail_attempts);
-            log_delete_stuck(m, pd, now);
-            false
-        }
-    }
-}
-
-fn step_unhide(m: &Mod, uh: &mut PendingUnhide, now: Instant) -> bool {
-    if unhide(m, &uh.spec) {
-        return true;
-    }
-    uh.attempts = uh.attempts.saturating_add(1);
-    uh.next_try = now + cleanup_retry_delay(uh.attempts);
-    log_unhide_stuck(m, uh, now);
-    false
-}
-
-fn step_unload(m: &Mod, ul: &mut PendingUnload, now: Instant) -> bool {
-    if unload_model(m, ul.model) {
-        return true;
-    }
-    ul.attempts = ul.attempts.saturating_add(1);
-    ul.next_try = now + cleanup_retry_delay(ul.attempts);
-    log_unload_stuck(m, ul, now);
-    false
-}
-
-fn start_delete(m: &Mod, pending: &mut Vec<PendingDelete>, g: Guid, model: u64, now: Instant) {
-    if let Some(existing) = pending.iter_mut().find(|d| d.guid == g) {
-        if step_delete(m, existing, now) {
-            pending.retain(|d| d.guid != g);
-        }
-        return;
-    }
-    let mut pd = PendingDelete::new(g, model, now);
-    if !step_delete(m, &mut pd, now) {
-        push_pending_delete(pending, pd);
     }
 }
 
@@ -3264,230 +968,6 @@ pub(crate) fn models() -> Vec<u64> {
     })
 }
 
-/// Drains queued removals (retaining unconfirmed cleanup until the engine confirms),
-/// retries any deferred reload-ledger read, and retries transiently failed `settle()`
-/// native writes with exponential backoff.
-fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
-    let _ = step_ledger_load(m, p, now);
-    if !p.pending_deletes.is_empty() {
-        let mut budget = ASK_A_LOOK * 8;
-        p.pending_deletes.retain_mut(|pd| {
-            if budget == 0 || pd.last_ask.is_some() || now < pd.next_try {
-                return true;
-            }
-            budget -= 1;
-            !step_delete(m, pd, now)
-        });
-    }
-    if !p.pending_unloads.is_empty() {
-        let mut budget = UNLOAD_A_FRAME;
-        let mut drop_indices = Vec::new();
-        for i in 0..p.pending_unloads.len() {
-            if budget == 0 {
-                break;
-            }
-            let model = p.pending_unloads[i].model;
-            if model_in_use(p, model, None) {
-                drop_indices.push(i);
-                continue;
-            }
-            if now < p.pending_unloads[i].next_try {
-                continue;
-            }
-            budget -= 1;
-            if step_unload(m, &mut p.pending_unloads[i], now) {
-                drop_indices.push(i);
-            }
-        }
-        for i in drop_indices.into_iter().rev() {
-            p.pending_unloads.swap_remove(i);
-        }
-    }
-    if !p.pending_unhides.is_empty() {
-        let mut budget = HIDE_A_LOOK;
-        let hides = &mut p.hides;
-        let leaving = &p.leaving;
-        p.pending_unhides.retain_mut(|uh| {
-            if adopt_active_hide(hides, leaving, uh.spec, now) {
-                return false;
-            }
-            if budget == 0 || now < uh.next_try {
-                return true;
-            }
-            budget -= 1;
-            !step_unhide(m, uh, now)
-        });
-    }
-    if !p.pending_moves {
-        return;
-    }
-    if p.live_dirty {
-        rebuild_live(p);
-    }
-    let live_len = p.live.len();
-    if live_len == 0 {
-        p.pending_moves = false;
-        p.move_from = 0;
-        return;
-    }
-    let mut any_retryable = false;
-    let mut any_due = false;
-    for &i in &p.live {
-        let e = &p.entries[i];
-        if e.dirty.any() && e.dirty_failures < MOVE_MAX_ATTEMPTS {
-            any_retryable = true;
-            if e.dirty_retry_at.is_none_or(|at| now >= at) {
-                any_due = true;
-                break;
-            }
-        }
-    }
-    if !any_retryable {
-        p.pending_moves = false;
-        return;
-    }
-    if !any_due {
-        return;
-    }
-    let Some(me) = game::player_ped(m).and_then(|ped| game::coords(m, ped)) else {
-        return;
-    };
-    let start = p.move_from % live_len;
-    let mut moved = 0usize;
-    let mut any_left = false;
-    let mut advanced = 0usize;
-    for k in 0..live_len {
-        let pos = (start + k) % live_len;
-        let i = p.live[pos];
-        let e = &mut p.entries[i];
-        if !e.dirty.any() || e.dirty_failures >= MOVE_MAX_ATTEMPTS {
-            advanced = k + 1;
-            continue;
-        }
-        let State::Shown { guid, mut frozen, mut solid } = e.state else {
-            e.dirty.clear();
-            e.dirty_retry_at = None;
-            e.dirty_failures = 0;
-            advanced = k + 1;
-            continue;
-        };
-        if e.dirty_retry_at.is_some_and(|at| now < at) {
-            any_left = true;
-            advanced = k + 1;
-            continue;
-        }
-        if moved >= MOVE_A_FRAME {
-            any_left = true;
-            break;
-        }
-        moved += 1;
-        advanced = k + 1;
-        if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
-            start_delete(m, &mut p.pending_deletes, guid, e.spec.model, now);
-            e.state = State::Away;
-            e.solid_state = SolidState::NotRequested;
-            e.dirty.clear();
-            e.dirty_retry_at = None;
-            e.dirty_failures = 0;
-            continue;
-        }
-        match world::existence(m, guid) {
-            Some(false) => {
-                e.state = State::Away;
-                e.solid_state = SolidState::NotRequested;
-                e.dirty.clear();
-                e.dirty_retry_at = None;
-                e.dirty_failures = 0;
-                continue;
-            }
-            None => {
-                e.dirty_failures = e.dirty_failures.saturating_add(1);
-                if e.dirty_failures >= MOVE_MAX_ATTEMPTS {
-                    m.log(&format!(
-                        "map objects: [{}] could not apply pending update for {:016x} after {} attempt(s)",
-                        e.owner, e.spec.model, e.dirty_failures
-                    ));
-                    e.dirty_retry_at = None;
-                } else {
-                    e.dirty_retry_at = Some(now + move_retry_delay(e.dirty_failures));
-                    any_left = true;
-                }
-                continue;
-            }
-            Some(true) => {}
-        }
-        match same_owned_object(m, guid, e.spec.model) {
-            Some(false) => {
-                e.state = State::Away;
-                e.solid_state = SolidState::NotRequested;
-                e.dirty.clear();
-                e.dirty_retry_at = None;
-                e.dirty_failures = 0;
-                continue;
-            }
-            None => {
-                e.dirty_failures = e.dirty_failures.saturating_add(1);
-                if e.dirty_failures >= MOVE_MAX_ATTEMPTS {
-                    m.log(&format!(
-                        "map objects: [{}] could not apply pending update for {:016x} after {} attempt(s)",
-                        e.owner, e.spec.model, e.dirty_failures
-                    ));
-                    e.dirty_retry_at = None;
-                } else {
-                    e.dirty_retry_at = Some(now + move_retry_delay(e.dirty_failures));
-                    any_left = true;
-                }
-                continue;
-            }
-            Some(true) => {}
-        }
-        if e.dirty.mission && apply_mission(m, guid) {
-            e.dirty.mission = false;
-        }
-        if e.dirty.coords && apply_coords(m, guid, e.spec.pos) {
-            e.dirty.coords = false;
-        }
-        if e.dirty.rotation && apply_rotation(m, guid, e.spec.rotation) {
-            e.dirty.rotation = false;
-        }
-        if e.dirty.frozen {
-            if frozen == Some(e.spec.frozen) {
-                e.dirty.frozen = false;
-            } else if apply_frozen(m, guid, e.spec.frozen) {
-                frozen = Some(e.spec.frozen);
-                e.dirty.frozen = false;
-            }
-        }
-        if e.dirty.solid {
-            if solid == Some(e.spec.solid) {
-                e.dirty.solid = false;
-            } else if apply_solid(m, guid, e.spec.solid) {
-                solid = Some(e.spec.solid);
-                e.dirty.solid = false;
-            }
-        }
-        e.state = State::Shown { guid, frozen, solid };
-        if e.dirty.any() {
-            e.dirty_failures = e.dirty_failures.saturating_add(1);
-            if e.dirty_failures >= MOVE_MAX_ATTEMPTS {
-                m.log(&format!(
-                    "map objects: [{}] could not apply pending update for {:016x} after {} attempt(s)",
-                    e.owner, e.spec.model, e.dirty_failures
-                ));
-                e.dirty_retry_at = None;
-            } else {
-                e.dirty_retry_at = Some(now + move_retry_delay(e.dirty_failures));
-                any_left = true;
-            }
-        } else {
-            e.dirty_retry_at = None;
-            e.dirty_failures = 0;
-        }
-    }
-    p.move_from = (start + advanced) % live_len;
-    p.pending_moves = any_left;
-}
-
 /// Drains queued removals/unhides/unloads and retries failed `settle()` writes
 /// each frame, and looks at all entries every [`LOOK_EVERY`]: makes, finds,
 /// keeps and removes.
@@ -3673,7 +1153,9 @@ fn look_with(
         for model in models {
             queue_unload(&mut p.pending_unloads, model, now);
         }
-        p.late.extend(late);
+        for (spec, since) in late {
+            push_late(&mut p.late, spec, since);
+        }
         p.leaving = leaving
             .into_iter()
             .filter(|l| {
@@ -3736,19 +1218,11 @@ fn look_with(
         let State::Shown { guid, .. } = e.state else { continue };
         if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
             start_delete(m, &mut p.pending_deletes, guid, e.spec.model, now);
-            e.state = State::Away;
-            e.solid_state = SolidState::NotRequested;
-            e.dirty.clear();
-            e.dirty_retry_at = None;
-            e.dirty_failures = 0;
+            e.reset_away();
         } else if checked < CHECK_A_LOOK {
             checked += 1;
             if world::existence(m, guid) == Some(false) {
-                e.state = State::Away;
-                e.solid_state = SolidState::NotRequested;
-                e.dirty.clear();
-                e.dirty_retry_at = None;
-                e.dirty_failures = 0;
+                e.reset_away();
             }
         }
     }
@@ -3774,11 +1248,7 @@ fn look_with(
                 if let Some(g) = made(m, &spec, &taken) {
                     if !in_reach(dist(spec.pos, me), spec.distance, true) {
                         start_delete(m, &mut p.pending_deletes, g, spec.model, now);
-                        p.entries[i].state = State::Away;
-                        p.entries[i].solid_state = SolidState::NotRequested;
-                        p.entries[i].dirty.clear();
-                        p.entries[i].dirty_retry_at = None;
-                        p.entries[i].dirty_failures = 0;
+                        p.entries[i].reset_away();
                     } else {
                         let (frozen, solid, dirty) = settle(m, g, &spec);
                         p.entries[i].state = State::Shown {
@@ -3796,16 +1266,12 @@ fn look_with(
                             p.entries[i].dirty_failures = 0;
                         }
                     }
-                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload_model(m, spec.model) {
-                        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
-                    }
+                    maybe_unload_model(m, p, &look, spec.model, i, now);
                 } else if now.duration_since(at) > MAKE_FOR {
                     m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking", p.entries[i].owner, spec.model, spec.pos, MAKE_FOR.as_secs()));
-                    p.late.push((spec, now));
+                    push_late(&mut p.late, spec, now);
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload_model(m, spec.model) {
-                        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
-                    }
+                    maybe_unload_model(m, p, &look, spec.model, i, now);
                 } else {
                     busy += 1;
                 }
@@ -3815,16 +1281,13 @@ fn look_with(
                     // Gone out of reach while it loaded.
                     p.entries[i].state = State::Away;
                     p.entries[i].solid_state = SolidState::NotRequested;
-                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload_model(m, spec.model) {
-                        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
-                    }
+                    maybe_unload_model(m, p, &look, spec.model, i, now);
                 } else if !faded_in || asks >= ASK_A_LOOK || crowded(p, &look, i) {
                     // Its turn comes at a later look.
                     busy += 1;
                 } else if world::load_model(m, spec.model) {
                     last_load_pos = Some(pos);
-                    let shown: Vec<Guid> =
-                        look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
+                    let shown: Vec<Guid> = look.iter().filter_map(|&j| p.entries[j].state.guid()).collect();
                     let doomed: Vec<Guid> = p.pending_deletes.iter().map(|d| d.guid).collect();
                     match site_status(m, &spec, &shown, &doomed) {
                         Site::Empty => match try_ask_entry(m, &mut p.entries[i], now, since, &mut prepare_solid) {
@@ -3834,9 +1297,7 @@ fn look_with(
                             }
                             AskOutcome::TimedOut => {
                                 asks += 1;
-                                if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload_model(m, spec.model) {
-                                    push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
-                                }
+                                maybe_unload_model(m, p, &look, spec.model, i, now);
                             }
                         },
                         Site::Deleting if now.duration_since(since) <= LOAD_FOR => {
@@ -3845,17 +1306,13 @@ fn look_with(
                         }
                         Site::Deleting | Site::Occupied => {
                             p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                            if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload_model(m, spec.model) {
-                                push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
-                            }
+                            maybe_unload_model(m, p, &look, spec.model, i, now);
                         }
                     }
                 } else if now.duration_since(since) > LOAD_FOR {
                     m.log(&format!("map objects: [{}] {:016x} not loaded in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                    if !model_in_use_in(&p.entries, &look, spec.model, Some(i)) && !unload_model(m, spec.model) {
-                        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
-                    }
+                    maybe_unload_model(m, p, &look, spec.model, i, now);
                 } else {
                     busy += 1;
                 }
@@ -3923,13 +1380,10 @@ fn look_with(
                 }
             }
             p.entries[i].state = State::Loading(now);
-            if world::load_model(m, spec.model) {
-                if matches!(try_ask_entry(m, &mut p.entries[i], now, now, &mut prepare_solid), AskOutcome::TimedOut)
-                    && !model_in_use_in(&p.entries, &look, spec.model, Some(i))
-                    && !unload_model(m, spec.model)
-                {
-                    push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(spec.model, now));
-                }
+            if world::load_model(m, spec.model)
+                && matches!(try_ask_entry(m, &mut p.entries[i], now, now, &mut prepare_solid), AskOutcome::TimedOut)
+            {
+                maybe_unload_model(m, p, &look, spec.model, i, now);
             }
         }
     }
@@ -3982,6 +1436,2546 @@ fn format_status(p: &Placer) -> String {
 /// What `mod sixm maps` shows: entries and objects in the game, by resource.
 pub fn status() -> String {
     with(|p| format_status(p))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingDelete {
+    guid: Guid,
+    model: u64,
+    queued_at: Instant,
+    last_ask: Option<Instant>,
+    cooldown_until: Option<Instant>,
+    next_try: Instant,
+    ask_attempts: u8,
+    fail_attempts: u8,
+    logged_stuck: bool,
+}
+
+impl PendingDelete {
+    fn new(guid: Guid, model: u64, now: Instant) -> Self {
+        Self { guid, model, queued_at: now, last_ask: None, cooldown_until: None, next_try: now, ask_attempts: 0, fail_attempts: 0, logged_stuck: false }
+    }
+    fn total_attempts(&self) -> u8 { self.ask_attempts.saturating_add(self.fail_attempts) }
+}
+
+fn delete_cooldown_rem(pd: &PendingDelete, now: Instant) -> Duration {
+    match (pd.cooldown_until, pd.last_ask) {
+        (Some(until), _) => until.saturating_duration_since(now),
+        (None, Some(t)) => world::DeleteLedger::AGAIN_AFTER.saturating_sub(now.saturating_duration_since(t)),
+        (None, None) => Duration::ZERO,
+    }
+}
+
+fn cleanup_retry_delay(attempts: u8) -> Duration {
+    CLEANUP_RETRY_AFTER.saturating_mul(1u32 << u32::from(attempts.saturating_sub(1).min(3))).min(DELETE_FAIL_RETRY_MAX)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingUnhide { spec: HideSpec, queued_at: Instant, next_try: Instant, attempts: u8, logged_stuck: bool }
+
+impl PendingUnhide {
+    fn new(spec: HideSpec, now: Instant) -> Self { Self { spec, queued_at: now, next_try: now, attempts: 0, logged_stuck: false } }
+    fn failed_once(spec: HideSpec, now: Instant) -> Self { Self { spec, queued_at: now, next_try: now + CLEANUP_RETRY_AFTER, attempts: 1, logged_stuck: false } }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingUnload { model: u64, queued_at: Instant, next_try: Instant, attempts: u8, logged_stuck: bool }
+
+impl PendingUnload {
+    fn new(model: u64, now: Instant) -> Self { Self { model, queued_at: now, next_try: now, attempts: 0, logged_stuck: false } }
+    fn failed_once(model: u64, now: Instant) -> Self { Self { model, queued_at: now, next_try: now + CLEANUP_RETRY_AFTER, attempts: 1, logged_stuck: false } }
+}
+
+fn maybe_unload_model(m: &Mod, p: &mut Placer, look: &[usize], model: u64, skip: usize, now: Instant) {
+    if !model_in_use_in(&p.entries, look, model, Some(skip)) && !unload_model(m, model) {
+        push_pending_unload(&mut p.pending_unloads, PendingUnload::failed_once(model, now));
+    }
+}
+
+/// Process-instance identity (PID + OS process creation stamp) so a ledger from an
+/// earlier process cannot match after PID reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessInstance {
+    pid: u32,
+    created: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_starttime(stat: &str) -> Option<u64> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
+        .filter(|&t| t != 0)
+}
+
+#[cfg(windows)]
+fn current_process_created() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut created = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let ok = unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exit, &mut kernel, &mut user)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (ticks != 0).then_some(ticks)
+}
+
+#[cfg(target_os = "linux")]
+fn current_process_created() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    parse_linux_proc_stat_starttime(&stat)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn current_process_created() -> Option<u64> {
+    None
+}
+
+fn current_process_instance() -> Option<ProcessInstance> {
+    let pid = std::process::id();
+    if pid == 0 {
+        return None;
+    }
+    let created = current_process_created()?;
+    (created != 0).then_some(ProcessInstance { pid, created })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LedgerJobKind {
+    Read,
+    Write,
+    Unlink,
+}
+
+enum LedgerOp {
+    Read {
+        path: std::path::PathBuf,
+        proc_id: ProcessInstance,
+        unlink_on_load: bool,
+    },
+    Write {
+        path: std::path::PathBuf,
+        proc_id: ProcessInstance,
+        ledger: CleanupLedger,
+        revision: u64,
+    },
+    Unlink {
+        path: std::path::PathBuf,
+    },
+}
+
+enum BgLedgerOutcome {
+    /// File read & parsed for `proc_id`; `unlinked` is false if deferred or canceled before unlink.
+    Loaded { ledger: CleanupLedger, unlinked: bool },
+    NotFound,
+    /// Oversized or invalid UTF-8; unlinked on the background worker.
+    Corrupt(&'static str),
+    /// Atomic write + `sync_all` + replace committed on disk for `revision`.
+    Written { revision: u64 },
+    /// Ledger file removed (or already absent).
+    Unlinked,
+    /// Recoverable filesystem I/O error; file / receipts preserved for retry.
+    Io(String),
+    /// Canceled before reading/unlinking; file remains untouched on disk.
+    Canceled,
+}
+
+struct BgLedgerReply {
+    generation: u64,
+    kind: LedgerJobKind,
+    path: std::path::PathBuf,
+    outcome: BgLedgerOutcome,
+}
+
+struct LedgerJob {
+    generation: u64,
+    kind: LedgerJobKind,
+    path: std::path::PathBuf,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<BgLedgerReply>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LedgerJob {
+    fn cancel(&self) {
+        if self.kind == LedgerJobKind::Read {
+            self.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Non-blocking poll: returns `Some(reply)` only after the worker thread has finished
+    /// and been joined, so the game frame never waits and the DLL never unloads while
+    /// a background thread is still executing.
+    fn poll_finished(&mut self) -> Option<BgLedgerReply> {
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return None;
+        }
+        Some(self.join_reply())
+    }
+
+    /// Blocking join used only when unloading under a legacy loader without
+    /// `larp_host_deferred_unload_v1`.
+    fn wait_finished(&mut self) -> BgLedgerReply {
+        self.join_reply()
+    }
+
+    fn join_reply(&mut self) -> BgLedgerReply {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        match self.rx.try_recv() {
+            Ok(reply) => reply,
+            Err(_) => BgLedgerReply {
+                generation: self.generation,
+                kind: self.kind,
+                path: self.path.clone(),
+                outcome: BgLedgerOutcome::Io("ledger background request ended without result".into()),
+            },
+        }
+    }
+}
+
+struct PendingLedgerLoad {
+    generation: u64,
+    path: std::path::PathBuf,
+    proc_id: ProcessInstance,
+    next_try: Instant,
+    attempts: u8,
+    logged_io_err: bool,
+}
+
+struct UnloadHandoff {
+    m: Mod,
+    path: Option<std::path::PathBuf>,
+    proc_id: Option<ProcessInstance>,
+    pending_load: Option<PendingLedgerLoad>,
+    /// Prior ledger loaded with deferred unlink; replaced by `Write` on the same path or
+    /// unlinked asynchronously on the worker once cleanup settles.
+    deferred_unlink: Option<std::path::PathBuf>,
+    next_write_try: Instant,
+    write_attempts: u8,
+    unlink_attempts: u8,
+    logged_write_err: bool,
+    logged_unlink_err: bool,
+    logged_pending_read_defer: bool,
+    write_gen: Option<u64>,
+    unlink_gen: Option<u64>,
+}
+
+impl UnloadHandoff {
+    fn new(
+        m: Mod,
+        path: Option<std::path::PathBuf>,
+        proc_id: Option<ProcessInstance>,
+        pending_load: Option<PendingLedgerLoad>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            m,
+            path,
+            proc_id,
+            pending_load,
+            deferred_unlink: None,
+            next_write_try: now,
+            write_attempts: 0,
+            unlink_attempts: 0,
+            logged_write_err: false,
+            logged_unlink_err: false,
+            logged_pending_read_defer: false,
+            write_gen: None,
+            unlink_gen: None,
+        }
+    }
+}
+
+fn ensure_server_idx(p: &mut Placer) {
+    if !p.server_dirty {
+        return;
+    }
+    p.server_idx.clear();
+    for (i, e) in p.entries.iter().enumerate() {
+        if e.is_server_prop() {
+            p.server_idx.push(i);
+        }
+    }
+    p.server_dirty = false;
+}
+
+fn push_pending_delete(pending: &mut Vec<PendingDelete>, item: PendingDelete) {
+    if !pending.iter().any(|d| d.guid == item.guid) {
+        pending.push(item);
+    }
+}
+
+fn queue_delete(pending: &mut Vec<PendingDelete>, guid: Guid, model: u64, now: Instant) {
+    push_pending_delete(pending, PendingDelete::new(guid, model, now));
+}
+
+fn push_pending_unhide(pending: &mut Vec<PendingUnhide>, item: PendingUnhide) {
+    if !pending.iter().any(|h| h.spec == item.spec) {
+        pending.push(item);
+    }
+}
+
+#[cfg(test)]
+fn queue_unhide(pending: &mut Vec<PendingUnhide>, spec: HideSpec, now: Instant) {
+    push_pending_unhide(pending, PendingUnhide::new(spec, now));
+}
+
+fn push_pending_unload(pending: &mut Vec<PendingUnload>, item: PendingUnload) {
+    if !pending.iter().any(|u| u.model == item.model) {
+        pending.push(item);
+    }
+}
+
+fn queue_unload(pending: &mut Vec<PendingUnload>, model: u64, now: Instant) {
+    push_pending_unload(pending, PendingUnload::new(model, now));
+}
+
+/// Whether `h` is an active (non-leaving) hide.
+fn is_active_hide(h: &Hide, leaving: &[(String, u64)]) -> bool {
+    !leaves(leaving, &h.owner, h.generation)
+}
+
+/// Checks whether any active (non-leaving) hide still owns `spec`. If so, ensures at least one
+/// matching active hide has `made = Some(now)` (transferring engine ownership of an already-applied
+/// hide) and returns `true`, so callers skip `REMOVE_MODEL_HIDE` without leaking or flickering.
+fn adopt_active_hide(
+    hides: &mut [Hide],
+    leaving: &[(String, u64)],
+    spec: HideSpec,
+    now: Instant,
+) -> bool {
+    let mut first_match = None;
+    let mut any_made = false;
+    for (idx, h) in hides.iter().enumerate() {
+        if h.spec == spec && is_active_hide(h, leaving) {
+            if first_match.is_none() {
+                first_match = Some(idx);
+            }
+            if h.made.is_some() {
+                any_made = true;
+                break;
+            }
+        }
+    }
+    if let Some(idx) = first_match {
+        if !any_made {
+            hides[idx].made = Some(now);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn model_in_use_in(entries: &[Entry], indices: &[usize], model: u64, skip: Option<usize>) -> bool {
+    indices.iter().any(|&j| {
+        Some(j) != skip && {
+            let e = &entries[j];
+            e.spec.model == model && matches!(e.state, State::Loading(_) | State::Asked(_))
+        }
+    })
+}
+
+fn model_in_use(p: &Placer, model: u64, skip: Option<usize>) -> bool {
+    if !p.live_dirty {
+        model_in_use_in(&p.entries, &p.live, model, skip)
+    } else {
+        p.entries.iter().enumerate().any(|(j, e)| {
+            Some(j) != skip
+                && e.spec.model == model
+                && matches!(e.state, State::Loading(_) | State::Asked(_))
+        })
+    }
+}
+
+fn retire_entry_state(p: &mut Placer, state: State, spec: Spec, now: Instant) {
+    match state {
+        State::Shown { guid, .. } => queue_delete(&mut p.pending_deletes, guid, spec.model, now),
+        State::Asked(_) => {
+            push_late(&mut p.late, spec, now);
+            queue_unload(&mut p.pending_unloads, spec.model, now);
+        }
+        State::Loading(_) => queue_unload(&mut p.pending_unloads, spec.model, now),
+        State::Away | State::Wait(_) | State::Refused => {}
+    }
+    p.survivors_rev = p.survivors_rev.wrapping_add(1);
+}
+
+impl Placer {
+    fn has_global_room(&self) -> bool {
+        if self.entries.len() < ALL {
+            return true;
+        }
+        let active_all = if self.leaving.is_empty() {
+            self.entries.len()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| !e.map_leaving(&self.leaving))
+                .count()
+        };
+        active_all < ALL
+    }
+
+    /// Removes `entries[idx]` via `swap_remove`, keeping `server_idx` and `live`
+    /// consistent without rescanning `entries`. The caller must already have
+    /// removed `idx` from `server_idx`.
+    fn remove_entry_at(&mut self, idx: usize, now: Instant) {
+        let removed = self.entries.swap_remove(idx);
+        let last = self.entries.len();
+        if idx != last {
+            if self.entries[idx].is_server_prop() && !self.server_dirty {
+                if let Some(slot) = self.server_idx.iter_mut().find(|slot| **slot == last) {
+                    *slot = idx;
+                }
+            }
+            if !self.live_dirty {
+                self.live.retain(|&i| i != idx);
+                if let Some(slot) = self.live.iter_mut().find(|slot| **slot == last) {
+                    *slot = idx;
+                }
+            }
+        } else if !self.live_dirty {
+            self.live.retain(|&i| i != idx);
+        }
+        retire_entry_state(self, removed.state, removed.spec, now);
+        self.grid_dirty = true;
+    }
+
+    fn set_server_prop(
+        &mut self,
+        owner: &str,
+        id: u64,
+        spec: Spec,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        if id == 0 || owner.is_empty() || owner.len() > MAX_SERVER_OWNER_BYTES {
+            return Err("server prop: invalid id or owner");
+        }
+        ensure_server_idx(self);
+        let mut owned = 0usize;
+        let mut existing = None;
+        for &idx in &self.server_idx {
+            let e = &self.entries[idx];
+            if e.server_id() == Some(id) {
+                existing = Some(idx);
+            }
+            if e.owner == owner {
+                owned += 1;
+            }
+        }
+        if let Some(idx) = existing {
+            if self.entries[idx].owner != owner {
+                if owned >= SERVER_PER_RESOURCE {
+                    return Err("server prop: at most 512 props per resource");
+                }
+                self.entries[idx].owner = owner.to_owned();
+            }
+            let old_spec = self.entries[idx].spec;
+            if old_spec == spec {
+                return Ok(());
+            }
+            let old_state = self.entries[idx].state;
+            self.entries[idx].spec = spec;
+            self.entries[idx].reset_away();
+            retire_entry_state(self, old_state, old_spec, now);
+            self.grid_dirty = true;
+            self.live_dirty = true;
+            return Ok(());
+        }
+        if owned >= SERVER_PER_RESOURCE {
+            return Err("server prop: at most 512 props per resource");
+        }
+        if self.server_idx.len() >= SERVER_ALL {
+            return Err("server prop: at most 2048 props in all");
+        }
+        if !self.has_global_room() {
+            return Err("server prop: map object limit reached");
+        }
+        let idx = self.entries.len();
+        self.entries.push(Entry::new(owner.to_owned(), Origin::ServerProp { id }, spec));
+        self.server_idx.push(idx);
+        if !self.grid_dirty {
+            self.grid.entry(cell_of(spec.pos)).or_default().push(idx as u32);
+            self.reach = self.reach.max(spec.distance + KEEP_BEYOND);
+        }
+        Ok(())
+    }
+
+    fn remove_server_prop(&mut self, id: u64, now: Instant) -> bool {
+        ensure_server_idx(self);
+        let Some(pos) = self
+            .server_idx
+            .iter()
+            .position(|&idx| self.entries[idx].server_id() == Some(id))
+        else {
+            return false;
+        };
+        let idx = self.server_idx.swap_remove(pos);
+        self.remove_entry_at(idx, now);
+        true
+    }
+
+    fn remove_server_props_batch(
+        &mut self,
+        ids: &std::collections::HashSet<u64>,
+        now: Instant,
+    ) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        if ids.len() <= 32 {
+            let mut any = false;
+            for &id in ids {
+                any |= self.remove_server_prop(id, now);
+            }
+            return any;
+        }
+        ensure_server_idx(self);
+        let any_drop = self.server_idx.iter().any(|&idx| {
+            self.entries[idx]
+                .server_id()
+                .is_some_and(|id| ids.contains(&id))
+        });
+        if !any_drop {
+            return false;
+        }
+        let mut to_retire = Vec::new();
+        self.entries.retain(|e| {
+            if let Some(id) = e.server_id()
+                && ids.contains(&id)
+            {
+                to_retire.push((e.state, e.spec));
+                false
+            } else {
+                true
+            }
+        });
+        for (state, spec) in to_retire {
+            retire_entry_state(self, state, spec, now);
+        }
+        self.grid_dirty = true;
+        self.live_dirty = true;
+        self.server_dirty = true;
+        true
+    }
+
+    fn retain_server_props(&mut self, keep: &std::collections::HashSet<u64>, now: Instant) -> bool {
+        ensure_server_idx(self);
+        let any_drop = self.server_idx.iter().any(|&idx| {
+            self.entries[idx]
+                .server_id()
+                .is_some_and(|id| !keep.contains(&id))
+        });
+        if !any_drop {
+            return false;
+        }
+        let mut to_retire = Vec::new();
+        self.entries.retain(|e| {
+            if let Some(id) = e.server_id()
+                && !keep.contains(&id)
+            {
+                to_retire.push((e.state, e.spec));
+                false
+            } else {
+                true
+            }
+        });
+        for (state, spec) in to_retire {
+            retire_entry_state(self, state, spec, now);
+        }
+        self.grid_dirty = true;
+        self.live_dirty = true;
+        self.server_dirty = true;
+        true
+    }
+}
+
+/// Whether this build has the natives needed to place objects.
+pub fn supported(m: &Mod) -> bool {
+    m.native_exists(n::CREATE_OBJECT)
+        && m.native_exists(n::GET_CLOSEST_OBJECT_OF_TYPE)
+        && m.native_exists(n::DELETE_OBJECT)
+}
+
+/// Whether any map-file or server-placed prop or hide is held.
+pub fn has_any() -> bool {
+    with(|p| !p.entries.is_empty() || !p.hides.is_empty() || p.server_snap.is_some())
+}
+
+fn parse_server_item(v: &serde_json::Value) -> Option<(u64, &str, Spec)> {
+    let o = v.as_object()?;
+    let id = o.get("id")?.as_u64().filter(|&id| id > 0)?;
+    let owner = o.get("r")?.as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= MAX_SERVER_OWNER_BYTES
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })?;
+    let model = parse_model_hash(o.get("m")?.as_str()?)?;
+    let three = |key: &str| -> Option<[f64; 3]> {
+        let a = o.get(key)?.as_array()?;
+        if a.len() != 3 {
+            return None;
+        }
+        Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+    };
+    let pos = three("p")?;
+    let rot = three("rot")?;
+    let solid = o.get("s")?.as_bool()?;
+    let frozen = o.get("f")?.as_bool()?;
+    let distance = o.get("d")?.as_f64()?;
+    let spec = Spec::new(model, pos, rot, solid, frozen, distance).ok()?;
+    Some((id, owner, spec))
+}
+
+fn stage_server_item(
+    staged: &mut std::collections::BTreeMap<u64, (String, Spec)>,
+    id: u64,
+    owner: &str,
+    spec: Spec,
+) -> Result<(), &'static str> {
+    if let Some((prev_owner, _)) = staged.get(&id) {
+        if prev_owner != owner {
+            let owned = staged.values().filter(|(o, _)| o == owner).count();
+            if owned >= SERVER_PER_RESOURCE {
+                return Err("server prop: at most 512 props per resource");
+            }
+        }
+        staged.insert(id, (owner.to_owned(), spec));
+        return Ok(());
+    }
+    if staged.len() >= SERVER_ALL {
+        return Err("server prop: at most 2048 props in all");
+    }
+    let owned = staged.values().filter(|(o, _)| o == owner).count();
+    if owned >= SERVER_PER_RESOURCE {
+        return Err("server prop: at most 512 props per resource");
+    }
+    staged.insert(id, (owner.to_owned(), spec));
+    Ok(())
+}
+
+/// Applies one `sixm:props1` message from the server (`snap`, `set`, or `del`).
+/// Every field and array length is bounded and re-checked on the client before
+/// entering [`Placer`]. Snapshots stage items until `done: true` and prune
+/// replaced entries *before* inserting new ones so full-cap replacements never drop props.
+pub(crate) fn apply_server_event(m: &Mod, args: &[serde_json::Value]) {
+    let Some(obj) = args.first().and_then(|v| v.as_object()) else {
+        return;
+    };
+    let Some(op) = obj.get("op").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let now = Instant::now();
+    let mut logged_err = false;
+    with(|p| match op {
+        "snap" => {
+            let reset = obj.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            let done = obj.get("done").and_then(|v| v.as_bool()).unwrap_or(true);
+            if reset {
+                p.server_snap = Some(std::collections::BTreeMap::new());
+            } else if p.server_snap.is_none() {
+                return;
+            }
+            if let Some(items) = obj.get("items").and_then(|v| v.as_array())
+                && let Some(staged) = p.server_snap.as_mut()
+            {
+                for item in items.iter().take(SERVER_ALL) {
+                    let Some((id, owner, spec)) = parse_server_item(item) else {
+                        if !logged_err {
+                            m.log("map objects: ignored malformed server prop in snapshot");
+                            logged_err = true;
+                        }
+                        continue;
+                    };
+                    if let Err(why) = stage_server_item(staged, id, owner, spec)
+                        && !logged_err
+                    {
+                        m.log(&format!("map objects: [{owner}] {why}"));
+                        logged_err = true;
+                    }
+                }
+            }
+            if done && let Some(staged) = p.server_snap.take() {
+                let keep: std::collections::HashSet<u64> = staged.keys().copied().collect();
+                p.retain_server_props(&keep, now);
+                for (id, (owner, spec)) in staged {
+                    if let Err(why) = p.set_server_prop(&owner, id, spec, now)
+                        && !logged_err
+                    {
+                        m.log(&format!("map objects: [{owner}] {why}"));
+                        logged_err = true;
+                    }
+                }
+            }
+        }
+        "set" => {
+            if let Some(items) = obj.get("items").and_then(|v| v.as_array()) {
+                for item in items.iter().take(SERVER_ALL) {
+                    let Some((id, owner, spec)) = parse_server_item(item) else {
+                        if !logged_err {
+                            m.log("map objects: ignored malformed server prop");
+                            logged_err = true;
+                        }
+                        continue;
+                    };
+                    let res = if let Some(staged) = p.server_snap.as_mut() {
+                        stage_server_item(staged, id, owner, spec)
+                    } else {
+                        p.set_server_prop(owner, id, spec, now)
+                    };
+                    if let Err(why) = res
+                        && !logged_err
+                    {
+                        m.log(&format!("map objects: [{owner}] {why}"));
+                        logged_err = true;
+                    }
+                }
+            }
+        }
+        "del" => {
+            if let Some(ids) = obj.get("ids").and_then(|v| v.as_array()) {
+                let mut gone = std::collections::HashSet::with_capacity(ids.len().min(SERVER_ALL));
+                for v in ids.iter().take(SERVER_ALL) {
+                    if let Some(id) = v.as_u64().filter(|&id| id > 0) {
+                        gone.insert(id);
+                    }
+                }
+                if let Some(staged) = p.server_snap.as_mut() {
+                    for id in gone {
+                        staged.remove(&id);
+                    }
+                } else {
+                    p.remove_server_props_batch(&gone, now);
+                }
+            }
+        }
+        _ => {}
+    });
+}
+
+/// Immediately removes every server-placed prop (disconnect / server switch),
+/// leaving `.map.json` entries untouched. Unconfirmed deletes and failed unloads
+/// are retained until the engine confirms cleanup.
+pub fn clear_server_props(m: &Mod) {
+    let now = Instant::now();
+    let (shown, models): (Vec<(Guid, u64)>, Vec<u64>) = with(|p| {
+        p.server_snap = None;
+        let mut guids = Vec::new();
+        let mut models = Vec::new();
+        let mut late = Vec::new();
+        let mut any = false;
+        p.entries.retain(|e| {
+            if !e.is_server_prop() {
+                return true;
+            }
+            any = true;
+            match e.state {
+                State::Shown { guid, .. } => guids.push((guid, e.spec.model)),
+                State::Asked(_) => {
+                    late.push((e.spec, now));
+                    models.push(e.spec.model);
+                }
+                State::Loading(_) => models.push(e.spec.model),
+                State::Away | State::Wait(_) | State::Refused => {}
+            }
+            false
+        });
+        if any {
+            p.grid_dirty = true;
+            p.live_dirty = true;
+            p.server_dirty = true;
+            for (spec, since) in late {
+                push_late(&mut p.late, spec, since);
+            }
+            p.survivors_rev = p.survivors_rev.wrapping_add(1);
+        }
+        models.sort_unstable();
+        models.dedup();
+        models.retain(|&model| !model_in_use(p, model, None));
+        (guids, models)
+    });
+    let mut keep_deletes = Vec::new();
+    for (g, model) in shown {
+        let mut pd = PendingDelete::new(g, model, now);
+        if !step_delete(m, &mut pd, now) {
+            keep_deletes.push(pd);
+        }
+    }
+    let mut keep_unloads = Vec::new();
+    for model in models {
+        let mut ul = PendingUnload::new(model, now);
+        if !step_unload(m, &mut ul, now) {
+            keep_unloads.push(ul);
+        }
+    }
+    if !keep_deletes.is_empty() || !keep_unloads.is_empty() {
+        with(|p| {
+            for pd in keep_deletes {
+                push_pending_delete(&mut p.pending_deletes, pd);
+            }
+            for ul in keep_unloads {
+                if !model_in_use(p, ul.model, None) {
+                    push_pending_unload(&mut p.pending_unloads, ul);
+                }
+            }
+            p.survivors_rev = p.survivors_rev.wrapping_add(1);
+        });
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn recreate_server_props_in(p: &mut Placer, owners: &[String], now: Instant) {
+    let mut to_retire = Vec::new();
+    for e in &mut p.entries {
+        if !e.is_server_prop() || !owners.iter().any(|o| o == &e.owner) || e.state == State::Away {
+            continue;
+        }
+        let old_state = e.state;
+        e.reset_away();
+        to_retire.push((old_state, e.spec));
+    }
+    if !to_retire.is_empty() {
+        for (state, spec) in to_retire {
+            retire_entry_state(p, state, spec, now);
+        }
+        p.live_dirty = true;
+    }
+}
+
+/// Retires any live or previously refused server-placed props owned by `owners` back to
+/// `State::Away` so they respawn with freshly activated server custom models and grown boxes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn recreate_server_props_for(owners: &[String]) {
+    if owners.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    with(|p| recreate_server_props_in(p, owners, now));
+}
+
+fn has_unsettled_work(p: &Placer) -> bool {
+    !p.pending_deletes.is_empty()
+        || !p.pending_unhides.is_empty()
+        || !p.pending_unloads.is_empty()
+        || !p.late.is_empty()
+        || p.unload_handoff.is_some()
+        || p.pending_ledger_load.is_some()
+        || p.active_ledger_job.is_some()
+        || !p.retired_ledger_jobs.is_empty()
+        || p.entries
+            .iter()
+            .any(|e| matches!(e.state, State::Shown { .. } | State::Asked(_) | State::Loading(_)))
+        || p.hides.iter().any(|h| h.made.is_some())
+}
+
+fn push_late(late: &mut Vec<(Spec, Instant)>, spec: Spec, since: Instant) {
+    if let Some((_, prev)) = late
+        .iter_mut()
+        .find(|(s, _)| s.model == spec.model && s.pos == spec.pos)
+    {
+        *prev = (*prev).max(since);
+    } else {
+        late.push((spec, since));
+    }
+}
+
+/// Extracts every active and already-pending cleanup item without pre-capping,
+/// resetting entries/hides/queues while preserving any active unload handoff state.
+/// Used by both [`clear`] and [`unload`].
+fn take_all_for_cleanup(p: &mut Placer, now: Instant) -> UnloadSurvivors {
+    let mut deletes = std::mem::take(&mut p.pending_deletes);
+    for e in &p.entries {
+        if let State::Shown { guid, .. } = e.state
+            && !deletes.iter().any(|d| d.guid == guid)
+        {
+            deletes.push(PendingDelete::new(guid, e.spec.model, now));
+        }
+    }
+    let mut unhides = std::mem::take(&mut p.pending_unhides);
+    for h in &p.hides {
+        if h.made.is_some() && !unhides.iter().any(|u| u.spec == h.spec) {
+            unhides.push(PendingUnhide::new(h.spec, now));
+        }
+    }
+    let mut unloads = std::mem::take(&mut p.pending_unloads);
+    for e in &p.entries {
+        if matches!(e.state, State::Asked(_) | State::Loading(_))
+            && !unloads.iter().any(|u| u.model == e.spec.model)
+        {
+            unloads.push(PendingUnload::new(e.spec.model, now));
+        }
+    }
+    let mut late = std::mem::take(&mut p.late);
+    for e in &p.entries {
+        if matches!(e.state, State::Asked(_)) {
+            push_late(&mut late, e.spec, now);
+        }
+    }
+    let unload_handoff = p.unload_handoff.take();
+    let ledger_handed_off = p.ledger_handed_off;
+    let pending_ledger_load = p.pending_ledger_load.take();
+    let active_ledger_job = p.active_ledger_job.take();
+    let ledger_gen = p.ledger_gen;
+    let survivors_rev = p.survivors_rev.wrapping_add(1);
+    let known_absent_path = p.known_absent_path.take();
+    let retired_ledger_jobs = std::mem::take(&mut p.retired_ledger_jobs);
+    *p = Placer::default();
+    p.unload_handoff = unload_handoff;
+    p.ledger_handed_off = ledger_handed_off;
+    p.pending_ledger_load = pending_ledger_load;
+    p.active_ledger_job = active_ledger_job;
+    p.ledger_gen = ledger_gen;
+    p.survivors_rev = survivors_rev;
+    p.known_absent_path = known_absent_path;
+    p.retired_ledger_jobs = retired_ledger_jobs;
+    UnloadSurvivors {
+        deletes,
+        unhides,
+        unloads,
+        late,
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct CleanupLedger {
+    deletes: Vec<(Guid, u64, u8, u8, u64)>,
+    unhides: Vec<(HideSpec, u8)>,
+    unloads: Vec<(u64, u8)>,
+    late: Vec<(Spec, u64)>,
+}
+
+fn cleanup_counts_text(d: usize, u: usize, m: usize, l: usize) -> String {
+    format!("{d} delete(s), {u} unhide(s), {m} model unload(s), {l} late sweep(s)")
+}
+
+impl CleanupLedger {
+    fn is_empty(&self) -> bool {
+        self.deletes.is_empty() && self.unhides.is_empty() && self.unloads.is_empty() && self.late.is_empty()
+    }
+    fn counts_text(&self) -> String {
+        cleanup_counts_text(self.deletes.len(), self.unhides.len(), self.unloads.len(), self.late.len())
+    }
+}
+
+fn render_cleanup_ledger(proc_id: ProcessInstance, ledger: &CleanupLedger) -> String {
+    let mut out = format!("proc {} {:x}\n", proc_id.pid, proc_id.created);
+    for &(g, model, ask, fail, wait_ms) in &ledger.deletes {
+        out.push_str(&format!("del {:x} {:x} {:x} {} {} {}\n", g.low, g.high, model, ask, fail, wait_ms));
+    }
+    for &(s, att) in &ledger.unhides {
+        out.push_str(&format!("unhide {:x} {:x} {:x} {:x} {:x} {}\n", s.model, s.pos[0].to_bits(), s.pos[1].to_bits(), s.pos[2].to_bits(), s.radius.to_bits(), att));
+    }
+    for &(model, att) in &ledger.unloads {
+        out.push_str(&format!("unload {:x} {}\n", model, att));
+    }
+    for &(s, rem_ms) in &ledger.late {
+        out.push_str(&format!("late {:x} {:x} {:x} {:x} {}\n", s.model, s.pos[0].to_bits(), s.pos[1].to_bits(), s.pos[2].to_bits(), rem_ms));
+    }
+    out
+}
+
+fn parse_cleanup_ledger(text: &str, proc_id: ProcessInstance) -> CleanupLedger {
+    let mut out = CleanupLedger::default();
+    if proc_id.pid == 0 || proc_id.created == 0 {
+        return out;
+    }
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else { return out; };
+    let mut hw = header.split_whitespace();
+    if hw.next() != Some("proc")
+        || hw.next().and_then(|s| s.parse::<u32>().ok()) != Some(proc_id.pid)
+        || hw.next().and_then(|s| u64::from_str_radix(s, 16).ok()) != Some(proc_id.created)
+        || hw.next().is_some()
+    {
+        return out;
+    }
+    let hex_u64 = |s: Option<&str>| u64::from_str_radix(s?, 16).ok();
+    let hex_f32 = |s: Option<&str>| u32::from_str_radix(s?, 16).ok().map(f32::from_bits);
+    let dec_u8 = |s: Option<&str>| s?.parse::<u8>().ok();
+    let max_wait_ms = world::DeleteLedger::AGAIN_AFTER.as_millis() as u64;
+    let max_late_ms = LATE_FOR.as_millis() as u64;
+    let (mut seen_deletes, mut seen_unhides, mut seen_unloads) = (std::collections::HashSet::new(), std::collections::HashSet::new(), std::collections::HashSet::new());
+    let mut seen_late: std::collections::HashMap<(u64, [u32; 3]), usize> = Default::default();
+    for line in lines {
+        let mut w = line.split_whitespace();
+        match w.next() {
+            Some("del") => {
+                let (Some(low), Some(high), Some(model), Some(ask), Some(fail), Some(wait_ms)) =
+                    (hex_u64(w.next()), hex_u64(w.next()), hex_u64(w.next()), dec_u8(w.next()), dec_u8(w.next()), w.next().and_then(|s| s.parse::<u64>().ok()))
+                else { continue; };
+                if w.next().is_some() { continue; }
+                let guid = Guid { low, high };
+                if guid != Guid::NONE && model != 0 && seen_deletes.insert((low, high)) {
+                    out.deletes.push((guid, model, ask, fail, wait_ms.min(max_wait_ms)));
+                }
+            }
+            Some("unhide") => {
+                let (Some(model), Some(x), Some(y), Some(z), Some(r), Some(attempts)) =
+                    (hex_u64(w.next()), hex_f32(w.next()), hex_f32(w.next()), hex_f32(w.next()), hex_f32(w.next()), dec_u8(w.next()))
+                else { continue; };
+                if w.next().is_some() { continue; }
+                if let Ok(spec) = HideSpec::new(model, [f64::from(x), f64::from(y), f64::from(z)], f64::from(r))
+                    && seen_unhides.insert((spec.model, spec.pos.map(f32::to_bits), spec.radius.to_bits()))
+                {
+                    out.unhides.push((spec, attempts));
+                }
+            }
+            Some("unload") => {
+                let (Some(model), Some(attempts)) = (hex_u64(w.next()), dec_u8(w.next())) else { continue; };
+                if w.next().is_some() { continue; }
+                if model != 0 && seen_unloads.insert(model) {
+                    out.unloads.push((model, attempts));
+                }
+            }
+            Some("late") => {
+                let (Some(model), Some(x), Some(y), Some(z), Some(rem_ms)) =
+                    (hex_u64(w.next()), hex_f32(w.next()), hex_f32(w.next()), hex_f32(w.next()), w.next().and_then(|s| s.parse::<u64>().ok()))
+                else { continue; };
+                if w.next().is_some() { continue; }
+                let rem_ms = rem_ms.min(max_late_ms);
+                if rem_ms > 0
+                    && let Ok(spec) = Spec::new(model, [f64::from(x), f64::from(y), f64::from(z)], [0.0; 3], false, true, DEFAULT_DISTANCE)
+                {
+                    let key = (spec.model, spec.pos.map(f32::to_bits));
+                    if let Some(&idx) = seen_late.get(&key) {
+                        out.late[idx].1 = out.late[idx].1.max(rem_ms);
+                    } else {
+                        seen_late.insert(key, out.late.len());
+                        out.late.push((spec, rem_ms));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct UnloadSurvivors {
+    deletes: Vec<PendingDelete>,
+    unhides: Vec<PendingUnhide>,
+    unloads: Vec<PendingUnload>,
+    late: Vec<(Spec, Instant)>,
+}
+
+impl UnloadSurvivors {
+    fn is_empty(&self) -> bool {
+        self.deletes.is_empty() && self.unhides.is_empty() && self.unloads.is_empty() && self.late.is_empty()
+    }
+    fn counts_text(&self) -> String {
+        cleanup_counts_text(self.deletes.len(), self.unhides.len(), self.unloads.len(), self.late.len())
+    }
+}
+
+fn merge_ledger_into_queues(ledger: CleanupLedger, queues: &mut UnloadSurvivors, now: Instant) {
+    for (guid, model, ask_attempts, fail_attempts, wait_ms) in ledger.deletes {
+        let mut pd = PendingDelete::new(guid, model, now);
+        pd.ask_attempts = ask_attempts;
+        pd.fail_attempts = fail_attempts;
+        pd.logged_stuck =
+            ask_attempts >= DELETE_MAX_ATTEMPTS || fail_attempts >= DELETE_FAIL_MAX_ATTEMPTS;
+        if wait_ms > 0 {
+            // Preserve DELETE_OBJECT cooldown across a fast DLL reload so we probe
+            // for retirement on the next look without issuing a duplicate delete.
+            let wait = Duration::from_millis(wait_ms);
+            let elapsed = world::DeleteLedger::AGAIN_AFTER.saturating_sub(wait);
+            pd.last_ask = Some(now.checked_sub(elapsed).unwrap_or(now));
+            pd.cooldown_until = Some(now + wait);
+            pd.next_try = now + wait;
+        }
+        push_pending_delete(&mut queues.deletes, pd);
+    }
+    for (spec, attempts) in ledger.unhides {
+        let mut uh = PendingUnhide::new(spec, now);
+        uh.attempts = attempts;
+        uh.logged_stuck = attempts >= CLEANUP_MAX_ATTEMPTS;
+        push_pending_unhide(&mut queues.unhides, uh);
+    }
+    for (model, attempts) in ledger.unloads {
+        let mut ul = PendingUnload::new(model, now);
+        ul.attempts = attempts;
+        ul.logged_stuck = attempts >= CLEANUP_MAX_ATTEMPTS;
+        push_pending_unload(&mut queues.unloads, ul);
+    }
+    for (spec, rem_ms) in ledger.late {
+        let elapsed = LATE_FOR.saturating_sub(Duration::from_millis(rem_ms));
+        let since = now.checked_sub(elapsed).unwrap_or(now);
+        push_late(&mut queues.late, spec, since);
+    }
+}
+
+fn apply_leftovers(p: &mut Placer, ledger: CleanupLedger, now: Instant) {
+    p.ledger_handed_off = false;
+    let mut hydrated = UnloadSurvivors::default();
+    merge_ledger_into_queues(ledger, &mut hydrated, now);
+    for pd in hydrated.deletes {
+        push_pending_delete(&mut p.pending_deletes, pd);
+    }
+    for uh in hydrated.unhides {
+        if !adopt_active_hide(&mut p.hides, &p.leaving, uh.spec, now) {
+            push_pending_unhide(&mut p.pending_unhides, uh);
+        }
+    }
+    for ul in hydrated.unloads {
+        if !model_in_use(p, ul.model, None) {
+            push_pending_unload(&mut p.pending_unloads, ul);
+        }
+    }
+    for (spec, since) in hydrated.late {
+        push_late(&mut p.late, spec, since);
+    }
+    p.survivors_rev = p.survivors_rev.wrapping_add(1);
+}
+
+fn build_cleanup_ledger(survivors: &UnloadSurvivors, now: Instant) -> CleanupLedger {
+    let mut ledger = CleanupLedger::default();
+    let max_wait_ms = world::DeleteLedger::AGAIN_AFTER.as_millis() as u64;
+    for pd in &survivors.deletes {
+        let wait_ms = delete_cooldown_rem(pd, now)
+            .as_millis()
+            .min(u128::from(max_wait_ms)) as u64;
+        ledger
+            .deletes
+            .push((pd.guid, pd.model, pd.ask_attempts, pd.fail_attempts, wait_ms));
+    }
+    for uh in &survivors.unhides {
+        ledger.unhides.push((uh.spec, uh.attempts));
+    }
+    for ul in &survivors.unloads {
+        ledger.unloads.push((ul.model, ul.attempts));
+    }
+    for &(spec, since) in &survivors.late {
+        let rem = LATE_FOR
+            .saturating_sub(now.saturating_duration_since(since))
+            .as_millis() as u64;
+        if rem > 0 {
+            if let Some((_, prev)) = ledger
+                .late
+                .iter_mut()
+                .find(|(s, _)| s.model == spec.model && s.pos == spec.pos)
+            {
+                *prev = (*prev).max(rem);
+            } else {
+                ledger.late.push((spec, rem));
+            }
+        }
+    }
+    ledger
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let to_wide = |p: &std::path::Path| -> std::io::Result<Vec<u16>> {
+        let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if w.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains interior NUL",
+            ));
+        }
+        w.push(0);
+        Ok(w)
+    };
+    let src_w = to_wide(src)?;
+    let dst_w = to_wide(dst)?;
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(src, dst)
+}
+
+fn write_cleanup_ledger(path: &std::path::Path, proc_id: ProcessInstance, ledger: &CleanupLedger) -> std::io::Result<()> {
+    use std::io::Write;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if proc_id.pid == 0 || proc_id.created == 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing process-instance identity"));
+    }
+    let data = render_cleanup_ledger(proc_id, ledger);
+    if data.len() > CLEANUP_LEDGER_MAX_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cleanup ledger exceeds size limit"));
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid ledger path"))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut created = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.{}.{:x}.{seq}.tmp", proc_id.pid, proc_id.created));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => { created = Some((tmp, file)); break; }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = created.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique temp file"))?;
+    let write_res = (|| -> std::io::Result<()> { file.write_all(data.as_bytes())?; file.sync_all() })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = atomic_replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum LedgerReadError {
+    NotFound,
+    /// Exceeds `CLEANUP_LEDGER_MAX_BYTES` or invalid UTF-8: safe to discard.
+    Corrupt(&'static str),
+    /// Potentially transient filesystem I/O error (e.g. sharing violation, temporary lock,
+    /// permission error). Preserve the ledger file on disk and retry rather than dropping receipts.
+    Io(std::io::Error),
+}
+
+fn read_cleanup_ledger_bounded(path: &std::path::Path) -> Result<String, LedgerReadError> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(LedgerReadError::NotFound),
+        Err(e) => return Err(LedgerReadError::Io(e)),
+    };
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take((CLEANUP_LEDGER_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+    {
+        return Err(LedgerReadError::Io(e));
+    }
+    if buf.len() > CLEANUP_LEDGER_MAX_BYTES {
+        return Err(LedgerReadError::Corrupt("cleanup ledger exceeds size limit"));
+    }
+    String::from_utf8(buf).map_err(|_| LedgerReadError::Corrupt("cleanup ledger is not UTF-8"))
+}
+
+fn next_ledger_gen(p: &mut Placer) -> u64 {
+    p.ledger_gen = p.ledger_gen.wrapping_add(1).max(1);
+    p.ledger_gen
+}
+
+fn reap_retired_jobs(p: &mut Placer) {
+    p.retired_ledger_jobs.retain_mut(|j| j.poll_finished().is_none());
+}
+
+fn take_pending_queues(p: &mut Placer) -> UnloadSurvivors {
+    UnloadSurvivors {
+        deletes: std::mem::take(&mut p.pending_deletes),
+        unhides: std::mem::take(&mut p.pending_unhides),
+        unloads: std::mem::take(&mut p.pending_unloads),
+        late: std::mem::take(&mut p.late),
+    }
+}
+
+fn restore_unload_survivors(p: &mut Placer, survivors: UnloadSurvivors, handoff: UnloadHandoff, now: Instant) {
+    for pd in survivors.deletes {
+        push_pending_delete(&mut p.pending_deletes, pd);
+    }
+    for uh in survivors.unhides {
+        if !adopt_active_hide(&mut p.hides, &p.leaving, uh.spec, now) {
+            push_pending_unhide(&mut p.pending_unhides, uh);
+        }
+    }
+    for ul in survivors.unloads {
+        if !model_in_use(p, ul.model, None) {
+            push_pending_unload(&mut p.pending_unloads, ul);
+        }
+    }
+    for (spec, since) in survivors.late {
+        push_late(&mut p.late, spec, since);
+    }
+    p.unload_handoff = Some(handoff);
+}
+
+fn sweep_late_for_unload(
+    m: &Mod,
+    deletes: &mut Vec<PendingDelete>,
+    late: &mut Vec<(Spec, Instant)>,
+    now: Instant,
+) {
+    let mut taken: Vec<Guid> = deletes.iter().map(|d| d.guid).collect();
+    let mut kept: Vec<(Spec, Instant)> = Vec::new();
+    for (spec, since) in std::mem::take(late) {
+        if LATE_FOR
+            .saturating_sub(now.saturating_duration_since(since))
+            .as_millis()
+            == 0
+        {
+            continue;
+        }
+        if let Some(g) = made(m, &spec, &taken) {
+            push_pending_delete(deletes, PendingDelete::new(g, spec.model, now));
+            taken.push(g);
+            continue;
+        }
+        push_late(&mut kept, spec, since);
+    }
+    *late = kept;
+}
+
+fn run_ledger_op_bg(
+    op: LedgerOp,
+    stop: &std::sync::atomic::AtomicBool,
+) -> (LedgerJobKind, std::path::PathBuf, BgLedgerOutcome) {
+    match op {
+        LedgerOp::Read { path, proc_id, unlink_on_load } => {
+            let outcome = if stop.load(std::sync::atomic::Ordering::Acquire) {
+                BgLedgerOutcome::Canceled
+            } else {
+                match read_cleanup_ledger_bounded(&path) {
+                    Ok(text) => {
+                        let ledger = parse_cleanup_ledger(&text, proc_id);
+                        if !unlink_on_load || stop.load(std::sync::atomic::Ordering::Acquire) {
+                            BgLedgerOutcome::Loaded { ledger, unlinked: false }
+                        } else {
+                            let unlinked = match std::fs::remove_file(&path) {
+                                Ok(()) => true,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                                Err(_) => false,
+                            };
+                            BgLedgerOutcome::Loaded { ledger, unlinked }
+                        }
+                    }
+                    Err(LedgerReadError::NotFound) => BgLedgerOutcome::NotFound,
+                    Err(LedgerReadError::Corrupt(why)) => {
+                        if stop.load(std::sync::atomic::Ordering::Acquire) {
+                            BgLedgerOutcome::Canceled
+                        } else {
+                            let _ = std::fs::remove_file(&path);
+                            BgLedgerOutcome::Corrupt(why)
+                        }
+                    }
+                    Err(LedgerReadError::Io(e)) => BgLedgerOutcome::Io(e.to_string()),
+                }
+            };
+            (LedgerJobKind::Read, path, outcome)
+        }
+        LedgerOp::Write { path, proc_id, ledger, revision } => {
+            let outcome = match write_cleanup_ledger(&path, proc_id, &ledger) {
+                Ok(()) => BgLedgerOutcome::Written { revision },
+                Err(e) => BgLedgerOutcome::Io(e.to_string()),
+            };
+            (LedgerJobKind::Write, path, outcome)
+        }
+        LedgerOp::Unlink { path } => {
+            let outcome = match std::fs::remove_file(&path) {
+                Ok(()) => BgLedgerOutcome::Unlinked,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => BgLedgerOutcome::Unlinked,
+                Err(e) => BgLedgerOutcome::Io(e.to_string()),
+            };
+            (LedgerJobKind::Unlink, path, outcome)
+        }
+    }
+}
+
+fn spawn_ledger_job(generation: u64, op: LedgerOp) -> Result<LedgerJob, std::io::Error> {
+    let (kind, path_copy) = match &op {
+        LedgerOp::Read { path, .. } => (LedgerJobKind::Read, path.clone()),
+        LedgerOp::Write { path, .. } => (LedgerJobKind::Write, path.clone()),
+        LedgerOp::Unlink { path } => (LedgerJobKind::Unlink, path.clone()),
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::clone(&cancel);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<BgLedgerReply>(1);
+    let thread = std::thread::Builder::new()
+        .name("map-objects-ledger".into())
+        .spawn(move || {
+            let (kind, path, outcome) = run_ledger_op_bg(op, &stop);
+            let _ = tx.send(BgLedgerReply { generation, kind, path, outcome });
+        })?;
+    Ok(LedgerJob {
+        generation,
+        kind,
+        path: path_copy,
+        cancel,
+        rx,
+        thread: Some(thread),
+    })
+}
+
+/// Applies one finished background worker result during unload / `can_unload()`.
+/// Retains receipts until `Write` acknowledges commit for the current `survivors_rev`.
+/// Returns `true` if a `Read` reply just failed with recoverable `Io`.
+fn apply_unload_reply(
+    p: &mut Placer,
+    handoff: &mut UnloadHandoff,
+    queues: &mut UnloadSurvivors,
+    reply: BgLedgerReply,
+    now: Instant,
+) -> bool {
+    let m = &handoff.m;
+    match reply.kind {
+        LedgerJobKind::Write => {
+            if handoff.write_gen != Some(reply.generation) {
+                return false;
+            }
+            handoff.write_gen = None;
+            match reply.outcome {
+                BgLedgerOutcome::Written { revision } => {
+                    p.known_absent_path = None;
+                    if revision == p.survivors_rev
+                        && handoff.pending_load.is_none()
+                        && p.entries.is_empty()
+                        && p.hides.is_empty()
+                    {
+                        m.log(&format!("map objects: unload kept {} for reload cleanup", queues.counts_text()));
+                        *queues = UnloadSurvivors::default();
+                        p.ledger_handed_off = true;
+                        if handoff.deferred_unlink.as_deref() == Some(reply.path.as_path()) {
+                            handoff.deferred_unlink = None;
+                        }
+                    } else {
+                        handoff.next_write_try = now;
+                    }
+                }
+                BgLedgerOutcome::Io(err) => {
+                    handoff.write_attempts = handoff.write_attempts.saturating_add(1);
+                    if !handoff.logged_write_err {
+                        handoff.logged_write_err = true;
+                        m.log(&format!("map objects: failed to persist reload cleanup ledger ({}): {err}; keeping receipts alive until handoff succeeds or cleanup settles", queues.counts_text()));
+                    }
+                    handoff.next_write_try = now + cleanup_retry_delay(handoff.write_attempts);
+                }
+                _ => {
+                    handoff.next_write_try = now + CLEANUP_RETRY_AFTER;
+                }
+            }
+            false
+        }
+        LedgerJobKind::Unlink => {
+            if handoff.unlink_gen != Some(reply.generation) {
+                return false;
+            }
+            handoff.unlink_gen = None;
+            match reply.outcome {
+                BgLedgerOutcome::Unlinked => {
+                    p.known_absent_path = Some(reply.path.clone());
+                    if handoff.deferred_unlink.as_deref() == Some(reply.path.as_path()) {
+                        handoff.deferred_unlink = None;
+                    }
+                    handoff.unlink_attempts = 0;
+                }
+                BgLedgerOutcome::Io(err) => {
+                    handoff.unlink_attempts = handoff.unlink_attempts.saturating_add(1);
+                    if !handoff.logged_unlink_err {
+                        handoff.logged_unlink_err = true;
+                        m.log(&format!(
+                            "map objects: failed to remove stale reload cleanup ledger: {err}"
+                        ));
+                    }
+                    if handoff.unlink_attempts >= UNLINK_MAX_ATTEMPTS {
+                        handoff.deferred_unlink = None;
+                        p.known_absent_path = Some(reply.path);
+                    } else {
+                        handoff.next_write_try = now + cleanup_retry_delay(handoff.unlink_attempts);
+                    }
+                }
+                _ => {
+                    handoff.unlink_attempts = handoff.unlink_attempts.saturating_add(1);
+                    handoff.next_write_try = now + CLEANUP_RETRY_AFTER;
+                }
+            }
+            false
+        }
+        LedgerJobKind::Read => {
+            let Some(mut pl) = handoff.pending_load.take() else {
+                return false;
+            };
+            if reply.generation != pl.generation {
+                handoff.pending_load = Some(pl);
+                return false;
+            }
+            match reply.outcome {
+                BgLedgerOutcome::Loaded { ledger, unlinked } => {
+                    if !ledger.is_empty() {
+                        m.log(&format!("map objects: merged {} from background reload ledger before unload", ledger.counts_text()));
+                        merge_ledger_into_queues(ledger, queues, now);
+                        p.survivors_rev = p.survivors_rev.wrapping_add(1);
+                    }
+                    if unlinked {
+                        p.known_absent_path = Some(reply.path);
+                    } else {
+                        p.known_absent_path = None;
+                        handoff.deferred_unlink = Some(reply.path);
+                    }
+                    handoff.next_write_try = now;
+                    false
+                }
+                BgLedgerOutcome::NotFound => {
+                    p.known_absent_path = Some(reply.path);
+                    handoff.next_write_try = now;
+                    false
+                }
+                BgLedgerOutcome::Corrupt(why) => {
+                    m.log(&format!("map objects: ignoring corrupt cleanup ledger: {why}"));
+                    p.known_absent_path = Some(reply.path);
+                    handoff.next_write_try = now;
+                    false
+                }
+                BgLedgerOutcome::Io(err) => {
+                    p.known_absent_path = None;
+                    if !pl.logged_io_err {
+                        pl.logged_io_err = true;
+                        m.log(&format!(
+                            "map objects: temporarily could not read cleanup ledger ({err}); preserving file and retrying"
+                        ));
+                    }
+                    pl.attempts = pl.attempts.saturating_add(1);
+                    pl.next_try = now + cleanup_retry_delay(pl.attempts);
+                    handoff.pending_load = Some(pl);
+                    true
+                }
+                BgLedgerOutcome::Canceled | _ => {
+                    p.known_absent_path = None;
+                    pl.next_try = now;
+                    handoff.pending_load = Some(pl);
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn drain_unload_natives(m: &Mod, mut queues: UnloadSurvivors, now: Instant) -> UnloadSurvivors {
+    sweep_late_for_unload(m, &mut queues.deletes, &mut queues.late, now);
+
+    let mut survivors = UnloadSurvivors {
+        deletes: Vec::new(),
+        unhides: Vec::new(),
+        unloads: Vec::new(),
+        late: queues.late,
+    };
+    for mut pd in queues.deletes {
+        let mut confirmed_gone = false;
+        let mut probe_failed = false;
+        let mut delete_failed = false;
+        let mut asked_this_unload = false;
+        for _ in 0..UNLOAD_IMMEDIATE_TRIES {
+            match world::existence(m, pd.guid) {
+                Some(false) => {
+                    confirmed_gone = true;
+                    break;
+                }
+                None => {
+                    probe_failed = true;
+                    continue;
+                }
+                Some(true) => {}
+            }
+            match same_owned_object(m, pd.guid, pd.model) {
+                Some(false) => {
+                    confirmed_gone = true;
+                    break;
+                }
+                None => {
+                    probe_failed = true;
+                    continue;
+                }
+                Some(true) => {}
+            }
+            probe_failed = false;
+            if !delete_cooldown_rem(&pd, now).is_zero() {
+                break;
+            }
+            match world::try_delete_object(m, pd.guid, now) {
+                world::DeleteObjectOutcome::Asked => {
+                    asked_this_unload = true;
+                    pd.last_ask = Some(now);
+                    pd.cooldown_until = Some(now + world::DeleteLedger::AGAIN_AFTER);
+                    pd.ask_attempts = pd.ask_attempts.saturating_add(1);
+                    pd.next_try = now + world::DeleteLedger::AGAIN_AFTER;
+                    if world::existence(m, pd.guid) == Some(false) {
+                        confirmed_gone = true;
+                    }
+                    break;
+                }
+                world::DeleteObjectOutcome::Throttled => {
+                    asked_this_unload = true;
+                    pd.last_ask = Some(now);
+                    if pd.cooldown_until.is_none_or(|until| now >= until) {
+                        pd.cooldown_until = Some(now + world::DeleteLedger::AGAIN_AFTER);
+                    }
+                    pd.next_try = pd.next_try.max(now + world::DeleteLedger::AGAIN_AFTER);
+                    break;
+                }
+                world::DeleteObjectOutcome::Failed => {
+                    delete_failed = true;
+                }
+            }
+        }
+        if confirmed_gone {
+            continue;
+        }
+        if probe_failed || (!asked_this_unload && delete_failed) {
+            pd.fail_attempts = pd.fail_attempts.saturating_add(1);
+            pd.next_try = pd.next_try.max(now + cleanup_retry_delay(pd.fail_attempts));
+        } else {
+            let rem = delete_cooldown_rem(&pd, now);
+            if !rem.is_zero() {
+                pd.next_try = pd.next_try.max(now + rem);
+            }
+        }
+        log_delete_stuck(m, &mut pd, now);
+        survivors.deletes.push(pd);
+    }
+
+    for mut uh in queues.unhides {
+        if (0..UNLOAD_IMMEDIATE_TRIES).any(|_| unhide(m, &uh.spec)) {
+            continue;
+        }
+        uh.attempts = uh.attempts.saturating_add(1);
+        uh.next_try = now + cleanup_retry_delay(uh.attempts);
+        log_unhide_stuck(m, &mut uh, now);
+        survivors.unhides.push(uh);
+    }
+
+    for mut ul in queues.unloads {
+        if (0..UNLOAD_IMMEDIATE_TRIES).any(|_| unload_model(m, ul.model)) {
+            continue;
+        }
+        ul.attempts = ul.attempts.saturating_add(1);
+        ul.next_try = now + cleanup_retry_delay(ul.attempts);
+        log_unload_stuck(m, &mut ul, now);
+        survivors.unloads.push(ul);
+    }
+    survivors
+}
+
+fn step_unload_natives(m: &Mod, mut queues: UnloadSurvivors, now: Instant) -> UnloadSurvivors {
+    sweep_late_for_unload(m, &mut queues.deletes, &mut queues.late, now);
+    queues.deletes.retain_mut(|pd| {
+        if pd.last_ask.is_none() && now < pd.next_try {
+            return true;
+        }
+        !step_delete(m, pd, now)
+    });
+    queues.unhides.retain_mut(|uh| now < uh.next_try || !step_unhide(m, uh, now));
+    queues.unloads.retain_mut(|ul| now < ul.next_try || !step_unload(m, ul, now));
+    queues
+}
+
+fn take_handoff_for_unload(
+    m: &Mod,
+    p: &mut Placer,
+    path: Option<std::path::PathBuf>,
+    proc_id: Option<ProcessInstance>,
+    now: Instant,
+) -> UnloadHandoff {
+    let mut handoff = match p.unload_handoff.take() {
+        Some(mut prev) => {
+            prev.m = m.clone();
+            if path.is_some() {
+                prev.path = path;
+            }
+            if proc_id.is_some() {
+                prev.proc_id = proc_id;
+            }
+            prev
+        }
+        None => UnloadHandoff::new(m.clone(), path, proc_id, None, now),
+    };
+    if let Some(newer) = p.pending_ledger_load.take()
+        && let Some(older) = handoff.pending_load.replace(newer)
+        && let Some(job) = p.active_ledger_job.take()
+    {
+        if job.kind == LedgerJobKind::Read && job.generation == older.generation {
+            job.cancel();
+            p.retired_ledger_jobs.push(job);
+        } else {
+            p.active_ledger_job = Some(job);
+        }
+    }
+    handoff
+}
+
+struct UnloadWork {
+    handoff: UnloadHandoff,
+    queues: UnloadSurvivors,
+    just_failed_read_io: bool,
+}
+
+fn begin_unload_drain(
+    m: &Mod,
+    p: &mut Placer,
+    path: Option<std::path::PathBuf>,
+    proc_id: Option<ProcessInstance>,
+    now: Instant,
+) -> Option<UnloadWork> {
+    reap_retired_jobs(p);
+    if p.unload_handoff.is_some() && p.entries.is_empty() && p.hides.is_empty() {
+        return None;
+    }
+    if p.ledger_handed_off && !has_unsettled_work(p) {
+        return None;
+    }
+    let mut queues = take_all_for_cleanup(p, now);
+    let mut handoff = take_handoff_for_unload(m, p, path, proc_id, now);
+    let mut just_failed_read_io = false;
+    if let Some(mut job) = p.active_ledger_job.take() {
+        if let Some(reply) = job.poll_finished() {
+            just_failed_read_io = apply_unload_reply(p, &mut handoff, &mut queues, reply, now);
+        } else {
+            p.active_ledger_job = Some(job);
+        }
+    }
+    Some(UnloadWork {
+        handoff,
+        queues,
+        just_failed_read_io,
+    })
+}
+
+fn finish_unload_drain(
+    p: &mut Placer,
+    mut handoff: UnloadHandoff,
+    drained: UnloadSurvivors,
+    just_failed_read_io: bool,
+    now: Instant,
+) -> bool {
+    p.survivors_rev = p.survivors_rev.wrapping_add(1);
+    if !drained.is_empty()
+        && p.active_ledger_job.is_none()
+        && p.retired_ledger_jobs.is_empty()
+        && let Some(pl) = handoff.pending_load.as_mut()
+    {
+        if !handoff.logged_pending_read_defer {
+            handoff.logged_pending_read_defer = true;
+            handoff.m.log(&format!("map objects: previous reload cleanup ledger is still unreadable; deferring unload to preserve unread receipts alongside {}", drained.counts_text()));
+        }
+        if !just_failed_read_io {
+            pl.next_try = now;
+        }
+    }
+    finish_poll_unload(p, handoff, drained, now)
+}
+
+enum PollBegin {
+    Done(bool),
+    RunNatives {
+        handoff: UnloadHandoff,
+        queues: UnloadSurvivors,
+    },
+}
+
+fn begin_poll_unload(p: &mut Placer, now: Instant) -> PollBegin {
+    reap_retired_jobs(p);
+    let Some(mut handoff) = p.unload_handoff.take() else {
+        return PollBegin::Done(!has_unsettled_work(p));
+    };
+    let mut queues = take_pending_queues(p);
+    if let Some(mut job) = p.active_ledger_job.take() {
+        if let Some(reply) = job.poll_finished() {
+            let _ = apply_unload_reply(p, &mut handoff, &mut queues, reply, now);
+        } else {
+            let pause_natives = matches!(job.kind, LedgerJobKind::Write | LedgerJobKind::Unlink);
+            p.active_ledger_job = Some(job);
+            if pause_natives {
+                restore_unload_survivors(p, queues, handoff, now);
+                return PollBegin::Done(false);
+            }
+        }
+    }
+    if queues.is_empty() {
+        return PollBegin::Done(finish_poll_unload(p, handoff, queues, now));
+    }
+    PollBegin::RunNatives { handoff, queues }
+}
+
+fn finish_poll_unload(
+    p: &mut Placer,
+    mut handoff: UnloadHandoff,
+    mut queues: UnloadSurvivors,
+    now: Instant,
+) -> bool {
+    reap_retired_jobs(p);
+    queues.late.retain(|(_, since)| {
+        LATE_FOR
+            .saturating_sub(now.saturating_duration_since(*since))
+            .as_millis()
+            > 0
+    });
+    if p.active_ledger_job.is_some() || !p.retired_ledger_jobs.is_empty() {
+        restore_unload_survivors(p, queues, handoff, now);
+        return false;
+    }
+    if queues.is_empty() {
+        if handoff.pending_load.is_some() {
+            handoff.pending_load = None;
+            handoff.deferred_unlink = None;
+            p.ledger_handed_off = true;
+            return !has_unsettled_work(p);
+        }
+        let unlink_path = if let Some(dp) = handoff.deferred_unlink.clone() {
+            (p.known_absent_path.as_deref() != Some(dp.as_path())).then_some(dp)
+        } else if !p.ledger_handed_off && handoff.proc_id.is_some() {
+            handoff
+                .path
+                .as_ref()
+                .filter(|path| p.known_absent_path.as_deref() != Some(path.as_path()))
+                .cloned()
+        } else {
+            None
+        };
+        let Some(path) = unlink_path else {
+            return !has_unsettled_work(p);
+        };
+        if handoff.unlink_attempts > 0 && now < handoff.next_write_try {
+            p.unload_handoff = Some(handoff);
+            return false;
+        }
+        let job_gen = next_ledger_gen(p);
+        match spawn_ledger_job(job_gen, LedgerOp::Unlink { path: path.clone() }) {
+            Ok(job) => {
+                p.active_ledger_job = Some(job);
+                handoff.unlink_gen = Some(job_gen);
+                p.unload_handoff = Some(handoff);
+                return false;
+            }
+            Err(e) => {
+                handoff.unlink_attempts = handoff.unlink_attempts.saturating_add(1);
+                if !handoff.logged_unlink_err {
+                    handoff.logged_unlink_err = true;
+                    handoff.m.log(&format!(
+                        "map objects: could not start background cleanup ledger unlink ({e})"
+                    ));
+                }
+                if handoff.unlink_attempts >= UNLINK_MAX_ATTEMPTS {
+                    p.known_absent_path = Some(path);
+                    return !has_unsettled_work(p);
+                }
+                handoff.next_write_try = now + cleanup_retry_delay(handoff.unlink_attempts);
+                p.unload_handoff = Some(handoff);
+                return false;
+            }
+        }
+    }
+    if let Some(pl) = handoff.pending_load.as_mut() {
+        if now >= pl.next_try {
+            let defer_unlink = handoff.path.as_deref() == Some(pl.path.as_path())
+                && handoff.proc_id.is_some()
+                && !p.ledger_handed_off;
+            match spawn_ledger_job(
+                pl.generation,
+                LedgerOp::Read {
+                    path: pl.path.clone(),
+                    proc_id: pl.proc_id,
+                    unlink_on_load: !defer_unlink,
+                },
+            ) {
+                Ok(job) => p.active_ledger_job = Some(job),
+                Err(e) => {
+                    pl.attempts = pl.attempts.saturating_add(1);
+                    if !pl.logged_io_err {
+                        pl.logged_io_err = true;
+                        handoff.m.log(&format!(
+                            "map objects: could not start background cleanup ledger read ({e}); preserving file and retrying"
+                        ));
+                    }
+                    pl.next_try = now + cleanup_retry_delay(pl.attempts);
+                }
+            }
+        }
+        restore_unload_survivors(p, queues, handoff, now);
+        return false;
+    }
+    let (Some(path), Some(proc_id)) = (handoff.path.clone(), handoff.proc_id) else {
+        if !handoff.logged_write_err {
+            handoff.logged_write_err = true;
+            let why = if handoff.path.is_none() { "no data directory" } else { "no verified process identity" };
+            handoff.m.log(&format!("map objects: {why} to persist {}; keeping receipts alive until cleanup settles", queues.counts_text()));
+        }
+        restore_unload_survivors(p, queues, handoff, now);
+        return false;
+    };
+    if now >= handoff.next_write_try {
+        let ledger = build_cleanup_ledger(&queues, now);
+        let job_gen = next_ledger_gen(p);
+        let revision = p.survivors_rev;
+        match spawn_ledger_job(
+            job_gen,
+            LedgerOp::Write {
+                path,
+                proc_id,
+                ledger,
+                revision,
+            },
+        ) {
+            Ok(job) => {
+                p.known_absent_path = None;
+                p.active_ledger_job = Some(job);
+                handoff.write_gen = Some(job_gen);
+            }
+            Err(e) => {
+                handoff.write_attempts = handoff.write_attempts.saturating_add(1);
+                if !handoff.logged_write_err {
+                    handoff.logged_write_err = true;
+                    handoff.m.log(&format!(
+                        "map objects: failed to start background cleanup ledger write ({e}); keeping receipts alive until handoff succeeds or cleanup settles"
+                    ));
+                }
+                handoff.next_write_try = now + cleanup_retry_delay(handoff.write_attempts);
+            }
+        }
+    }
+    restore_unload_survivors(p, queues, handoff, now);
+    false
+}
+
+#[cfg(test)]
+fn unload_drain(
+    m: &Mod,
+    queues: UnloadSurvivors,
+    path: Option<&std::path::Path>,
+    proc_id: Option<ProcessInstance>,
+    now: Instant,
+) -> CleanupLedger {
+    let drained = drain_unload_natives(m, queues, now);
+    let ledger = build_cleanup_ledger(&drained, now);
+    if let Some(path) = path {
+        let mut p = Placer::default();
+        let handoff = UnloadHandoff::new(m.clone(), Some(path.to_path_buf()), proc_id, None, now);
+        if !finish_unload_drain(&mut p, handoff, drained, false, now) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !poll_unload_placer(&mut p, now) {
+                assert!(Instant::now() < deadline, "unload_drain background worker timed out");
+                std::thread::yield_now();
+            }
+        }
+    }
+    ledger
+}
+
+#[cfg(test)]
+fn unload_placer(
+    m: &Mod,
+    p: &mut Placer,
+    path: Option<std::path::PathBuf>,
+    proc_id: Option<ProcessInstance>,
+    now: Instant,
+) -> bool {
+    let Some(work) = begin_unload_drain(m, p, path, proc_id, now) else {
+        return !has_unsettled_work(p);
+    };
+    let drained = drain_unload_natives(m, work.queues, now);
+    finish_unload_drain(p, work.handoff, drained, work.just_failed_read_io, now)
+}
+
+#[cfg(test)]
+fn poll_unload_placer(p: &mut Placer, now: Instant) -> bool {
+    match begin_poll_unload(p, now) {
+        PollBegin::Done(ready) => ready,
+        PollBegin::RunNatives { handoff, queues } => {
+            let queues = step_unload_natives(&handoff.m, queues, now);
+            p.survivors_rev = p.survivors_rev.wrapping_add(1);
+            finish_poll_unload(p, handoff, queues, now)
+        }
+    }
+}
+
+fn finish_legacy_unload_workers() {
+    for _ in 0..4 {
+        let waited = with(|p| {
+            let mut any = false;
+            for mut j in std::mem::take(&mut p.retired_ledger_jobs) {
+                let _ = j.wait_finished();
+                any = true;
+            }
+            if let Some(j) = p.active_ledger_job.as_mut() {
+                if let Some(thread) = j.thread.take() {
+                    let _ = thread.join();
+                }
+                any = true;
+            }
+            any
+        });
+        if !waited || can_unload() {
+            break;
+        }
+    }
+    with(|p| {
+        if let Some(mut j) = p.active_ledger_job.take() {
+            j.cancel();
+            let _ = j.wait_finished();
+        }
+        for mut j in std::mem::take(&mut p.retired_ledger_jobs) {
+            j.cancel();
+            let _ = j.wait_finished();
+        }
+    });
+}
+
+pub fn unload(m: &Mod) {
+    let now = Instant::now();
+    let dir = m.data_dir();
+    let path = (!dir.as_os_str().is_empty()).then(|| dir.join(CLEANUP_LEDGER));
+    let work = with(|p| {
+        let proc_id = current_process_instance().or_else(|| {
+            p.pending_ledger_load
+                .as_ref()
+                .or_else(|| p.unload_handoff.as_ref().and_then(|h| h.pending_load.as_ref()))
+                .map(|pl| pl.proc_id)
+        });
+        begin_unload_drain(m, p, path, proc_id, now)
+    });
+    let done = match work {
+        None => with(|p| !has_unsettled_work(p)),
+        Some(work) => {
+            let drained = drain_unload_natives(m, work.queues, now);
+            with(|p| finish_unload_drain(p, work.handoff, drained, work.just_failed_read_io, now))
+        }
+    };
+    if !done && !crate::deferred_unload_supported() {
+        finish_legacy_unload_workers();
+    }
+}
+
+pub(crate) fn can_unload() -> bool {
+    let now = Instant::now();
+    match with(|p| begin_poll_unload(p, now)) {
+        PollBegin::Done(ready) => ready,
+        PollBegin::RunNatives { handoff, queues } => {
+            let queues = step_unload_natives(&handoff.m, queues, now);
+            with(|p| {
+                p.survivors_rev = p.survivors_rev.wrapping_add(1);
+                finish_poll_unload(p, handoff, queues, now)
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LedgerLoadOutcome {
+    Done(usize),
+    NotFound,
+    Corrupt,
+    RetryLater,
+    Stale,
+}
+
+fn schedule_ledger_load(
+    p: &mut Placer,
+    path: std::path::PathBuf,
+    proc_id: ProcessInstance,
+    now: Instant,
+) -> u64 {
+    let _ = p.pending_ledger_load.take();
+    if let Some(job) = p.active_ledger_job.take() {
+        job.cancel();
+        p.retired_ledger_jobs.push(job);
+    }
+    let generation = next_ledger_gen(p);
+    p.pending_ledger_load = Some(PendingLedgerLoad {
+        generation,
+        path,
+        proc_id,
+        next_try: now,
+        attempts: 0,
+        logged_io_err: false,
+    });
+    generation
+}
+
+fn apply_bg_ledger_reply(
+    m: &Mod,
+    p: &mut Placer,
+    reply: BgLedgerReply,
+    now: Instant,
+) -> LedgerLoadOutcome {
+    if reply.kind != LedgerJobKind::Read {
+        return LedgerLoadOutcome::Stale;
+    }
+    let Some(pending) = p.pending_ledger_load.as_mut() else {
+        return LedgerLoadOutcome::Stale;
+    };
+    if reply.generation != pending.generation {
+        return LedgerLoadOutcome::Stale;
+    }
+    match reply.outcome {
+        BgLedgerOutcome::Loaded { ledger, unlinked } => {
+            if !unlinked {
+                p.known_absent_path = None;
+                pending.attempts = pending.attempts.saturating_add(1);
+                if !pending.logged_io_err {
+                    pending.logged_io_err = true;
+                    m.log("map objects: temporarily could not unlink cleanup ledger after reading; preserving file and retrying");
+                }
+                pending.next_try = now + cleanup_retry_delay(pending.attempts);
+                return LedgerLoadOutcome::RetryLater;
+            }
+            p.known_absent_path = Some(reply.path);
+            p.pending_ledger_load = None;
+            let total = ledger.deletes.len() + ledger.unhides.len() + ledger.unloads.len() + ledger.late.len();
+            if total > 0 {
+                m.log(&format!("map objects: continuing {} from previous load", ledger.counts_text()));
+                apply_leftovers(p, ledger, now);
+            }
+            LedgerLoadOutcome::Done(total)
+        }
+        BgLedgerOutcome::NotFound => {
+            p.known_absent_path = Some(reply.path);
+            p.pending_ledger_load = None;
+            LedgerLoadOutcome::NotFound
+        }
+        BgLedgerOutcome::Corrupt(why) => {
+            m.log(&format!("map objects: ignoring corrupt cleanup ledger: {why}"));
+            p.known_absent_path = Some(reply.path);
+            p.pending_ledger_load = None;
+            LedgerLoadOutcome::Corrupt
+        }
+        BgLedgerOutcome::Io(err) => {
+            p.known_absent_path = None;
+            pending.attempts = pending.attempts.saturating_add(1);
+            if !pending.logged_io_err {
+                pending.logged_io_err = true;
+                m.log(&format!(
+                    "map objects: temporarily could not read cleanup ledger ({err}); preserving file and retrying"
+                ));
+            }
+            pending.next_try = now + cleanup_retry_delay(pending.attempts);
+            LedgerLoadOutcome::RetryLater
+        }
+        BgLedgerOutcome::Canceled => {
+            p.known_absent_path = None;
+            pending.next_try = now + cleanup_retry_delay(pending.attempts.max(1));
+            LedgerLoadOutcome::RetryLater
+        }
+        BgLedgerOutcome::Written { .. } | BgLedgerOutcome::Unlinked => LedgerLoadOutcome::Stale,
+    }
+}
+
+/// Non-blocking game-frame step for the reload cleanup ledger: reaps completed background
+/// requests, applies generation-matched results, and launches at most one background read
+/// when retry backoff has elapsed. Never blocks or touches the filesystem on the game frame.
+fn step_ledger_load(m: &Mod, p: &mut Placer, now: Instant) -> Option<LedgerLoadOutcome> {
+    reap_retired_jobs(p);
+    if p.unload_handoff.is_some() {
+        return None;
+    }
+    let mut outcome = None;
+    if let Some(mut job) = p.active_ledger_job.take() {
+        match job.poll_finished() {
+            Some(reply) => {
+                outcome = Some(apply_bg_ledger_reply(m, p, reply, now));
+            }
+            None => {
+                p.active_ledger_job = Some(job);
+                return None;
+            }
+        }
+    }
+    let Some(pending) = p.pending_ledger_load.as_mut() else {
+        return outcome;
+    };
+    if p.active_ledger_job.is_some() || !p.retired_ledger_jobs.is_empty() || now < pending.next_try {
+        return outcome;
+    }
+    match spawn_ledger_job(
+        pending.generation,
+        LedgerOp::Read {
+            path: pending.path.clone(),
+            proc_id: pending.proc_id,
+            unlink_on_load: true,
+        },
+    ) {
+        Ok(job) => p.active_ledger_job = Some(job),
+        Err(e) => {
+            pending.attempts = pending.attempts.saturating_add(1);
+            if !pending.logged_io_err {
+                pending.logged_io_err = true;
+                m.log(&format!(
+                    "map objects: could not start background cleanup ledger read ({e}); preserving file and retrying"
+                ));
+            }
+            pending.next_try = now + cleanup_retry_delay(pending.attempts);
+            outcome = Some(LedgerLoadOutcome::RetryLater);
+        }
+    }
+    outcome
+}
+
+/// At DLL load: schedules one background request to resume any unconfirmed map-object
+/// cleanup persisted by a previous load in this exact game process instance (discarding
+/// ledgers from earlier processes or reused PIDs, while preserving and retrying on
+/// recoverable I/O errors without blocking the game frame).
+pub fn load_leftovers(m: &Mod) {
+    let dir = m.data_dir();
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let Some(proc_id) = current_process_instance() else {
+        m.log("map objects: could not verify process identity; skipping reload cleanup ledger");
+        return;
+    };
+    let now = Instant::now();
+    with(|p| {
+        schedule_ledger_load(p, dir.join(CLEANUP_LEDGER), proc_id, now);
+        let _ = step_ledger_load(m, p, now);
+    });
+}
+
+/// Checks whether `g` still identifies our script-owned object of `model`.
+/// `Some(false)` means the guid was recycled for another model/entity type/owner.
+/// `None` means a native probe transiently failed and identity is uncertain.
+fn same_owned_object(m: &Mod, g: Guid, model: u64) -> Option<bool> {
+    if world::model_of(m, g)? != model {
+        return Some(false);
+    }
+    let a = Args::new().guid(g);
+    if m.call(n::GET_ENTITY_TYPE, &a)?.int() != 3 {
+        return Some(false);
+    }
+    if !m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false))?.bool() {
+        return Some(false);
+    }
+    Some(true)
+}
+
+fn log_delete_stuck(m: &Mod, pd: &mut PendingDelete, now: Instant) {
+    if !pd.logged_stuck
+        && (pd.ask_attempts >= DELETE_MAX_ATTEMPTS
+            || pd.fail_attempts >= DELETE_FAIL_MAX_ATTEMPTS
+            || now.saturating_duration_since(pd.queued_at) >= DELETE_MAX_AGE)
+    {
+        pd.logged_stuck = true;
+        m.log(&format!(
+            "map objects: deletion of {:016x} still unconfirmed after {} attempt(s); keeping receipt alive",
+            pd.model,
+            pd.total_attempts()
+        ));
+    }
+}
+
+fn log_unhide_stuck(m: &Mod, uh: &mut PendingUnhide, now: Instant) {
+    if !uh.logged_stuck
+        && (uh.attempts >= CLEANUP_MAX_ATTEMPTS
+            || now.saturating_duration_since(uh.queued_at) >= CLEANUP_MAX_AGE)
+    {
+        uh.logged_stuck = true;
+        m.log(&format!(
+            "map objects: stock model hide {:016x} still unconfirmed after {} attempt(s); keeping receipt alive",
+            uh.spec.model, uh.attempts
+        ));
+    }
+}
+
+fn log_unload_stuck(m: &Mod, ul: &mut PendingUnload, now: Instant) {
+    if !ul.logged_stuck
+        && (ul.attempts >= CLEANUP_MAX_ATTEMPTS
+            || now.saturating_duration_since(ul.queued_at) >= CLEANUP_MAX_AGE)
+    {
+        ul.logged_stuck = true;
+        m.log(&format!(
+            "map objects: model unload {:016x} still unconfirmed after {} attempt(s); keeping receipt alive",
+            ul.model, ul.attempts
+        ));
+    }
+}
+
+/// Returns `true` only once the engine confirms the entity is gone (or its GUID
+/// was recycled for a different entity). Otherwise preserves the receipt with backoff.
+fn step_delete(m: &Mod, pd: &mut PendingDelete, now: Instant) -> bool {
+    match world::existence(m, pd.guid) {
+        Some(false) => return true,
+        None => {
+            if now >= pd.next_try {
+                pd.next_try = now + CLEANUP_RETRY_AFTER;
+            }
+            log_delete_stuck(m, pd, now);
+            return false;
+        }
+        Some(true) => {}
+    }
+    match same_owned_object(m, pd.guid, pd.model) {
+        Some(false) => return true,
+        None => {
+            if now >= pd.next_try {
+                pd.next_try = now + CLEANUP_RETRY_AFTER;
+            }
+            log_delete_stuck(m, pd, now);
+            return false;
+        }
+        Some(true) => {}
+    }
+    if now < pd.next_try {
+        return false;
+    }
+    match world::try_delete_object(m, pd.guid, now) {
+        world::DeleteObjectOutcome::Asked => {
+            pd.last_ask = Some(now);
+            pd.cooldown_until = Some(now + world::DeleteLedger::AGAIN_AFTER);
+            pd.ask_attempts = pd.ask_attempts.saturating_add(1);
+            pd.next_try = now + world::DeleteLedger::AGAIN_AFTER;
+            if world::existence(m, pd.guid) == Some(false) {
+                return true;
+            }
+            log_delete_stuck(m, pd, now);
+            false
+        }
+        world::DeleteObjectOutcome::Throttled => {
+            pd.last_ask = Some(now);
+            if pd.cooldown_until.is_none_or(|until| now >= until) {
+                pd.cooldown_until = Some(now + world::DeleteLedger::AGAIN_AFTER);
+            }
+            pd.next_try = pd.next_try.max(now + CLEANUP_RETRY_AFTER);
+            log_delete_stuck(m, pd, now);
+            false
+        }
+        world::DeleteObjectOutcome::Failed => {
+            pd.fail_attempts = pd.fail_attempts.saturating_add(1);
+            pd.next_try = now + cleanup_retry_delay(pd.fail_attempts);
+            log_delete_stuck(m, pd, now);
+            false
+        }
+    }
+}
+
+fn step_unhide(m: &Mod, uh: &mut PendingUnhide, now: Instant) -> bool {
+    if unhide(m, &uh.spec) {
+        return true;
+    }
+    uh.attempts = uh.attempts.saturating_add(1);
+    uh.next_try = now + cleanup_retry_delay(uh.attempts);
+    log_unhide_stuck(m, uh, now);
+    false
+}
+
+fn step_unload(m: &Mod, ul: &mut PendingUnload, now: Instant) -> bool {
+    if unload_model(m, ul.model) {
+        return true;
+    }
+    ul.attempts = ul.attempts.saturating_add(1);
+    ul.next_try = now + cleanup_retry_delay(ul.attempts);
+    log_unload_stuck(m, ul, now);
+    false
+}
+
+fn start_delete(m: &Mod, pending: &mut Vec<PendingDelete>, g: Guid, model: u64, now: Instant) {
+    if let Some(existing) = pending.iter_mut().find(|d| d.guid == g) {
+        if step_delete(m, existing, now) {
+            pending.retain(|d| d.guid != g);
+        }
+        return;
+    }
+    let mut pd = PendingDelete::new(g, model, now);
+    if !step_delete(m, &mut pd, now) {
+        push_pending_delete(pending, pd);
+    }
+}
+
+/// Drains queued removals (retaining unconfirmed cleanup until the engine confirms),
+/// retries any deferred reload-ledger read, and retries transiently failed `settle()`
+/// native writes with exponential backoff.
+fn flush_pending(m: &Mod, p: &mut Placer, now: Instant) {
+    let _ = step_ledger_load(m, p, now);
+    if !p.pending_deletes.is_empty() {
+        let mut budget = ASK_A_LOOK * 8;
+        p.pending_deletes.retain_mut(|pd| {
+            if budget == 0 || pd.last_ask.is_some() || now < pd.next_try {
+                return true;
+            }
+            budget -= 1;
+            !step_delete(m, pd, now)
+        });
+    }
+    if !p.pending_unloads.is_empty() {
+        let mut budget = UNLOAD_A_FRAME;
+        let mut drop_indices = Vec::new();
+        for i in 0..p.pending_unloads.len() {
+            if budget == 0 {
+                break;
+            }
+            let model = p.pending_unloads[i].model;
+            if model_in_use(p, model, None) {
+                drop_indices.push(i);
+                continue;
+            }
+            if now < p.pending_unloads[i].next_try {
+                continue;
+            }
+            budget -= 1;
+            if step_unload(m, &mut p.pending_unloads[i], now) {
+                drop_indices.push(i);
+            }
+        }
+        for i in drop_indices.into_iter().rev() {
+            p.pending_unloads.swap_remove(i);
+        }
+    }
+    if !p.pending_unhides.is_empty() {
+        let mut budget = HIDE_A_LOOK;
+        let hides = &mut p.hides;
+        let leaving = &p.leaving;
+        p.pending_unhides.retain_mut(|uh| {
+            if adopt_active_hide(hides, leaving, uh.spec, now) {
+                return false;
+            }
+            if budget == 0 || now < uh.next_try {
+                return true;
+            }
+            budget -= 1;
+            !step_unhide(m, uh, now)
+        });
+    }
+    if !p.pending_moves {
+        return;
+    }
+    if p.live_dirty {
+        rebuild_live(p);
+    }
+    let live_len = p.live.len();
+    if live_len == 0 {
+        p.pending_moves = false;
+        p.move_from = 0;
+        return;
+    }
+    let mut any_retryable = false;
+    let mut any_due = false;
+    for &i in &p.live {
+        let e = &p.entries[i];
+        if e.dirty.any() && e.dirty_failures < MOVE_MAX_ATTEMPTS {
+            any_retryable = true;
+            if e.dirty_retry_at.is_none_or(|at| now >= at) {
+                any_due = true;
+                break;
+            }
+        }
+    }
+    if !any_retryable {
+        p.pending_moves = false;
+        return;
+    }
+    if !any_due {
+        return;
+    }
+    let Some(me) = game::player_ped(m).and_then(|ped| game::coords(m, ped)) else {
+        return;
+    };
+    let start = p.move_from % live_len;
+    let mut moved = 0usize;
+    let mut any_left = false;
+    let mut advanced = 0usize;
+    for k in 0..live_len {
+        let pos = (start + k) % live_len;
+        let i = p.live[pos];
+        let e = &mut p.entries[i];
+        if !e.dirty.any() || e.dirty_failures >= MOVE_MAX_ATTEMPTS {
+            advanced = k + 1;
+            continue;
+        }
+        let State::Shown { guid, mut frozen, mut solid } = e.state else {
+            e.dirty.clear();
+            e.dirty_retry_at = None;
+            e.dirty_failures = 0;
+            advanced = k + 1;
+            continue;
+        };
+        if e.dirty_retry_at.is_some_and(|at| now < at) {
+            any_left = true;
+            advanced = k + 1;
+            continue;
+        }
+        if moved >= MOVE_A_FRAME {
+            any_left = true;
+            break;
+        }
+        moved += 1;
+        advanced = k + 1;
+        if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
+            start_delete(m, &mut p.pending_deletes, guid, e.spec.model, now);
+            e.reset_away();
+            continue;
+        }
+        match world::existence(m, guid) {
+            Some(false) => {
+                e.reset_away();
+                continue;
+            }
+            None => {
+                any_left |= e.record_dirty_failure(m, now);
+                continue;
+            }
+            Some(true) => {}
+        }
+        match same_owned_object(m, guid, e.spec.model) {
+            Some(false) => {
+                e.reset_away();
+                continue;
+            }
+            None => {
+                any_left |= e.record_dirty_failure(m, now);
+                continue;
+            }
+            Some(true) => {}
+        }
+        if e.dirty.mission && apply_mission(m, guid) {
+            e.dirty.mission = false;
+        }
+        if e.dirty.coords && apply_coords(m, guid, e.spec.pos) {
+            e.dirty.coords = false;
+        }
+        if e.dirty.rotation && apply_rotation(m, guid, e.spec.rotation) {
+            e.dirty.rotation = false;
+        }
+        if e.dirty.frozen {
+            if frozen == Some(e.spec.frozen) {
+                e.dirty.frozen = false;
+            } else if apply_frozen(m, guid, e.spec.frozen) {
+                frozen = Some(e.spec.frozen);
+                e.dirty.frozen = false;
+            }
+        }
+        if e.dirty.solid {
+            if solid == Some(e.spec.solid) {
+                e.dirty.solid = false;
+            } else if apply_solid(m, guid, e.spec.solid) {
+                solid = Some(e.spec.solid);
+                e.dirty.solid = false;
+            }
+        }
+        e.state = State::Shown { guid, frozen, solid };
+        if e.dirty.any() {
+            any_left |= e.record_dirty_failure(m, now);
+        } else {
+            e.dirty_retry_at = None;
+            e.dirty_failures = 0;
+        }
+    }
+    p.move_from = (start + advanced) % live_len;
+    p.pending_moves = any_left;
 }
 
 #[cfg(test)]
@@ -4180,16 +4174,7 @@ mod tests {
         let s1 = Spec::new(0x1111, [1.0, 2.0, 3.0], [0.0; 3], true, true, 150.0).unwrap();
         let s2 = Spec::new(0x2222, [4.0, 5.0, 6.0], [0.0, 0.0, 45.0], true, true, 150.0).unwrap();
 
-        p.entries.push(Entry {
-            owner: "hq".into(),
-            origin: Origin::MapFile { generation: 1 },
-            spec: s1,
-            state: State::Away,
-            dirty: DirtyProps::default(),
-            dirty_retry_at: None,
-            dirty_failures: 0,
-            solid_state: SolidState::NotRequested,
-        });
+        p.entries.push(Entry::new("hq".into(), Origin::MapFile { generation: 1 }, s1));
         p.set_server_prop("hq", 1, s1, now).unwrap();
         p.set_server_prop("hq", 2, s2, now).unwrap();
         let g_srv1 = Guid { low: 10, high: 0 };
@@ -4263,7 +4248,7 @@ mod tests {
         let mut full = Placer::default();
         full.entries.reserve(ALL);
         for _ in 0..ALL {
-            full.entries.push(Entry { owner: "m".into(), origin: Origin::MapFile { generation: 1 }, spec: s, state: State::Away, dirty: DirtyProps::default(), dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested });
+            full.entries.push(Entry::new("m".into(), Origin::MapFile { generation: 1 }, s));
         }
         assert!(full.set_server_prop("s", 1, s, now).is_err());
         full.entries.pop();
@@ -4321,6 +4306,12 @@ mod tests {
             pub(super) entity_type: i32,
             pub(super) belongs: bool,
             pub(super) pos: [f32; 3],
+        }
+
+        impl EntityInfo {
+            pub(super) fn owned(model: u64, pos: [f32; 3]) -> Self {
+                Self { exists: true, model, entity_type: 3, belongs: true, pos }
+            }
         }
 
         pub(super) struct MockHost {
@@ -4462,30 +4453,11 @@ mod tests {
         unused!(typed(_out: *mut u32, _max: u32) -> u32);
 
         static API: Api = Api {
-            size: std::mem::size_of::<Api>() as u32,
-            version: VERSION,
-            log: log_cb,
-            on_tick: register,
-            invoke,
-            key_pressed: key,
-            key_down: key,
-            native_exists: native,
-            tick_count: ticks,
-            on_command: command,
-            reply,
-            show_panel: panel,
-            hide_panel: hide,
-            notify,
-            capture_input: toggle,
-            pad,
-            pad_pressed: key,
-            data_dir: data,
-            on_unload: register,
-            seconds,
-            on_script_start: script,
-            bare_content: toggle,
-            want_text: toggle,
-            typed,
+            size: std::mem::size_of::<Api>() as u32, version: VERSION, log: log_cb, on_tick: register,
+            invoke, key_pressed: key, key_down: key, native_exists: native, tick_count: ticks,
+            on_command: command, reply, show_panel: panel, hide_panel: hide, notify, capture_input: toggle,
+            pad, pad_pressed: key, data_dir: data, on_unload: register, seconds, on_script_start: script,
+            bare_content: toggle, want_text: toggle, typed,
         };
 
         pub(super) fn with_mock(host: MockHost) -> Mod {
@@ -4505,9 +4477,9 @@ mod tests {
         let now = Instant::now();
 
         let mut host = MockHost::default();
-        host.entities.insert((g1.low, g1.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] });
-        host.entities.insert((g_recycled.low, g_recycled.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] });
-        host.entities.insert((g_stubborn.low, g_stubborn.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] });
+        for g in [g1, g_recycled, g_stubborn] {
+            host.entities.insert((g.low, g.high), EntityInfo::owned(model, [1.0, 2.0, 3.0]));
+        }
         host.fail_natives.insert(n::DELETE_OBJECT);
         let m = with_mock(host);
 
@@ -4690,7 +4662,7 @@ mod tests {
         let now = Instant::now();
 
         let mut host = MockHost::default();
-        host.entities.insert((guid.low, guid.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [5.0, 0.0, 0.0] });
+        host.entities.insert((guid.low, guid.high), EntityInfo::owned(model, [5.0, 0.0, 0.0]));
         // Mission, coords, frozen succeed; rotation + collision transiently fail.
         host.fail_natives.insert(n::SET_ENTITY_ROTATION);
         host.fail_natives.insert(n::SET_ENTITY_COLLISION);
@@ -4885,8 +4857,10 @@ mod tests {
         let mut p = Placer::default();
         let s_a = Spec::new(0xA111, [5.0, 0.0, 0.0], [0.0; 3], true, true, 150.0).unwrap();
         let s_b = Spec::new(0xB222, [15.0, 0.0, 0.0], [0.0; 3], true, true, 150.0).unwrap();
+        let s_c = Spec::new(0xC333, [25.0, 0.0, 0.0], [0.0; 3], true, true, 150.0).unwrap();
         p.set_server_prop("slow_res", 1, s_a, now).unwrap();
         p.set_server_prop("ready_res", 2, s_b, now).unwrap();
+        p.set_server_prop("slow_res", 3, s_c, now).unwrap();
         index(&mut p);
 
         // Deferring "slow_res" leaves "ready_res" free to spawn immediately.
@@ -4894,6 +4868,19 @@ mod tests {
         look_with(&m, &mut p, now, &defer, |_, _| crate::own_models::SolidStatus::Ready);
         assert_eq!(p.entries[0].state, State::Away);
         assert!(matches!(p.entries[1].state, State::Asked(_)));
+
+        // recreate_server_props_in revives BOTH Shown and Refused entries of the refreshed owner
+        // without touching other owners' entries.
+        let g_shown = Guid { low: 0x40_0001, high: 97 };
+        p.entries[0].state = State::Shown { guid: g_shown, frozen: Some(true), solid: Some(true) };
+        p.entries[0].solid_state = SolidState::Ready;
+        p.entries[2].state = State::Refused;
+        p.entries[2].solid_state = SolidState::Refused;
+        recreate_server_props_in(&mut p, &["slow_res".to_owned()], now);
+        assert_eq!((p.entries[0].state, p.entries[0].solid_state), (State::Away, SolidState::NotRequested));
+        assert_eq!((p.entries[2].state, p.entries[2].solid_state), (State::Away, SolidState::NotRequested));
+        assert!(matches!(p.entries[1].state, State::Asked(_)));
+        assert_eq!(p.pending_deletes.iter().map(|d| d.guid).collect::<Vec<_>>(), vec![g_shown]);
     }
 
     struct OwnedTempDir(std::path::PathBuf);
@@ -4954,10 +4941,7 @@ mod tests {
         let hide_ok = HideSpec::new(0xCAFE_1002, [1.5, -2.25, 3.75], 2.5).unwrap();
         let mut host = MockHost::default();
         host.delete_immediately = true;
-        host.entities.insert(
-            (g_ok.low, g_ok.high),
-            EntityInfo { exists: true, model: model_ok, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] },
-        );
+        host.entities.insert((g_ok.low, g_ok.high), EntityInfo::owned(model_ok, [1.0, 2.0, 3.0]));
         host.fail_counts.insert(n::DELETE_OBJECT, 2);
         host.fail_counts.insert(n::REMOVE_MODEL_HIDE, 2);
         host.fail_counts.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED, 2);
@@ -4990,7 +4974,7 @@ mod tests {
             h.fail_counts.clear();
             h.fail_natives.extend([n::DELETE_OBJECT, n::REMOVE_MODEL_HIDE, n::SET_MODEL_AS_NO_LONGER_NEEDED]);
             for g in [g_asked, g_failed, g_recycled] {
-                h.entities.insert((g.low, g.high), EntityInfo { exists: true, model: model_p, entity_type: 3, belongs: true, pos: [1.0, 2.0, 3.0] });
+                h.entities.insert((g.low, g.high), EntityInfo::owned(model_p, [1.0, 2.0, 3.0]));
             }
             h.calls.clear();
         });
@@ -5178,10 +5162,7 @@ mod tests {
         host.delete_immediately = false;
         host.fail_natives.insert(n::REMOVE_MODEL_HIDE);
         for g in [g_prior_fail, g_throttled, g_final_ask, g_partial] {
-            host.entities.insert(
-                (g.low, g.high),
-                EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [0.0; 3] },
-            );
+            host.entities.insert((g.low, g.high), EntityInfo::owned(model, [0.0; 3]));
         }
         let m = with_mock(host);
 
@@ -5289,6 +5270,23 @@ mod tests {
         assert!(!HOST.with_borrow(|h| h.entities[&(g_partial.low, g_partial.high)].exists));
     }
 
+    fn poll_unload_until_ready(p: &mut Placer, at: Instant) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !poll_unload_placer(p, at) {
+            assert!(Instant::now() < deadline, "deferred unload worker timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_unload_worker_idle(p: &mut Placer, at: Instant) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while p.active_ledger_job.is_some() {
+            assert!(!poll_unload_placer(p, at));
+            assert!(Instant::now() < deadline, "unload worker stayed busy");
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn unload_defers_and_preserves_receipts_until_confirmed_cleanup_or_handoff() {
         use native_harness::{EntityInfo, HOST, MockHost, with_mock};
@@ -5302,10 +5300,7 @@ mod tests {
         let mut host = MockHost::default();
         host.delete_immediately = false;
         host.fail_natives.insert(n::REMOVE_MODEL_HIDE);
-        host.entities.insert(
-            (g_no_dir.low, g_no_dir.high),
-            EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [0.0; 3] },
-        );
+        host.entities.insert((g_no_dir.low, g_no_dir.high), EntityInfo::owned(model, [0.0; 3]));
         let m = with_mock(host);
 
         let mut p = Placer::default();
@@ -5330,19 +5325,18 @@ mod tests {
         let mut p_noproc = Placer::default();
         p_noproc.pending_unhides.push(PendingUnhide::new(hide_spec, now));
         assert!(!unload_placer(&m, &mut p_noproc, Some(unverified_path.clone()), None, now));
-        assert!(!unverified_path.exists());
-        assert_eq!(p_noproc.pending_unhides.len(), 1);
+        assert!(!unverified_path.exists() && p_noproc.pending_unhides.len() == 1);
         HOST.with_borrow_mut(|h| h.fail_natives.clear());
-        assert!(poll_unload_placer(&mut p_noproc, now + CLEANUP_RETRY_AFTER));
-        assert!(p_noproc.unload_handoff.is_none());
+        assert!(poll_unload_placer(&mut p_noproc, now + CLEANUP_RETRY_AFTER) && p_noproc.unload_handoff.is_none());
 
+        // 2) Failed background write retains receipts, retries natives & writes, and commits only on ACK.
         let g_stuck = Guid { low: 0x32_0002, high: 95 };
         let blocked_path = tmp.path().join("blocked");
         std::fs::create_dir(&blocked_path).unwrap();
         HOST.with_borrow_mut(|h| {
             h.delete_immediately = false;
             h.fail_natives.extend([n::DELETE_OBJECT, n::REMOVE_MODEL_HIDE, n::SET_MODEL_AS_NO_LONGER_NEEDED]);
-            h.entities.insert((g_stuck.low, g_stuck.high), EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [0.0; 3] });
+            h.entities.insert((g_stuck.low, g_stuck.high), EntityInfo::owned(model, [0.0; 3]));
             h.logs.clear();
         });
         let mut p_stuck = Placer::default();
@@ -5350,31 +5344,30 @@ mod tests {
         p_stuck.pending_unhides.push(PendingUnhide::new(hide_spec, now));
         p_stuck.pending_unloads.push(PendingUnload::new(0xCAFE_4003, now));
         assert!(!unload_placer(&m, &mut p_stuck, Some(blocked_path.clone()), Some(proc_id), now));
-        let fail_logs = || HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("failed to persist reload cleanup ledger")).count());
-        assert_eq!((fail_logs(), p_stuck.pending_unhides[0].attempts), (1, 1));
         assert!(!unload_placer(&m, &mut p_stuck, Some(blocked_path.clone()), Some(proc_id), now));
+        wait_unload_worker_idle(&mut p_stuck, now);
+        let fail_logs = || HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("failed to persist reload cleanup ledger")).count());
         assert_eq!((fail_logs(), p_stuck.pending_unhides[0].attempts), (1, 1));
 
         let mut t = now;
         for _ in 0..(DELETE_FAIL_MAX_ATTEMPTS as usize + 5) {
             t += DELETE_FAIL_RETRY_MAX + Duration::from_secs(1);
             assert!(!poll_unload_placer(&mut p_stuck, t));
+            wait_unload_worker_idle(&mut p_stuck, t);
         }
         assert_eq!((p_stuck.pending_deletes.len(), p_stuck.pending_unhides.len(), p_stuck.pending_unloads.len()), (1, 1, 1));
         assert!(p_stuck.unload_handoff.is_some());
         assert_eq!(HOST.with_borrow(|h| h.logs.iter().filter(|l| l.contains("still unconfirmed")).count()), 3);
 
         std::fs::remove_dir(&blocked_path).unwrap();
-        t += CLEANUP_RETRY_AFTER;
-        assert!(poll_unload_placer(&mut p_stuck, t));
+        t += DELETE_FAIL_RETRY_MAX + Duration::from_secs(1);
+        poll_unload_until_ready(&mut p_stuck, t);
         assert!(p_stuck.pending_deletes.is_empty() && p_stuck.pending_unhides.is_empty() && p_stuck.pending_unloads.is_empty());
         assert!(p_stuck.unload_handoff.is_none() && p_stuck.ledger_handed_off);
 
-        assert!(unload_placer(&m, &mut p_stuck, Some(blocked_path.clone()), Some(proc_id), t));
-        assert!(blocked_path.exists());
+        assert!(unload_placer(&m, &mut p_stuck, Some(blocked_path.clone()), Some(proc_id), t) && blocked_path.exists());
         let mut p_empty = Placer::default();
-        assert!(unload_placer(&m, &mut p_empty, Some(blocked_path.clone()), None, t));
-        assert!(blocked_path.exists());
+        assert!(unload_placer(&m, &mut p_empty, Some(blocked_path.clone()), None, t) && blocked_path.exists());
 
         let parsed = parse_cleanup_ledger(&read_cleanup_ledger_bounded(&blocked_path).unwrap(), proc_id);
         assert_eq!((parsed.deletes.len(), parsed.unhides.len(), parsed.unloads.len()), (1, 1, 1));
@@ -5390,6 +5383,64 @@ mod tests {
         flush_pending(&m, &mut reloaded, t);
         assert!(reloaded.pending_deletes.is_empty() && reloaded.pending_unhides.is_empty() && reloaded.pending_unloads.is_empty());
         assert!(poll_unload_placer(&mut reloaded, t));
+
+        // 3) In-flight background Write retains receipts until ACK, pauses native mutation while writing,
+        // rejects stale Written revisions if new entries arrive mid-write, and Unlink runs in worker too.
+        HOST.with_borrow_mut(|h| h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED));
+        let w_path = tmp.path().join("async_write.txt");
+        let gate_w = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (tx_w, rx_w) = std::sync::mpsc::sync_channel::<BgLedgerReply>(1);
+        let mut p_w = Placer::default();
+        p_w.pending_unloads.push(PendingUnload::new(0xCAFE_6001, t));
+        let rev_old = 7u64;
+        p_w.survivors_rev = rev_old;
+        let gen_w = next_ledger_gen(&mut p_w);
+        let mut handoff_w = UnloadHandoff::new(m.clone(), Some(w_path.clone()), Some(proc_id), None, t);
+        handoff_w.write_gen = Some(gen_w);
+        p_w.unload_handoff = Some(handoff_w);
+        let (gate_w_bg, w_path_bg) = (std::sync::Arc::clone(&gate_w), w_path.clone());
+        p_w.active_ledger_job = Some(LedgerJob {
+            generation: gen_w,
+            kind: LedgerJobKind::Write,
+            path: w_path.clone(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx: rx_w,
+            thread: Some(std::thread::spawn(move || {
+                gate_w_bg.wait();
+                let _ = tx_w.send(BgLedgerReply {
+                    generation: gen_w,
+                    kind: LedgerJobKind::Write,
+                    path: w_path_bg,
+                    outcome: BgLedgerOutcome::Written { revision: rev_old },
+                });
+            })),
+        });
+        HOST.with_borrow_mut(|h| h.calls.clear());
+        assert!(!poll_unload_placer(&mut p_w, t + DELETE_FAIL_RETRY_MAX));
+        assert_eq!(p_w.pending_unloads.len(), 1, "receipts must stay retained while Write is in flight");
+        assert!(HOST.with_borrow(|h| h.calls.is_empty()), "natives pause while Write is in flight");
+
+        // Adding a new entry mid-write bumps survivors_rev so the stale Written ACK triggers a fresh Write.
+        let mut e_mid = Entry::new("res".into(), Origin::ServerProp { id: 9 }, Spec::new(0xCAFE_6002, [0.0; 3], [0.0; 3], false, true, 150.0).unwrap());
+        e_mid.state = State::Loading(t);
+        p_w.entries.push(e_mid);
+        assert!(!unload_placer(&m, &mut p_w, Some(w_path.clone()), Some(proc_id), t));
+        assert_eq!(p_w.pending_unloads.len(), 2);
+        gate_w.wait();
+        poll_unload_until_ready(&mut p_w, t + DELETE_FAIL_RETRY_MAX);
+        assert!(p_w.ledger_handed_off && p_w.pending_unloads.is_empty());
+        let saved_w = parse_cleanup_ledger(&read_cleanup_ledger_bounded(&w_path).unwrap(), proc_id);
+        assert!(saved_w.unloads.iter().any(|&(id, _)| id == 0xCAFE_6001));
+        assert!(saved_w.unloads.iter().any(|&(id, _)| id == 0xCAFE_6002));
+
+        // Empty settle unlinks stale ledger in worker, then caches known_absent_path to skip redundant I/O.
+        HOST.with_borrow_mut(|h| h.fail_natives.clear());
+        let mut p_u = Placer::default();
+        assert!(!unload_placer(&m, &mut p_u, Some(w_path.clone()), Some(proc_id), t));
+        assert_eq!(p_u.active_ledger_job.as_ref().map(|j| j.kind), Some(LedgerJobKind::Unlink));
+        poll_unload_until_ready(&mut p_u, t);
+        assert!(!w_path.exists() && p_u.known_absent_path.as_deref() == Some(w_path.as_path()));
+        assert!(unload_placer(&m, &mut p_u, Some(w_path), Some(proc_id), t) && p_u.active_ledger_job.is_none());
     }
 
     #[test]
@@ -5403,10 +5454,7 @@ mod tests {
 
         let mut host = MockHost::default();
         host.delete_immediately = true;
-        host.entities.insert(
-            (g_prev.low, g_prev.high),
-            EntityInfo { exists: true, model, entity_type: 3, belongs: true, pos: [1.0; 3] },
-        );
+        host.entities.insert((g_prev.low, g_prev.high), EntityInfo::owned(model, [1.0; 3]));
         let m = with_mock(host);
 
         let dir = OwnedTempDir::new("sixm-map-objects-io-retry");
@@ -5424,6 +5472,8 @@ mod tests {
         assert_eq!(
             apply_bg_ledger_reply(&m, &mut p, BgLedgerReply {
                 generation: active_gen + 99,
+                kind: LedgerJobKind::Read,
+                path: ledger_path.clone(),
                 outcome: BgLedgerOutcome::Loaded { ledger: CleanupLedger { unloads: vec![(0xBAD0, 1)], ..CleanupLedger::default() }, unlinked: true },
             }, now),
             LedgerLoadOutcome::Stale
@@ -5432,7 +5482,7 @@ mod tests {
 
         flush_pending(&m, &mut p, now + Duration::from_millis(100));
         assert_eq!(p.pending_ledger_load.as_ref().unwrap().attempts, 1);
-        assert!(p.pending_ledger_load.as_ref().unwrap().in_flight.is_none());
+        assert!(p.active_ledger_job.is_none());
         let _ = take_all_for_cleanup(&mut p, now);
         assert_eq!(p.pending_ledger_load.as_ref().unwrap().generation, active_gen);
 
@@ -5456,39 +5506,27 @@ mod tests {
         let mut p_bg = Placer::default();
         let in_flight_path = dir.path().join("in_flight.txt");
         let g_bg = schedule_ledger_load(&mut p_bg, in_flight_path.clone(), proc_id, now);
-        let gate_bg = std::sync::Arc::clone(&gate);
+        let (gate_bg, bg_path_copy) = (std::sync::Arc::clone(&gate), in_flight_path.clone());
         let t_bg = std::thread::spawn(move || {
             gate_bg.wait();
             let _ = tx_bg.send(BgLedgerReply {
                 generation: g_bg,
+                kind: LedgerJobKind::Read,
+                path: bg_path_copy,
                 outcome: BgLedgerOutcome::Loaded { ledger: CleanupLedger { unloads: vec![(0xCAFE_5055, 1)], ..CleanupLedger::default() }, unlinked: true },
             });
         });
-        p_bg.pending_ledger_load.as_mut().unwrap().in_flight = Some(LedgerReadJob {
-            generation: g_bg, cancel: std::sync::Arc::clone(&cancel_bg), rx: rx_bg, thread: Some(t_bg),
+        p_bg.active_ledger_job = Some(LedgerJob {
+            generation: g_bg, kind: LedgerJobKind::Read, path: in_flight_path.clone(),
+            cancel: std::sync::Arc::clone(&cancel_bg), rx: rx_bg, thread: Some(t_bg),
         });
         assert_eq!(step_ledger_load(&m, &mut p_bg, now), None);
-        assert!(p_bg.pending_ledger_load.as_ref().unwrap().in_flight.is_some());
+        assert!(p_bg.active_ledger_job.is_some());
         HOST.with_borrow_mut(|h| h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED));
         assert!(!unload_placer(&m, &mut p_bg, Some(in_flight_path.clone()), Some(proc_id), now));
         assert!(!cancel_bg.load(std::sync::atomic::Ordering::Acquire) && !poll_unload_placer(&mut p_bg, now));
         gate.wait();
-        let poll_until_ready = |pl: &mut Placer, at: Instant| {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !poll_unload_placer(pl, at) {
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
-        };
-        let wait_unload_bg_idle = |pl: &mut Placer, at: Instant| {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while pl.unload_handoff.as_ref().and_then(|h| h.pending_load.as_ref()).is_some_and(|l| l.in_flight.is_some()) {
-                assert!(!poll_unload_placer(pl, at));
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
-        };
-        poll_until_ready(&mut p_bg, now);
+        poll_unload_until_ready(&mut p_bg, now);
         assert!(parse_cleanup_ledger(&read_cleanup_ledger_bounded(&in_flight_path).unwrap(), proc_id).unloads.iter().any(|&(id, _)| id == 0xCAFE_5055));
 
         // Superseded retired job blocks spawning a 2nd worker AND defers unload until joined.
@@ -5497,23 +5535,25 @@ mod tests {
         let mut p_ret = Placer::default();
         let ret_path = dir.path().join("retired.txt");
         let g1 = schedule_ledger_load(&mut p_ret, ret_path.clone(), proc_id, now);
-        let gate2_bg = std::sync::Arc::clone(&gate2);
-        p_ret.pending_ledger_load.as_mut().unwrap().in_flight = Some(LedgerReadJob {
+        let (gate2_bg, ret_path_copy) = (std::sync::Arc::clone(&gate2), ret_path.clone());
+        p_ret.active_ledger_job = Some(LedgerJob {
             generation: g1,
+            kind: LedgerJobKind::Read,
+            path: ret_path.clone(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rx: rx2,
             thread: Some(std::thread::spawn(move || {
                 gate2_bg.wait();
-                let _ = tx2.send(BgLedgerReply { generation: g1, outcome: BgLedgerOutcome::NotFound });
+                let _ = tx2.send(BgLedgerReply { generation: g1, kind: LedgerJobKind::Read, path: ret_path_copy, outcome: BgLedgerOutcome::NotFound });
             })),
         });
         let g2 = schedule_ledger_load(&mut p_ret, ret_path.clone(), proc_id, now);
         assert_ne!(g1, g2);
         assert_eq!(step_ledger_load(&m, &mut p_ret, now), None);
-        assert!(p_ret.pending_ledger_load.as_ref().unwrap().in_flight.is_none() && p_ret.retired_ledger_jobs.len() == 1);
+        assert!(p_ret.active_ledger_job.is_none() && p_ret.retired_ledger_jobs.len() == 1);
         assert!(!unload_placer(&m, &mut p_ret, Some(ret_path), Some(proc_id), now));
         gate2.wait();
-        poll_until_ready(&mut p_ret, now);
+        poll_unload_until_ready(&mut p_ret, now);
         assert!(p_ret.retired_ledger_jobs.is_empty());
         HOST.with_borrow_mut(|h| h.fail_natives.clear());
 
@@ -5535,20 +5575,17 @@ mod tests {
         assert!(!unload_placer(&m, &mut p_merge, Some(path_merge.clone()), Some(proc_id), now));
         assert!(p_merge.unload_handoff.as_ref().unwrap().pending_load.is_some() && p_merge.pending_unloads.len() == 1);
 
-        p_merge.entries.push(Entry {
-            owner: "res".to_owned(), origin: Origin::ServerProp { id: 1 },
-            spec: Spec::new(0xCAFE_5098, [0.0; 3], [0.0; 3], false, true, 150.0).unwrap(),
-            state: State::Loading(now), dirty: DirtyProps::default(),
-            dirty_retry_at: None, dirty_failures: 0, solid_state: SolidState::NotRequested,
-        });
+        let mut e_merge = Entry::new("res".to_owned(), Origin::ServerProp { id: 1 }, Spec::new(0xCAFE_5098, [0.0; 3], [0.0; 3], false, true, 150.0).unwrap());
+        e_merge.state = State::Loading(now);
+        p_merge.entries.push(e_merge);
         assert!(!unload_placer(&m, &mut p_merge, Some(path_merge.clone()), Some(proc_id), now));
         assert!(p_merge.unload_handoff.as_ref().unwrap().pending_load.is_some());
-        wait_unload_bg_idle(&mut p_merge, now);
+        wait_unload_worker_idle(&mut p_merge, now);
 
         std::fs::remove_dir(&path_merge).unwrap();
         write_cleanup_ledger(&path_merge, proc_id, &CleanupLedger { unloads: vec![(0xCAFE_5088, 2)], ..CleanupLedger::default() }).unwrap();
         let retry_at = p_merge.unload_handoff.as_ref().unwrap().pending_load.as_ref().unwrap().next_try;
-        poll_until_ready(&mut p_merge, retry_at);
+        poll_unload_until_ready(&mut p_merge, retry_at);
         assert!(p_merge.ledger_handed_off);
         let merged = parse_cleanup_ledger(&read_cleanup_ledger_bounded(&path_merge).unwrap(), proc_id);
         for id in [0xCAFE_5088, 0xCAFE_5099, 0xCAFE_5098] {
@@ -5561,7 +5598,7 @@ mod tests {
         assert_eq!(load_ledger_bg_for_test(&m, &mut p_settle_local, &path_still_locked, proc_id, now), LedgerLoadOutcome::RetryLater);
         p_settle_local.pending_unloads.push(PendingUnload::new(0xCAFE_5097, now));
         assert!(!unload_placer(&m, &mut p_settle_local, Some(path_still_locked.clone()), Some(proc_id), now));
-        wait_unload_bg_idle(&mut p_settle_local, now);
+        wait_unload_worker_idle(&mut p_settle_local, now);
         HOST.with_borrow_mut(|h| h.fail_natives.clear());
         let local_retry = p_settle_local.pending_unloads[0].next_try;
         assert!(poll_unload_placer(&mut p_settle_local, local_retry) && p_settle_local.ledger_handed_off && path_still_locked.exists());
@@ -5574,18 +5611,19 @@ mod tests {
             assert_eq!(load_ledger_bg_for_test(&m, &mut p_all, &path_all, proc_id, now), LedgerLoadOutcome::RetryLater);
             p_all.pending_unloads.push(PendingUnload::new(0xCAFE_5096, now));
             assert!(!unload_placer(&m, &mut p_all, Some(path_all.clone()), pass_proc_id, now));
-            wait_unload_bg_idle(&mut p_all, now);
+            wait_unload_worker_idle(&mut p_all, now);
             std::fs::remove_dir(&path_all).unwrap();
             write_cleanup_ledger(&path_all, proc_id, &CleanupLedger { unloads: vec![(0xCAFE_5095, 1)], ..CleanupLedger::default() }).unwrap();
             let retry_at = p_all.unload_handoff.as_ref().unwrap().pending_load.as_ref().unwrap().next_try;
             assert!(!poll_unload_placer(&mut p_all, retry_at));
             let deadline = Instant::now() + Duration::from_secs(3);
-            while p_all.unload_handoff.as_ref().and_then(|h| h.pending_load.as_ref()).and_then(|l| l.in_flight.as_ref()).and_then(|j| j.thread.as_ref()).is_some_and(|t| !t.is_finished()) {
+            while p_all.active_ledger_job.as_ref().and_then(|j| j.thread.as_ref()).is_some_and(|t| !t.is_finished()) {
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
             }
             HOST.with_borrow_mut(|h| h.fail_natives.clear());
-            assert!(poll_unload_placer(&mut p_all, retry_at + DELETE_FAIL_RETRY_MAX) && !path_all.exists());
+            poll_unload_until_ready(&mut p_all, retry_at + DELETE_FAIL_RETRY_MAX);
+            assert!(!path_all.exists());
         }
         HOST.with_borrow_mut(|h| h.fail_natives.insert(n::SET_MODEL_AS_NO_LONGER_NEEDED));
 
@@ -5601,10 +5639,10 @@ mod tests {
             assert!(locked_path.exists());
             p_win.pending_unloads.push(PendingUnload::new(0xCAFE_5066, now));
             assert!(!unload_placer(&m, &mut p_win, Some(locked_path.clone()), Some(proc_id), now));
-            wait_unload_bg_idle(&mut p_win, now);
+            wait_unload_worker_idle(&mut p_win, now);
             let win_retry = p_win.unload_handoff.as_ref().unwrap().pending_load.as_ref().unwrap().next_try;
             drop(lock);
-            poll_until_ready(&mut p_win, win_retry);
+            poll_unload_until_ready(&mut p_win, win_retry);
             let merged_win = parse_cleanup_ledger(&read_cleanup_ledger_bounded(&locked_path).unwrap(), proc_id);
             assert!(merged_win.unloads.iter().any(|&(id, _)| id == 0xCAFE_5077) && merged_win.unloads.iter().any(|&(id, _)| id == 0xCAFE_5066));
 

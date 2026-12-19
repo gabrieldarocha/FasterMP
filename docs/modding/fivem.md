@@ -57,6 +57,7 @@ Before you start, some scripts won't work whatever you do:
 | Your own character | `SetEntityCoords`, `SetPedIntoVehicle`, `TaskLeaveVehicle`, `SetEntityHealth`, `NetworkResurrectLocalPlayer`, `GetSelectedPedWeapon`, `RemoveWeaponFromPed`, the ammo ones and their kin, for `PlayerPedId()` only, made from FasterMP's functions in section 3. A seat only in a car the server shares |
 | The map | `RequestIpl` and its kin, `SetNewWaypoint`, `SetWaypointOff`, `IsWaypointActive`, and the waypoint as `GetFirstBlipInfoId(8)` |
 | Animations, fades, wanted level | `TaskPlayAnim`, `StopAnimTask`, `ClearPedTasks`, `IsEntityPlayingAnim` and the anim dictionary calls for the player's own character; `DoScreenFadeOut`/`In` and their questions; `GetPlayerWantedLevel`, `SetPlayerWantedLevel`, `ClearPlayerWantedLevel`, `SetMaxWantedLevel` for `PlayerId()`; `ShutdownLoadingScreen` ([reference](reference.md#client-changes-and-controls)) |
+| Ground markers | `DrawMarker`, called every frame as in FiveM, as FasterMP's `marker.set`: arrows and chevrons stand as a chevron, the rest as a cylinder, in the nearest of red, blue, green, yellow and white. Up to 32 a resource ([reference](reference.md#client-pages-and-notices)) |
 | Controls | `IsControlJustPressed` and its kin: the key GTA V gives the control on a keyboard, so `38` is `E`. Mouse controls are never pressed. `DisableControlAction` for jump, enter, attack, aim, punches and the weapon wheel |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 
@@ -157,6 +158,7 @@ Choose this when most of the script has to change anyway, or when you want
 | `CreateThread` with `Wait(0)` | `on("tick", fn)` in the game |
 | `SetResourceKvp` / `GetResourceKvpString` | `store.set` / `store.get`, tables too |
 | `playerJoining` / `playerDropped` | `player_joined(p)` / `player_left(p)` |
+| `chatMessage` (server) | `on("chat:said", ...)`: a line said to everyone, once the `chat` resource let it through; `CancelEvent` can't hold it back |
 | `GetEntityCoords(GetPlayerPed(id))` | `player(id).pos` |
 
 Put a `resource.toml` in the folder and FasterMP reads it as its own, even if an
