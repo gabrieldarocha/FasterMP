@@ -486,6 +486,9 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
         None => 0,
     });
     give!("GetEntityCoords", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.coords(e))));
+    // The layer's own, never a script's: where an entity is, or nil when the
+    // game didn't answer, so a failed read is never taken for the origin.
+    give!("_coords", |g, e: Value| g.entity(&e).and_then(|e| g.coords(e)).map(|v| vec![v.x, v.y, v.z]));
     give!("GetEntityHeading", |g, e: Value| g.entity(&e).and_then(|e| g.of(n::GET_ENTITY_HEADING, e)).map_or(0.0, |r| r.float().to_degrees().rem_euclid(360.0)));
     give!("GetEntityRotation", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.rotation(e))));
     // The camera: where it is and which way it looks, `(0, 0, 0)` and 0 before the game answers.

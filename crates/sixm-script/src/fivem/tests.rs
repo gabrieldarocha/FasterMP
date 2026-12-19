@@ -495,7 +495,8 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
                 DoesEntityExist = function() return ped ~= 0 and not gone end,
                 IsEntityDead = function() return not gone and dead end,
                 GetEntityHealth = function() return if gone or dead then 0 else 200 end,
-                GetEntityCoords = function() if gone then return 0, 0, 0 end return at[1], at[2], at[3] end,
+                GetEntityCoords = function() if gone or unread then return 0, 0, 0 end return at[1], at[2], at[3] end,
+                _coords = function() if gone or unread then return nil end return { at[1], at[2], at[3] } end,
             }
             "#,
         )
@@ -588,6 +589,20 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
     vm.load_fivem("h.lua", "exports.spawnmanager:spawnPlayer({ x = 0, y = 0, z = 0 })").unwrap();
     assert!(run_for(&vm, 30).is_empty());
     assert_eq!(vm.eval("return got").unwrap(), json!([0]));
+    // A ped that is there and alive, but whose place the game doesn't give: a
+    // spawn near the origin isn't confirmed by the zeros of a failed read.
+    vm.load("t", "got, unread = {}, true at = { 40, 40, 40 }").unwrap();
+    vm.load_fivem("k.lua", "exports.spawnmanager:spawnPlayer()").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!(["here"]), "no point: alive is enough");
+    vm.load("t", "got, teleport.to = {}, function() end").unwrap();
+    vm.load_fivem("l.lua", "exports.spawnmanager:spawnPlayer({ x = 1, y = 0, z = 0 })").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return #got").unwrap(), json!(0), "a failed read near the origin is no place");
+    vm.load("t", "unread, at = false, { 1, 0, 0 }").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!([1]), "heard once the game gives the place");
+    vm.load("t", "teleport.to = function(x, y, z) at = { x, y, z } end").unwrap();
     vm.load("t", "got, gone = {}, true").unwrap();
     vm.load_fivem("i.lua", "exports.spawnmanager:spawnPlayer({ x = 1, y = 1, z = 1 }) exports.spawnmanager:spawnPlayer({ x = 30, y = 30, z = 30 })").unwrap();
     assert!(run_for(&vm, 30).is_empty());

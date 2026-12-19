@@ -466,6 +466,9 @@ struct Peer {
     /// What they wear; `None` until they say (a game too old to).
     look: Option<(Vec<u32>, Option<crate::proto::LookVariants>)>,
     receives_looks: bool,
+    /// The weapons they carry; `None` until they say (a game without
+    /// [`crate::world::CARRIED_WEAPONS`] never does).
+    carried: Option<Vec<u32>>,
     /// The copy of the world they are in.
     zone: u32,
     /// Voice frames taken from them in the second that began then.
@@ -1354,8 +1357,8 @@ impl Hub {
         let Some(me) = self.peers.get(&id) else { return false };
         if !me.announced { return false; }
         let modern=me.street_session.is_some();
-        let (old, info, tx, look, receives_looks, mod_bits) =
-            (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks, me.mod_bits);
+        let (old, info, tx, look, receives_looks, mod_bits, carried) =
+            (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks, me.mod_bits, me.carried.clone());
         if old == zone {
             return true;
         }
@@ -1430,6 +1433,12 @@ impl Hub {
             }
             if receives_looks && let Some((theirs, variants)) = &p.look {
                 let _ = tx.send(ServerMsg::Look { from: *other, items: theirs.clone(), variants: variants.clone() });
+            }
+            if carries(p.mod_bits) && let Some(mine) = &carried {
+                let _ = p.tx.send(ServerMsg::Carried { from: id, weapons: mine.clone() });
+            }
+            if carries(mod_bits) && let Some(theirs) = &p.carried {
+                let _ = tx.send(ServerMsg::Carried { from: *other, weapons: theirs.clone() });
             }
         }
         for o in self.objects.values().filter(|o| o.owner != id && self.zone_of(o.owner) == zone && (o.street.is_none() || (modern && self.object_relays.contains_key(&o.id)))) {
@@ -4737,6 +4746,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             population_adjacent: Vec::new(),
             look: None,
             receives_looks,
+            carried: None,
             zone,
             voice_sent: None,
             radio_sent: None,
@@ -4772,6 +4782,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         for p in h.peers.values().filter(|p| receives_looks && p.info.key != key && p.zone == zone) {
             if let Some((items, variants)) = &p.look {
                 let _ = tx.send(ServerMsg::Look { from: p.info.id, items: items.clone(), variants: variants.clone() });
+            }
+        }
+        if carries(bits.unwrap_or(0)) {
+            for p in h.peers.values().filter(|p| p.info.key != key && p.zone == zone) {
+                if let Some(weapons) = &p.carried {
+                    let _ = tx.send(ServerMsg::Carried { from: p.info.id, weapons: weapons.clone() });
+                }
             }
         }
         h.sync_things();
@@ -4881,6 +4898,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut samples = Allowance::new(Some(Limit { burst: 2.0, every: Duration::from_millis(200) }));
     let mut stars = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(250) }));
     let mut looks = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
+    let mut carried_sends = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
     let mut deaths = Deaths::new();
     // Each resource asked for on this connection: the hash of it, how often.
     let mut answered: std::collections::HashMap<String, (String, u8)> = Default::default();
@@ -5113,6 +5131,21 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             if newly_capable && let Some((theirs, variants)) = &p.look {
                                 let _ = tx.send(ServerMsg::Look { from: other, items: theirs.clone(), variants: variants.clone() });
                             }
+                        }
+                    }
+                    ClientMsg::Carried { weapons } => {
+                        if !carried_sends.take() { continue; }
+                        let weapons = crate::proto::carried_list(weapons);
+                        let mut h = hub(&shared);
+                        let Some(me) = h.peers.get_mut(&id) else { continue };
+                        // Only a game that agreed to the feature sends it; a replaced
+                        // connection must not re-publish its old list.
+                        if !carries(me.mod_bits) || me.conn.stable_id() != conn.stable_id() { continue; }
+                        if me.carried.as_ref() == Some(&weapons) { continue; }
+                        me.carried = Some(weapons.clone());
+                        let zone = me.zone;
+                        for p in h.peers.values().filter(|p| p.info.id != id && p.zone == zone && carries(p.mod_bits)) {
+                            let _ = p.tx.send(ServerMsg::Carried { from: id, weapons: weapons.clone() });
                         }
                     }
                     ClientMsg::EnrollStreet{session, request, model,pos,heading} => {
@@ -5773,6 +5806,11 @@ fn empty_world_parts_go_only_with_an_empty_world() {
 /// whenever wanted is enabled later or after moving out of a quiet start zone.
 /// Without compact voice it leaves out `COMPACT_VOICE`: wideband games get each
 /// voice frame whole.
+/// A game that agreed to pass carried weapons on.
+fn carries(bits: u32) -> bool {
+    bits & crate::world::CARRIED_WEAPONS != 0
+}
+
 fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Option<u32> {
     let bits = crate::world::accepted(offered)?;
     let bits = if wanted || bits & crate::world::WANTED != 0 {
@@ -5877,6 +5915,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::VOICE_EFFECTS
                 | crate::world::BIG_BUNDLES
                 | crate::world::KEYED_MODELS
+                | crate::world::CARRIED_WEAPONS
                 | crate::world::SCRIPT_PROPS
         )
     );

@@ -182,6 +182,9 @@ pub struct View {
     pub look_variants: HashMap<u32, crate::proto::LookVariants>,
     /// Arrival time for rejecting an outfit cached before a model change.
     pub look_received: HashMap<u32, Instant>,
+    /// What each player carries, stowed or in hand (32-bit weapon hashes),
+    /// once they have said ([`crate::world::CARRIED_WEAPONS`]).
+    pub carried: HashMap<u32, Vec<u32>>,
     /// The server's world as last sent, and when it came ([`View::world_now`]).
     pub world: Option<(World, Instant)>,
     /// One-way transit correction applied to the weather anchor.
@@ -269,6 +272,7 @@ impl View {
         self.looks.remove(&id);
         self.look_variants.remove(&id);
         self.look_received.remove(&id);
+        self.carried.remove(&id);
         self.player_rtt.remove(&id);
         self.rtts.remove(&id);
         self.voice.retain(|frame| frame.0 != id);
@@ -1165,6 +1169,17 @@ impl Client {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::Melee { target }));
     }
 
+    /// The weapons our player carries now, stowed or in hand. False when the
+    /// server didn't agree to [`crate::world::CARRIED_WEAPONS`]: nothing is sent.
+    pub fn carried(&self, weapons: Vec<u32>) -> bool {
+        if lock(&self.view).mod_bits & crate::world::CARRIED_WEAPONS == 0 {
+            return false;
+        }
+        let weapons = crate::proto::carried_list(weapons);
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Carried { weapons }));
+        true
+    }
+
     /// What our player wears.
     pub fn look(&self, items: Vec<u32>) {
         self.look_with_variants(items, None);
@@ -1750,6 +1765,12 @@ async fn run(
                     }
                     v.looks.insert(from, items);
                     v.look_received.insert(from, Instant::now());
+                }
+                Some(ServerMsg::Carried { from, weapons }) => {
+                    let mut v = lock(&view);
+                    if v.mod_bits & crate::world::CARRIED_WEAPONS != 0 {
+                        v.carried.insert(from, crate::proto::carried_list(weapons));
+                    }
                 }
                 Some(ServerMsg::Gesture { from, token, notice }) => {
                     let v = lock(&view);

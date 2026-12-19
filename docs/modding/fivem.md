@@ -27,7 +27,6 @@ Before you start, some scripts won't work whatever you do:
 | It needs | Today |
 |---|---|
 | ESX, QBCore, ox_lib | not possible |
-| A database (oxmysql, mysql-async) | not possible; small data can go in `SetResourceKvp` |
 | `PerformHttpRequest`, so Discord webhooks | always fails |
 | JavaScript or C# scripts | not run, only Lua |
 | `stream/` (its own cars, clothes, maps) | only texture files (`.ztd`) are sent, and replace the game's own of the same name; the rest are not loaded |
@@ -47,6 +46,7 @@ Before you start, some scripts won't work whatever you do:
 | Deaths | `baseevents:onPlayerKilled` and `baseevents:onPlayerDied` on the server, from the player's own game (a claim, as `player_died`); `playerDropped` says why they went |
 | Exports | `exports("name", fn)` and `exports.other:name(...)` between resources on the same side: server to server, and game to game. Never across the network. See `exports` in the [reference](reference.md) |
 | spawnmanager | `exports.spawnmanager:spawnPlayer`, `setAutoSpawn`, `setAutoSpawnCallback`, `forceRespawn`, `addSpawnPoint`, `removeSpawnPoint` and `loadSpawns` in the game, answered by FasterMP itself ([reference](reference.md#spawnmanager-exports)) |
+| A database | `MySQL.*` (oxmysql's and mysql-async's names) and `exports.oxmysql:*` on the server, on the resource's own SQLite database (not with PostgreSQL): MySQL statements are translated ([database](database.md)) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
 | Settings | `GetConvar`, `GetConvarInt`, `GetConvarFloat`, `GetConvarBool`: the host's `[convars]` (server only) and `[convars_players]` (players too) tables in `server.toml` |
 | Player state bags | `Player(id).state`, `LocalPlayer.state` and `AddStateBagChangeHandler`, as FasterMP's player data: the server's replicated sets reach every game. `GlobalState` and `Entity(e).state` aren't here yet ([reference](reference.md#state-bags)) |
@@ -89,7 +89,9 @@ FiveM's don't have.
 | `weaponDamageEvent` + `CancelEvent` | `on("impact", ...)` and return `false` |
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |
 | `DrawText`, `AddTextEntry` | `ui.show`, `ui.notify`, or a page |
-| `GiveWeaponToPed`, `SetPedComponentVariation`, `AddBlipForCoord`, `CreatePed`, `CreateObject` | nothing yet |
+| `GiveWeaponToPed` | `give_weapon(id, name)` on the server, with the bundled weapons resource |
+| `AddBlipForCoord` | works as a point on the map, with its limits ([reference](reference.md#client-game-queries)): FiveM's sprite numbers and colours are not translated |
+| `SetPedComponentVariation`, `CreatePed`, `CreateObject` | nothing yet |
 
 **Models are different.** This is another game: `sultan` isn't in it, and
 hashes are 64 bits. Take one from the [`car`](../../apps/sixm-server/resources/car/server.luau)

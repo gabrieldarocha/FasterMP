@@ -1073,17 +1073,17 @@ do
         return nil, nil
     end
     local function is_dead() return life() == "dead" end
-    -- Alive, and for a point there: coordinates read from that same ped,
-    -- finite, within 5 m. The ped exists before and after the read, so its
-    -- zeros are a real place (a failed read can only come from no ped).
+    -- Alive, and for a point there: coordinates read from that same ped with
+    -- the layer's own `_coords`, which gives nil when the game didn't answer
+    -- (the scripts' GetEntityCoords gives zeros then), finite, within 5 m.
     local function alive_at(at)
         local state, ped = life()
         if state ~= "alive" then return false end
         if not at then return true end
         local g = host.game
-        if not g.GetEntityCoords then return false end
-        local x, y, z = g.GetEntityCoords(ped)
-        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        local read = g._coords and g._coords(ped)
+        if raw_type(read) ~= "table" then return false end
+        local x, y, z = tonumber(read[1]), tonumber(read[2]), tonumber(read[3])
         if not (x and y and z) or x ~= x or y ~= y or z ~= z then return false end
         if g.DoesEntityExist(ped) ~= true then return false end
         local dx, dy, dz = x - at.x, y - at.y, z - at.z
